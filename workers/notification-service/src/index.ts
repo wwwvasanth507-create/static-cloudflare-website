@@ -1,5 +1,6 @@
 import { verifySessionToken } from '@vkshop/auth';
 import type { VkshopEnv } from '../../gateway/src/env.ts';
+import { resolveSessionSecret } from '../../gateway/src/session-secret.ts';
 
 interface SocketAttachment {
   userId: string;
@@ -58,7 +59,7 @@ export class RealtimeHub implements DurableObject {
     }
 
     const token = url.searchParams.get('token');
-    const secret = this.env.SESSION_SIGNING_SECRET;
+    const secret = await resolveSessionSecret(this.env);
     if (!token || !secret) {
       return new Response('Unauthorized', { status: 401 });
     }

@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { applyMigrations, exportShardSnapshot, verifyAndRestoreSnapshot } from '@vkshop/database';
 import { SqliteD1Database } from '@vkshop/database/sqlite-d1';
-import { createVkshopTestHarness, loadDomainMigrations } from '../helpers/test-env.ts';
+import { createGatewayApp } from '../../workers/gateway/src/index.ts';
+import type { VkshopEnv } from '../../workers/gateway/src/env.ts';
+import { MemoryR2Bucket, createVkshopTestHarness, loadDomainMigrations } from '../helpers/test-env.ts';
 
 describe('Database & Orders: Migrations, Rollback, Server Pricing & Backup Restore', () => {
   it('enforces migration checksum immutability, foreign keys, and transactional batch rollback', async () => {
@@ -55,5 +57,33 @@ describe('Database & Orders: Migrations, Rollback, Server Pricing & Backup Resto
         snapshot,
       })
     ).rejects.toThrow(/checksum verification failed/i);
+  });
+
+  it('auto-initializes empty D1 shards and generates random session secret on fresh deploy', async () => {
+    const emptyEnv: VkshopEnv = {
+      DB_CONTROL: new SqliteD1Database(),
+      DB_CUSTOMERS: new SqliteD1Database(),
+      DB_CATALOG: new SqliteD1Database(),
+      DB_ORDERS: new SqliteD1Database(),
+      DB_INVENTORY: new SqliteD1Database(),
+      DB_ANALYTICS: new SqliteD1Database(),
+      R2_PRIMARY: new MemoryR2Bucket() as unknown as R2Bucket,
+    };
+    const app = createGatewayApp();
+
+    const prodRes = await app.fetch(new Request('https://fresh.test/api/v1/products'), emptyEnv);
+    expect(prodRes.status).toBe(200);
+    const prodJson = (await prodRes.json()) as { data: { items: unknown[] } };
+    expect(prodJson.data.items.length).toBeGreaterThanOrEqual(6);
+
+    const regRes = await app.fetch(
+      new Request('https://fresh.test/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fullName: 'Fresh User', email: 'fresh@vkshop.test', password: 'FreshUserPass123' }),
+      }),
+      emptyEnv
+    );
+    expect(regRes.status).toBe(201);
   });
 });

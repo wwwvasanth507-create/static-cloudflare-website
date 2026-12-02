@@ -1,5 +1,5 @@
 import { hashPassword, sha256Hex, verifySessionToken } from '@vkshop/auth';
-import { exportShardSnapshot, verifyAndRestoreSnapshot } from '@vkshop/database';
+import { applyMigrations, exportShardSnapshot, verifyAndRestoreSnapshot } from '@vkshop/database';
 import { AppError, errEnvelope, okEnvelope } from '@vkshop/shared';
 import { adminCreateSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
@@ -12,8 +12,58 @@ import { createOrderRoutes } from '../../order-service/src/index.ts';
 import { createPaymentRoutes } from '../../payment-service/src/index.ts';
 import { createStorageRoutes } from '../../storage-service/src/index.ts';
 import type { GatewayVariables, VkshopEnv } from './env.ts';
+import { BUNDLED_MIGRATIONS } from './generated-migrations.ts';
+import { resolveSessionSecret } from './session-secret.ts';
 
 export { RealtimeHub };
+
+const INITIALIZED_CONTROLS = new WeakSet<D1Database>();
+const INIT_IN_FLIGHT = new WeakMap<D1Database, Promise<void>>();
+
+async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
+  if (INITIALIZED_CONTROLS.has(env.DB_CONTROL)) return;
+  const inflight = INIT_IN_FLIGHT.get(env.DB_CONTROL);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    try {
+      const hasTable = await env.DB_CONTROL.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cloudflare_accounts'"
+      ).first();
+      if (!hasTable) {
+        await Promise.all([
+          applyMigrations(env.DB_CONTROL, BUNDLED_MIGRATIONS.control),
+          applyMigrations(env.DB_CUSTOMERS, BUNDLED_MIGRATIONS.customers),
+          applyMigrations(env.DB_CATALOG, BUNDLED_MIGRATIONS.catalog),
+          applyMigrations(env.DB_ORDERS, BUNDLED_MIGRATIONS.orders),
+          applyMigrations(env.DB_INVENTORY, BUNDLED_MIGRATIONS.inventory),
+          applyMigrations(env.DB_ANALYTICS, BUNDLED_MIGRATIONS.analytics),
+        ]);
+
+        // Register primary R2 bucket binding if freshly provisioned
+        if (env.R2_PRIMARY) {
+          await env.DB_CONTROL.batch([
+            env.DB_CONTROL.prepare(
+              `INSERT OR IGNORE INTO cloudflare_accounts (id, account_name, cloudflare_account_id, credential_ref, priority)
+               VALUES ('acc-primary', 'Primary Cloudflare Account', 'primary-worker-account', 'primary_binding', 1)`
+            ),
+            env.DB_CONTROL.prepare(
+              `INSERT OR IGNORE INTO storage_buckets
+               (id, account_uuid, bucket_name, endpoint_url, credential_ref, max_capacity_bytes, priority)
+               VALUES ('bkt-primary', 'acc-primary', 'vkshop-media-primary', 'https://r2.internal', 'primary_binding', 5368709120, 1)`
+            ),
+          ]);
+        }
+      }
+      INITIALIZED_CONTROLS.add(env.DB_CONTROL);
+    } finally {
+      INIT_IN_FLIGHT.delete(env.DB_CONTROL);
+    }
+  })();
+
+  INIT_IN_FLIGHT.set(env.DB_CONTROL, task);
+  return task;
+}
 
 const IN_MEMORY_RATE_LIMIT = new Map<string, { count: number; resetAt: number }>();
 
@@ -90,6 +140,12 @@ export function createGatewayApp() {
     }
   });
 
+  // Auto-initialize freshly provisioned D1 shards on first API/WS hit
+  app.use('/api/v1/*', async (c, next) => {
+    await ensureShardsInitialized(c.env);
+    await next();
+  });
+
   // Rate limiting on sensitive auth & payment endpoints
   app.use('/api/v1/auth/*', async (c, next) => {
     const ip = c.req.header('CF-Connecting-IP') ?? 'local';
@@ -103,7 +159,7 @@ export function createGatewayApp() {
   // Session Hydration Middleware (checks JWT signature AND active DB session revocation)
   app.use('/api/v1/*', async (c, next) => {
     const token = extractBearerOrCookie(c.req.raw);
-    const secret = c.env.SESSION_SIGNING_SECRET;
+    const secret = await resolveSessionSecret(c.env);
     if (token && secret) {
       const claims = await verifySessionToken(token, secret);
       if (claims) {

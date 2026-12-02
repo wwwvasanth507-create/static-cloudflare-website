@@ -16,17 +16,7 @@ import {
 } from '@vkshop/validation';
 import { Hono } from 'hono';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
-
-function getSessionSecret(env: VkshopEnv): string {
-  if (!env.SESSION_SIGNING_SECRET || env.SESSION_SIGNING_SECRET.length < 16) {
-    throw new AppError(
-      'Server SESSION_SIGNING_SECRET is not configured.',
-      500,
-      'MISSING_SESSION_SECRET'
-    );
-  }
-  return env.SESSION_SIGNING_SECRET;
-}
+import { resolveSessionSecret } from '../../gateway/src/session-secret.ts';
 
 function cookieHeader(name: string, value: string, maxAgeSeconds: number): string {
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=${maxAgeSeconds}`;
@@ -58,7 +48,7 @@ export function createAuthAndCustomerRoutes() {
         kind: 'customer',
         exp: Date.now() + 24 * 3600 * 1000,
       },
-      getSessionSecret(c.env)
+      await resolveSessionSecret(c.env)
     );
     const tokenHash = await sha256Hex(token);
     const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
@@ -139,7 +129,7 @@ export function createAuthAndCustomerRoutes() {
         kind: 'customer',
         exp: Date.now() + 24 * 3600 * 1000,
       },
-      getSessionSecret(c.env)
+      await resolveSessionSecret(c.env)
     );
     const tokenHash = await sha256Hex(token);
     const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
@@ -273,7 +263,7 @@ export function createAuthAndCustomerRoutes() {
         kind: 'staff',
         exp: Date.now() + 12 * 3600 * 1000,
       },
-      getSessionSecret(c.env)
+      await resolveSessionSecret(c.env)
     );
     await c.env.DB_CONTROL.prepare(
       `INSERT INTO admin_sessions (id, admin_user_id, token_hash, device_label, ip_address, expires_at)
@@ -357,7 +347,7 @@ export function createAuthAndCustomerRoutes() {
         kind: 'staff',
         exp: Date.now() + 12 * 3600 * 1000,
       },
-      getSessionSecret(c.env)
+      await resolveSessionSecret(c.env)
     );
 
     await c.env.DB_CONTROL.batch([

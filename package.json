@@ -17,7 +17,7 @@
     "build:storefront": "vite build --config apps/storefront/vite.config.ts",
     "build:admin": "vite build --config apps/admin/vite.config.ts",
     "build:verifier": "vite build --config apps/verifier/vite.config.ts",
-    "build": "npm run build:storefront && npm run build:admin && npm run build:verifier",
+    "build": "node scripts/migrate/bundle-sql.mjs && npm run build:storefront && npm run build:admin && npm run build:verifier",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
