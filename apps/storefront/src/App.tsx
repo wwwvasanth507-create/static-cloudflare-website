@@ -1,6 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST, calculateOrderPricing } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge, useI18n } from '@vkshop/ui';
+import {
+  ErrorPanel,
+  LoadingPanel,
+  StatusBadge,
+  UnifiedAuthPage,
+  VkLogo,
+  getLogoUrl,
+  useI18n,
+} from '@vkshop/ui';
 
 type Page =
   | 'home'
@@ -13,7 +21,6 @@ type Page =
   | 'wishlist'
   | 'profile'
   | 'auth'
-  | 'support'
   | 'policy';
 
 interface ProductItem {
@@ -86,6 +93,7 @@ export function App() {
   const [page, setPage] = useState<Page>('home');
   const [policyKey, setPolicyKey] = useState<string>('about');
   const [user, setUser] = useState<{ sub: string; name: string; email: string; role: string } | null>(null);
+  const [superAdminExists, setSuperAdminExists] = useState(true);
   const [categories, setCategories] = useState<Array<{ id: string; slug: string; name_en: string; name_ta: string }>>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [selectedCat, setSelectedCat] = useState('all');
@@ -134,12 +142,14 @@ export function App() {
     setLoading(true);
     setError(null);
     try {
-      const [meRes, catRes, prodRes] = await Promise.all([
+      const [meRes, bootRes, catRes, prodRes] = await Promise.all([
         apiFetch<{ user: typeof user }>('/api/v1/auth/me'),
+        apiFetch<{ superAdminExists: boolean }>('/api/v1/auth/staff/bootstrap-status'),
         apiFetch<{ categories: typeof categories }>('/api/v1/categories'),
         apiFetch<{ items: ProductItem[] }>('/api/v1/products'),
       ]);
       setUser(meRes.user);
+      setSuperAdminExists(bootRes.superAdminExists);
       setCategories(catRes.categories);
       setProducts(prodRes.items);
     } catch (e) {
@@ -186,7 +196,7 @@ export function App() {
   };
 
   const loadCustomerOrdersAndProfile = async () => {
-    if (!user) return;
+    if (!user || user.role !== 'customer') return;
     try {
       const [ordRes, profRes, wishRes] = await Promise.all([
         apiFetch<{ orders: Array<Record<string, unknown>> }>('/api/v1/orders'),
@@ -286,13 +296,32 @@ export function App() {
     }
   };
 
+  if (page === 'auth') {
+    return (
+      <UnifiedAuthPage
+        portalContext="storefront"
+        superAdminExists={superAdminExists}
+        onCancel={() => setPage('home')}
+        onAuthenticated={async (res) => {
+          if (res.redirectTo && res.redirectTo !== '/') {
+            window.location.href = res.redirectTo;
+            return;
+          }
+          await loadInitial();
+          setPage('home');
+          notify(`Welcome back, ${res.user.name}!`);
+        }}
+      />
+    );
+  }
+
   return (
     <div>
       <header className="vk-header">
+        <div className="vk-topbar-accent" />
         <div className="vk-nav">
           <button className="vk-brand" onClick={() => setPage('home')}>
-            <span className="vk-logo">VK</span>
-            <span>{t('brand')}</span>
+            <VkLogo size={40} lightText subtitle="India's Edge Marketplace" />
           </button>
 
           <form
@@ -308,7 +337,7 @@ export function App() {
               onChange={(e) => setSearchQ(e.target.value)}
               placeholder={t('searchPlaceholder')}
             />
-            <button type="submit">🔍</button>
+            <button type="submit">Search</button>
           </form>
 
           <div className="vk-nav-actions">
@@ -328,11 +357,15 @@ export function App() {
             <button className="vk-nav-btn" onClick={() => setPage('wishlist')}>
               ♥ {wishlistIds.length}
             </button>
-            <button className="vk-nav-btn" style={{ background: '#2563eb' }} onClick={() => setPage('cart')}>
+            <button className="vk-nav-btn vk-nav-cart" onClick={() => setPage('cart')}>
               🛒 {t('cart')} ({cart.reduce((s, c) => s + c.quantity, 0)})
             </button>
-            <a className="vk-nav-btn" href="/admin/">Admin</a>
-            <a className="vk-nav-btn" href="/verifier/">Verifier</a>
+            {(user?.role === 'super_admin' || user?.role === 'admin') && (
+              <a className="vk-nav-btn" href="/admin/">Admin Console</a>
+            )}
+            {user?.role === 'payment_verifier' && (
+              <a className="vk-nav-btn" href="/verifier/">Verifier Desk</a>
+            )}
           </div>
         </div>
 
@@ -345,7 +378,7 @@ export function App() {
               setPage('shop');
             }}
           >
-            All
+            All Categories
           </button>
           {categories.map((cat) => (
             <button
@@ -372,19 +405,34 @@ export function App() {
             {page === 'home' && (
               <section className="vk-hero">
                 <div>
-                  <span style={{ background: 'rgba(255,153,0,0.22)', padding: '4px 10px', borderRadius: 999, fontSize: 12 }}>
-                    🇮🇳 {t('tagline')} • IST (Asia/Kolkata)
-                  </span>
-                  <h1 style={{ margin: '10px 0' }}>Shop Smarter Across India with VKSHOP</h1>
-                  <p style={{ margin: '0 0 14px', color: '#e2e8f0' }}>{t('freeShippingNote')}. Pay securely via Razorpay, Cashfree, or verified Direct UPI QR.</p>
-                  <button className="vk-btn vk-btn-accent" onClick={() => setPage('shop')}>
-                    Explore All Products
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
+                    <VkLogo size={46} showWordmark={false} />
+                    <span style={{ background: 'rgba(255,255,255,0.14)', border: '1px solid rgba(255,255,255,0.25)', padding: '5px 12px', borderRadius: 999, fontSize: 12, fontWeight: 700 }}>
+                      🇮🇳 {t('tagline')} • IST (Asia/Kolkata)
+                    </span>
+                  </div>
+                  <h1>Elevate Your Everyday Shopping with VKSHOP</h1>
+                  <p style={{ margin: '0 0 18px', color: '#e2e8f0', lineHeight: 1.55 }}>
+                    {t('freeShippingNote')}. Shop authentic brands in English or Tamil and pay seamlessly via Razorpay, Cashfree, or Dynamic Direct UPI QR.
+                  </p>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                    <button className="vk-btn vk-btn-accent" onClick={() => setPage('shop')}>
+                      Explore Marketplace
+                    </button>
+                    {!user && (
+                      <button className="vk-btn" style={{ background: 'rgba(255,255,255,0.15)', color: '#fff' }} onClick={() => setPage('auth')}>
+                        Sign In (All Roles)
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="vk-card" style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', borderColor: 'rgba(255,255,255,0.2)' }}>
-                  <strong>Festival Coupon</strong>
-                  <div style={{ fontSize: 22, fontWeight: 800 }}>VKSHOP10</div>
-                  <small>10% OFF on orders ₹500+ • VANAKKAM100 for flat ₹100 OFF</small>
+                <div className="vk-hero-promo">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: 12, fontWeight: 700, color: '#fde68a', textTransform: 'uppercase' }}>Festival Offer</span>
+                    <VkLogo size={28} showWordmark={false} />
+                  </div>
+                  <div style={{ fontSize: 28, fontWeight: 900, letterSpacing: '0.03em' }}>VKSHOP10</div>
+                  <small style={{ color: '#e2e8f0' }}>Flat 10% OFF on orders ₹500+ • Code <strong>VANAKKAM100</strong> for ₹100 OFF</small>
                 </div>
               </section>
             )}
@@ -397,6 +445,7 @@ export function App() {
                   setSortBy(e.target.value);
                   void loadFilteredProducts(selectedCat, searchQ, e.target.value);
                 }}
+                style={{ padding: '8px 12px', borderRadius: 10, border: '1px solid #cbd5e1', fontWeight: 600 }}
               >
                 <option value="featured">Featured</option>
                 <option value="price_asc">Price: Low to High (₹)</option>
@@ -410,21 +459,30 @@ export function App() {
               {products.map((p) => {
                 const title = lang === 'ta' ? p.title_ta : p.title_en;
                 const imgId = p.media?.[0]?.id;
+                const discountPct =
+                  p.mrp_paise > p.price_paise ? Math.round(((p.mrp_paise - p.price_paise) / p.mrp_paise) * 100) : 0;
                 return (
-                  <article key={p.id} className="vk-card">
+                  <article key={p.id} className="vk-card vk-product-card">
                     <div className="vk-thumb" onClick={() => void openProductDetail(p.slug)}>
+                      {discountPct > 0 && <span className="vk-discount-tag">{discountPct}% OFF</span>}
                       {imgId ? (
                         <img src={`/api/v1/storage/objects/${imgId}`} alt={title} loading="lazy" />
                       ) : (
-                        <span style={{ fontSize: 38, color: '#64748b' }}>🛍️</span>
+                        <div className="vk-thumb-fallback">
+                          <img src={getLogoUrl()} alt="VKSHOP Product" />
+                          <small style={{ color: '#475569', fontWeight: 700 }}>{p.brand}</small>
+                        </div>
                       )}
                     </div>
-                    <small style={{ color: '#64748b', fontWeight: 700 }}>{p.brand}</small>
-                    <strong style={{ cursor: 'pointer' }} onClick={() => void openProductDetail(p.slug)}>
+                    <small style={{ color: '#1d4ed8', fontWeight: 700, textTransform: 'uppercase', fontSize: 11 }}>{p.brand}</small>
+                    <strong style={{ cursor: 'pointer', fontSize: 15, lineHeight: 1.3 }} onClick={() => void openProductDetail(p.slug)}>
                       {title}
                     </strong>
-                    <div style={{ fontSize: 12.5 }}>
-                      ★ {(p.rating_avg_bps / 100).toFixed(1)} ({p.review_count})
+                    <div style={{ fontSize: 12.5, color: '#475569' }}>
+                      <span style={{ background: '#dcfce7', color: '#065f46', padding: '2px 7px', borderRadius: 6, fontWeight: 800, marginRight: 6 }}>
+                        ★ {(p.rating_avg_bps / 100).toFixed(1)}
+                      </span>
+                      ({p.review_count} reviews)
                     </div>
                     <div>
                       <span className="vk-price">{formatINR(p.price_paise)}</span>
@@ -433,7 +491,7 @@ export function App() {
                     <small style={{ color: p.availableStock > 0 ? '#047857' : '#b91c1c', fontWeight: 700 }}>
                       {p.availableStock > 0 ? `${t('inStock')} (${p.availableStock})` : t('outOfStock')}
                     </small>
-                    <div style={{ display: 'flex', gap: 8, marginTop: 'auto' }}>
+                    <div style={{ display: 'flex', gap: 8, marginTop: 'auto', paddingTop: 6 }}>
                       <button
                         className="vk-btn vk-btn-accent"
                         style={{ flex: 1 }}
@@ -462,26 +520,29 @@ export function App() {
         )}
 
         {page === 'product' && activeProduct && (
-          <section className="vk-card" style={{ padding: 22 }}>
+          <section className="vk-card" style={{ padding: 24 }}>
             <button className="vk-btn vk-btn-ghost" style={{ alignSelf: 'flex-start' }} onClick={() => setPage('shop')}>
               ← Back to Shop
             </button>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 24, marginTop: 12 }}>
-              <div className="vk-thumb" style={{ height: 320 }}>
+              <div className="vk-thumb" style={{ height: 340 }}>
                 {activeProduct.media?.[0] ? (
                   <img src={`/api/v1/storage/objects/${activeProduct.media[0].id}`} alt={activeProduct.title_en} />
                 ) : (
-                  <span style={{ fontSize: 64 }}>🛍️</span>
+                  <div className="vk-thumb-fallback">
+                    <img src={getLogoUrl()} alt="VKSHOP Product" style={{ width: 110, height: 110 }} />
+                    <strong>{activeProduct.brand}</strong>
+                  </div>
                 )}
               </div>
               <div>
                 <small style={{ color: '#64748b' }}>SKU: {activeProduct.sku} • {activeProduct.brand}</small>
                 <h1 style={{ margin: '6px 0' }}>{lang === 'ta' ? activeProduct.title_ta : activeProduct.title_en}</h1>
                 <div>
-                  <span className="vk-price" style={{ fontSize: 24 }}>{formatINR(activeProduct.price_paise)}</span>
+                  <span className="vk-price" style={{ fontSize: 26 }}>{formatINR(activeProduct.price_paise)}</span>
                   <span className="vk-mrp">{formatINR(activeProduct.mrp_paise)}</span>
                 </div>
-                <p style={{ lineHeight: 1.55 }}>{lang === 'ta' ? activeProduct.description_ta : activeProduct.description_en}</p>
+                <p style={{ lineHeight: 1.6 }}>{lang === 'ta' ? activeProduct.description_ta : activeProduct.description_en}</p>
                 {activeProduct.attributes && activeProduct.attributes.length > 0 && (
                   <ul>
                     {activeProduct.attributes.map((a, i) => (
@@ -548,7 +609,7 @@ export function App() {
                   </div>
                 ))}
                 <div style={{ display: 'flex', gap: 10, marginTop: 12 }}>
-                  <input value={couponCode} onChange={(e) => setCouponCode(e.target.value)} placeholder="Coupon (VKSHOP10 / VANAKKAM100)" />
+                  <input value={couponCode} onChange={(e) => setCouponCode(e.target.value)} placeholder="Coupon (VKSHOP10 / VANAKKAM100)" style={{ padding: 9, borderRadius: 8, border: '1px solid #cbd5e1' }} />
                 </div>
                 <div style={{ marginTop: 12 }}>
                   <div>Subtotal: <strong>{formatINR(pricing.subtotalPaise)}</strong></div>
@@ -566,17 +627,20 @@ export function App() {
 
         {page === 'checkout' && (
           <section className="vk-card">
-            <h2>Checkout (INR ₹)</h2>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 style={{ margin: 0 }}>Checkout (INR ₹)</h2>
+              <VkLogo size={34} />
+            </div>
             <form onSubmit={handleCheckoutSubmit}>
-              <div className="vk-field"><label>Recipient Full Name *</label><input name="recipientName" required defaultValue={user?.name} /></div>
-              <div className="vk-field"><label>10-Digit Indian Mobile *</label><input name="phone" required pattern="[6-9][0-9]{9}" placeholder="9876543210" /></div>
-              <div className="vk-field"><label>Address Line *</label><input name="line1" required placeholder="Door No, Street, Locality" /></div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
-                <div className="vk-field"><label>City *</label><input name="city" required defaultValue="Chennai" /></div>
-                <div className="vk-field"><label>State *</label><input name="state" required defaultValue="Tamil Nadu" /></div>
-                <div className="vk-field"><label>6-Digit PIN *</label><input name="postalCode" required pattern="[0-9]{6}" defaultValue="600001" /></div>
+              <div className="vk-input-group"><label>Recipient Full Name *</label><input name="recipientName" required defaultValue={user?.name} /></div>
+              <div className="vk-input-group"><label>10-Digit Indian Mobile *</label><input name="phone" required pattern="[6-9][0-9]{9}" placeholder="9876543210" /></div>
+              <div className="vk-input-group"><label>Address Line *</label><input name="line1" required placeholder="Door No, Street, Locality" /></div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 }}>
+                <div className="vk-input-group"><label>City *</label><input name="city" required defaultValue="Chennai" /></div>
+                <div className="vk-input-group"><label>State *</label><input name="state" required defaultValue="Tamil Nadu" /></div>
+                <div className="vk-input-group"><label>6-Digit PIN *</label><input name="postalCode" required pattern="[0-9]{6}" defaultValue="600001" /></div>
               </div>
-              <div className="vk-field">
+              <div className="vk-input-group">
                 <label>Payment Option</label>
                 <select name="paymentMethod">
                   <option value="direct_upi">{t('payDirectUpi')}</option>
@@ -591,7 +655,10 @@ export function App() {
 
         {page === 'upi' && upiSession && (
           <section className="vk-card" style={{ maxWidth: 640, margin: '0 auto', width: '100%' }}>
-            <h2>Complete Direct UPI Payment</h2>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 style={{ margin: 0 }}>Complete Direct UPI Payment</h2>
+              <VkLogo size={36} />
+            </div>
             <p>Order: <strong>{upiSession.orderNumber}</strong> • Amount: <strong>{formatINR(upiSession.amountPaise)}</strong></p>
             <div className="vk-qr-box" dangerouslySetInnerHTML={{ __html: upiSession.qrSvg }} />
             <p style={{ fontSize: 13 }}>UPI ID: <strong>{upiSession.upiId}</strong> • Merchant: <strong>{upiSession.merchantName}</strong></p>
@@ -609,7 +676,7 @@ export function App() {
                     body: JSON.stringify({ paymentId: upiSession.paymentId, utrNumber: utrInput }),
                   });
                   setUtrInput('');
-                  notify('UTR submitted for Verifier review. Order will be confirmed after merchant verification.');
+                  notify('UTR submitted for Verifier review.');
                   await loadCustomerOrdersAndProfile();
                   setPage('orders');
                 } catch (err) {
@@ -617,7 +684,7 @@ export function App() {
                 }
               }}
             >
-              <div className="vk-field">
+              <div className="vk-input-group">
                 <label>Enter 12-Digit UPI UTR / Reference Number *</label>
                 <input
                   value={utrInput}
@@ -643,7 +710,7 @@ export function App() {
               <p>No orders placed yet.</p>
             ) : (
               orders.map((o) => (
-                <div key={String(o.id)} style={{ border: '1px solid #e2e8f0', borderRadius: 10, padding: 14 }}>
+                <div key={String(o.id)} style={{ border: '1px solid #e2e8f0', borderRadius: 12, padding: 14 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                     <strong>{String(o.order_number)}</strong>
                     <div style={{ display: 'flex', gap: 8 }}>
@@ -694,7 +761,7 @@ export function App() {
                 Logout
               </button>
             </div>
-            <p>{user.email}</p>
+            <p>{user.email} • <StatusBadge status={user.role} /></p>
             <h3>Saved Delivery Addresses ({addresses.length})</h3>
             {addresses.map((a) => (
               <div key={String(a.id)} style={{ padding: 10, border: '1px solid #e2e8f0', borderRadius: 8 }}>
@@ -704,8 +771,6 @@ export function App() {
             ))}
           </section>
         )}
-
-        {page === 'auth' && <AuthPanel onSuccess={async () => { await loadInitial(); setPage('home'); }} onNotify={notify} />}
 
         {page === 'policy' && (
           <section className="vk-card">
@@ -718,8 +783,10 @@ export function App() {
       <footer className="vk-footer">
         <div className="vk-footer-grid">
           <div>
-            <strong>VKSHOP India</strong>
-            <p style={{ fontSize: 13 }}>Built on Cloudflare Workers, D1, Multi-Account R2, KV &amp; Durable Objects.</p>
+            <VkLogo size={42} lightText subtitle="Cloudflare Edge Commerce" />
+            <p style={{ fontSize: 13, marginTop: 10 }}>
+              Built on Cloudflare Workers, D1, Multi-Account R2, KV &amp; Durable Objects.
+            </p>
           </div>
           <div>
             <strong>Company</strong>
@@ -734,72 +801,19 @@ export function App() {
             ))}
           </div>
           <div>
-            <strong>Portals</strong>
-            <a style={{ color: '#93c5fd', display: 'block', marginTop: 4 }} href="/admin/">Super Admin Console</a>
-            <a style={{ color: '#93c5fd', display: 'block', marginTop: 4 }} href="/verifier/">Payment Verifier Panel</a>
+            <strong>Unified Access</strong>
+            <button onClick={() => setPage('auth')}>Sign In (All Roles)</button>
+            <a style={{ color: '#7dd3fc', display: 'block', marginTop: 4 }} href="/admin/">Super Admin Console</a>
+            <a style={{ color: '#7dd3fc', display: 'block', marginTop: 4 }} href="/verifier/">Payment Verifier Panel</a>
           </div>
         </div>
       </footer>
 
       {toast && (
-        <div style={{ position: 'fixed', bottom: 20, right: 20, background: '#131921', color: '#fff', padding: '10px 16px', borderRadius: 8, zIndex: 90 }}>
+        <div style={{ position: 'fixed', bottom: 20, right: 20, background: 'linear-gradient(135deg,#0f172a,#1e3a8a)', color: '#fff', padding: '11px 18px', borderRadius: 12, zIndex: 90, boxShadow: '0 10px 26px rgba(0,0,0,0.3)' }}>
           {toast}
         </div>
       )}
     </div>
-  );
-}
-
-function AuthPanel({ onSuccess, onNotify }: { onSuccess: () => Promise<void>; onNotify: (m: string) => void }) {
-  const [mode, setMode] = useState<'login' | 'register'>('login');
-  return (
-    <section className="vk-card" style={{ maxWidth: 440, margin: '0 auto', width: '100%' }}>
-      <h2>{mode === 'login' ? 'Sign In to VKSHOP' : 'Create VKSHOP Customer Account'}</h2>
-      <form
-        onSubmit={async (e) => {
-          e.preventDefault();
-          const fd = new FormData(e.currentTarget);
-          try {
-            if (mode === 'login') {
-              await apiFetch('/api/v1/auth/login', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email: fd.get('email'), password: fd.get('password') }),
-              });
-            } else {
-              await apiFetch('/api/v1/auth/register', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  fullName: fd.get('fullName'),
-                  email: fd.get('email'),
-                  phone: fd.get('phone') || undefined,
-                  password: fd.get('password'),
-                }),
-              });
-            }
-            onNotify('Authenticated!');
-            await onSuccess();
-          } catch (err) {
-            onNotify(err instanceof Error ? err.message : 'Authentication failed');
-          }
-        }}
-      >
-        {mode === 'register' && (
-          <>
-            <div className="vk-field"><label>Full Name *</label><input name="fullName" required /></div>
-            <div className="vk-field"><label>10-Digit Mobile</label><input name="phone" pattern="[6-9][0-9]{9}" /></div>
-          </>
-        )}
-        <div className="vk-field"><label>Email *</label><input name="email" type="email" required /></div>
-        <div className="vk-field"><label>Password (min 8 chars) *</label><input name="password" type="password" minLength={8} required /></div>
-        <button type="submit" className="vk-btn vk-btn-accent" style={{ width: '100%' }}>
-          {mode === 'login' ? 'Sign In' : 'Create Account'}
-        </button>
-      </form>
-      <button className="vk-btn vk-btn-ghost" onClick={() => setMode(mode === 'login' ? 'register' : 'login')}>
-        {mode === 'login' ? 'New to VKSHOP? Register' : 'Already have an account? Sign In'}
-      </button>
-    </section>
   );
 }

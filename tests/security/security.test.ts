@@ -104,4 +104,62 @@ describe('Security: RBAC Isolation, Injection Defense, Error Hygiene & Rate Limi
     const text = await badJson.text();
     expect(text).not.toMatch(/at\s+\w+\s+\(/); // Never leak stack traces
   });
+
+  it('routes all roles accurately through /api/v1/auth/unified-login', async () => {
+    const { request } = await createVkshopTestHarness();
+
+    const boot = await request('/api/v1/auth/staff/bootstrap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Root', email: 'root@vkshop.test', password: 'SuperSecretPassword123' }),
+    });
+    const { data: rootAuth } = (await boot.json()) as { data: { token: string } };
+
+    await request('/api/v1/admin/staff', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${rootAuth.token}` },
+      body: JSON.stringify({
+        name: 'Verifier',
+        email: 'ver@vkshop.test',
+        password: 'VerifierPass1234',
+        roleCode: 'payment_verifier',
+      }),
+    });
+
+    await request('/api/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fullName: 'Shopper', email: 'shopper@vkshop.test', password: 'ShopperPass123' }),
+    });
+
+    const adminRes = await request('/api/v1/auth/unified-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'root@vkshop.test', password: 'SuperSecretPassword123' }),
+    });
+    expect(adminRes.status).toBe(200);
+    const adminBody = (await adminRes.json()) as { data: { user: { role: string }; redirectTo: string } };
+    expect(adminBody.data.user.role).toBe('super_admin');
+    expect(adminBody.data.redirectTo).toBe('/admin/');
+
+    const verRes = await request('/api/v1/auth/unified-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'ver@vkshop.test', password: 'VerifierPass1234' }),
+    });
+    expect(verRes.status).toBe(200);
+    const verBody = (await verRes.json()) as { data: { user: { role: string }; redirectTo: string } };
+    expect(verBody.data.user.role).toBe('payment_verifier');
+    expect(verBody.data.redirectTo).toBe('/verifier/');
+
+    const custRes = await request('/api/v1/auth/unified-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'shopper@vkshop.test', password: 'ShopperPass123' }),
+    });
+    expect(custRes.status).toBe(200);
+    const custBody = (await custRes.json()) as { data: { user: { role: string }; redirectTo: string } };
+    expect(custBody.data.user.role).toBe('customer');
+    expect(custBody.data.redirectTo).toBe('/');
+  });
 });

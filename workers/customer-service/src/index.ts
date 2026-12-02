@@ -22,6 +22,170 @@ function cookieHeader(name: string, value: string, maxAgeSeconds: number): strin
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=${maxAgeSeconds}`;
 }
 
+interface StaffRow {
+  id: string;
+  name: string;
+  email: string;
+  role_code: 'super_admin' | 'admin' | 'payment_verifier';
+  password_hash: string;
+  password_salt: string;
+  mfa_enabled: number;
+  mfa_secret: string | null;
+  is_active: number;
+  failed_login_count: number;
+  locked_until: string | null;
+}
+
+interface CustomerRow {
+  id: string;
+  full_name: string;
+  email: string;
+  password_hash: string;
+  password_salt: string;
+  is_active: number;
+  failed_login_count: number;
+  locked_until: string | null;
+}
+
+async function completeCustomerLogin(params: {
+  env: VkshopEnv;
+  customer: CustomerRow;
+  password: string;
+  ip: string | null;
+}) {
+  const { customer, env } = params;
+  if (!customer.is_active) {
+    throw new AppError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
+  }
+  if (customer.locked_until && new Date(customer.locked_until).getTime() > Date.now()) {
+    throw new AppError('Account temporarily locked due to failed logins. Try again later.', 429, 'ACCOUNT_LOCKED');
+  }
+
+  const ok = await verifyPassword(params.password, customer.password_hash, customer.password_salt);
+  if (!ok) {
+    const nextCount = customer.failed_login_count + 1;
+    const lockUntil = nextCount >= 5 ? new Date(Date.now() + 15 * 60_000).toISOString() : null;
+    await env.DB_CUSTOMERS.prepare('UPDATE customers SET failed_login_count = ?, locked_until = ? WHERE id = ?')
+      .bind(nextCount, lockUntil, customer.id)
+      .run();
+    throw new AppError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
+  }
+
+  const sessionId = `csess_${crypto.randomUUID()}`;
+  const token = await signSessionToken(
+    {
+      sub: customer.id,
+      sid: sessionId,
+      email: customer.email,
+      name: customer.full_name,
+      role: 'customer',
+      kind: 'customer',
+      exp: Date.now() + 24 * 3600 * 1000,
+    },
+    await resolveSessionSecret(env)
+  );
+  const tokenHash = await sha256Hex(token);
+  const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+
+  await env.DB_CUSTOMERS.batch([
+    env.DB_CUSTOMERS.prepare('UPDATE customers SET failed_login_count = 0, locked_until = NULL WHERE id = ?').bind(
+      customer.id
+    ),
+    env.DB_CUSTOMERS.prepare(
+      `INSERT INTO customer_sessions (id, customer_id, token_hash, ip_address, expires_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).bind(sessionId, customer.id, tokenHash, params.ip, expiresAt),
+  ]);
+
+  return {
+    user: { id: customer.id, name: customer.full_name, fullName: customer.full_name, email: customer.email, role: 'customer' as const },
+    token,
+    maxAge: 24 * 3600,
+    redirectTo: '/',
+  };
+}
+
+async function completeStaffLogin(params: {
+  env: VkshopEnv;
+  staff: StaffRow;
+  password: string;
+  totpCode?: string;
+  ip: string | null;
+  userAgent: string;
+}) {
+  const { staff, env } = params;
+  if (!staff.is_active) {
+    throw new AppError('Invalid credentials.', 401, 'INVALID_CREDENTIALS');
+  }
+  if (staff.locked_until && new Date(staff.locked_until).getTime() > Date.now()) {
+    throw new AppError('Staff account locked temporarily.', 429, 'ACCOUNT_LOCKED');
+  }
+
+  const ok = await verifyPassword(params.password, staff.password_hash, staff.password_salt);
+  if (!ok) {
+    const count = staff.failed_login_count + 1;
+    const lock = count >= 5 ? new Date(Date.now() + 15 * 60_000).toISOString() : null;
+    await env.DB_CONTROL.prepare('UPDATE admin_users SET failed_login_count = ?, locked_until = ? WHERE id = ?')
+      .bind(count, lock, staff.id)
+      .run();
+    await env.DB_CONTROL.prepare(
+      `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json, ip_address)
+       VALUES (?, ?, ?, 'STAFF_LOGIN_FAILED', 'admin_user', ?, '{}', ?)`
+    )
+      .bind(`aud_${crypto.randomUUID()}`, staff.id, staff.role_code, staff.id, params.ip)
+      .run();
+    throw new AppError('Invalid credentials.', 401, 'INVALID_CREDENTIALS');
+  }
+
+  if (staff.mfa_enabled && staff.mfa_secret) {
+    if (!params.totpCode || !(await verifyTotpCode(staff.mfa_secret, params.totpCode))) {
+      throw new AppError('Valid 6-digit MFA TOTP code required.', 401, 'MFA_REQUIRED');
+    }
+  }
+
+  const sessionId = `asess_${crypto.randomUUID()}`;
+  const token = await signSessionToken(
+    {
+      sub: staff.id,
+      sid: sessionId,
+      email: staff.email,
+      name: staff.name,
+      role: staff.role_code,
+      kind: 'staff',
+      exp: Date.now() + 12 * 3600 * 1000,
+    },
+    await resolveSessionSecret(env)
+  );
+
+  await env.DB_CONTROL.batch([
+    env.DB_CONTROL.prepare(
+      `UPDATE admin_users SET failed_login_count = 0, locked_until = NULL, last_login_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
+    ).bind(staff.id),
+    env.DB_CONTROL.prepare(
+      `INSERT INTO admin_sessions (id, admin_user_id, token_hash, device_label, ip_address, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).bind(
+      sessionId,
+      staff.id,
+      await sha256Hex(token),
+      params.userAgent,
+      params.ip,
+      new Date(Date.now() + 12 * 3600 * 1000).toISOString()
+    ),
+    env.DB_CONTROL.prepare(
+      `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json, ip_address)
+       VALUES (?, ?, ?, 'STAFF_LOGIN_SUCCESS', 'admin_user', ?, '{}', ?)`
+    ).bind(`aud_${crypto.randomUUID()}`, staff.id, staff.role_code, staff.id, params.ip),
+  ]);
+
+  return {
+    user: { id: staff.id, name: staff.name, email: staff.email, role: staff.role_code },
+    token,
+    maxAge: 12 * 3600,
+    redirectTo: staff.role_code === 'payment_verifier' ? '/verifier/' : '/admin/',
+  };
+}
+
 export function createAuthAndCustomerRoutes() {
   const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
 
@@ -80,6 +244,57 @@ export function createAuthAndCustomerRoutes() {
     );
   });
 
+  // Unified Role-Based Login (Customer, Payment Verifier, Admin, Super Admin)
+  app.post('/auth/unified-login', async (c) => {
+    const body = loginSchema.parse(await c.req.json());
+    const ip = c.req.header('CF-Connecting-IP') ?? null;
+    const ua = c.req.header('User-Agent') ?? 'Browser';
+
+    const staff = await c.env.DB_CONTROL.prepare(
+      `SELECT id, name, email, role_code, password_hash, password_salt, mfa_enabled, mfa_secret, is_active, failed_login_count, locked_until
+       FROM admin_users WHERE email = ?`
+    )
+      .bind(body.email)
+      .first<StaffRow>();
+
+    if (staff) {
+      const result = await completeStaffLogin({
+        env: c.env,
+        staff,
+        password: body.password,
+        totpCode: body.totpCode,
+        ip,
+        userAgent: ua,
+      });
+      c.header('Set-Cookie', cookieHeader('vkshop_session', result.token, result.maxAge));
+      return c.json(
+        okEnvelope({ user: result.user, token: result.token, redirectTo: result.redirectTo }, c.get('requestId'))
+      );
+    }
+
+    const customer = await c.env.DB_CUSTOMERS.prepare(
+      `SELECT id, full_name, email, password_hash, password_salt, is_active, failed_login_count, locked_until
+       FROM customers WHERE email = ?`
+    )
+      .bind(body.email)
+      .first<CustomerRow>();
+
+    if (!customer) {
+      throw new AppError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
+    }
+
+    const result = await completeCustomerLogin({
+      env: c.env,
+      customer,
+      password: body.password,
+      ip,
+    });
+    c.header('Set-Cookie', cookieHeader('vkshop_session', result.token, result.maxAge));
+    return c.json(
+      okEnvelope({ user: result.user, token: result.token, redirectTo: result.redirectTo }, c.get('requestId'))
+    );
+  });
+
   // Customer Login with brute-force lockout
   app.post('/auth/login', async (c) => {
     const body = loginSchema.parse(await c.req.json());
@@ -88,72 +303,19 @@ export function createAuthAndCustomerRoutes() {
        FROM customers WHERE email = ?`
     )
       .bind(body.email)
-      .first<{
-        id: string;
-        full_name: string;
-        email: string;
-        password_hash: string;
-        password_salt: string;
-        is_active: number;
-        failed_login_count: number;
-        locked_until: string | null;
-      }>();
+      .first<CustomerRow>();
 
-    if (!customer || !customer.is_active) {
+    if (!customer) {
       throw new AppError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
     }
-    if (customer.locked_until && new Date(customer.locked_until).getTime() > Date.now()) {
-      throw new AppError('Account temporarily locked due to failed logins. Try again later.', 429, 'ACCOUNT_LOCKED');
-    }
-
-    const ok = await verifyPassword(body.password, customer.password_hash, customer.password_salt);
-    if (!ok) {
-      const nextCount = customer.failed_login_count + 1;
-      const lockUntil = nextCount >= 5 ? new Date(Date.now() + 15 * 60_000).toISOString() : null;
-      await c.env.DB_CUSTOMERS.prepare(
-        'UPDATE customers SET failed_login_count = ?, locked_until = ? WHERE id = ?'
-      )
-        .bind(nextCount, lockUntil, customer.id)
-        .run();
-      throw new AppError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
-    }
-
-    const sessionId = `csess_${crypto.randomUUID()}`;
-    const token = await signSessionToken(
-      {
-        sub: customer.id,
-        sid: sessionId,
-        email: customer.email,
-        name: customer.full_name,
-        role: 'customer',
-        kind: 'customer',
-        exp: Date.now() + 24 * 3600 * 1000,
-      },
-      await resolveSessionSecret(c.env)
-    );
-    const tokenHash = await sha256Hex(token);
-    const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
-
-    await c.env.DB_CUSTOMERS.batch([
-      c.env.DB_CUSTOMERS.prepare(
-        'UPDATE customers SET failed_login_count = 0, locked_until = NULL WHERE id = ?'
-      ).bind(customer.id),
-      c.env.DB_CUSTOMERS.prepare(
-        `INSERT INTO customer_sessions (id, customer_id, token_hash, ip_address, expires_at)
-         VALUES (?, ?, ?, ?, ?)`
-      ).bind(sessionId, customer.id, tokenHash, c.req.header('CF-Connecting-IP') ?? null, expiresAt),
-    ]);
-
-    c.header('Set-Cookie', cookieHeader('vkshop_session', token, 24 * 3600));
-    return c.json(
-      okEnvelope(
-        {
-          user: { id: customer.id, fullName: customer.full_name, email: customer.email, role: 'customer' },
-          token,
-        },
-        c.get('requestId')
-      )
-    );
+    const result = await completeCustomerLogin({
+      env: c.env,
+      customer,
+      password: body.password,
+      ip: c.req.header('CF-Connecting-IP') ?? null,
+    });
+    c.header('Set-Cookie', cookieHeader('vkshop_session', result.token, result.maxAge));
+    return c.json(okEnvelope({ user: result.user, token: result.token }, c.get('requestId')));
   });
 
   // Password Reset Request & Confirm
@@ -283,7 +445,7 @@ export function createAuthAndCustomerRoutes() {
     return c.json(okEnvelope({ user: { id, name, email, role: 'super_admin' }, token }, c.get('requestId')), 201);
   });
 
-  // Separate Admin & Payment Verifier Login (with optional TOTP MFA)
+  // Staff Login (delegates to shared completeStaffLogin helper)
   app.post('/auth/staff/login', async (c) => {
     const body = loginSchema.parse(await c.req.json());
     const staff = await c.env.DB_CONTROL.prepare(
@@ -291,96 +453,21 @@ export function createAuthAndCustomerRoutes() {
        FROM admin_users WHERE email = ?`
     )
       .bind(body.email)
-      .first<{
-        id: string;
-        name: string;
-        email: string;
-        role_code: 'super_admin' | 'admin' | 'payment_verifier';
-        password_hash: string;
-        password_salt: string;
-        mfa_enabled: number;
-        mfa_secret: string | null;
-        is_active: number;
-        failed_login_count: number;
-        locked_until: string | null;
-      }>();
+      .first<StaffRow>();
 
-    if (!staff || !staff.is_active) {
+    if (!staff) {
       throw new AppError('Invalid staff credentials.', 401, 'INVALID_CREDENTIALS');
     }
-    if (staff.locked_until && new Date(staff.locked_until).getTime() > Date.now()) {
-      throw new AppError('Staff account locked temporarily.', 429, 'ACCOUNT_LOCKED');
-    }
-
-    const ok = await verifyPassword(body.password, staff.password_hash, staff.password_salt);
-    if (!ok) {
-      const count = staff.failed_login_count + 1;
-      const lock = count >= 5 ? new Date(Date.now() + 15 * 60_000).toISOString() : null;
-      await c.env.DB_CONTROL.prepare(
-        'UPDATE admin_users SET failed_login_count = ?, locked_until = ? WHERE id = ?'
-      )
-        .bind(count, lock, staff.id)
-        .run();
-      await c.env.DB_CONTROL.prepare(
-        `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json, ip_address)
-         VALUES (?, ?, ?, 'STAFF_LOGIN_FAILED', 'admin_user', ?, '{}', ?)`
-      )
-        .bind(`aud_${crypto.randomUUID()}`, staff.id, staff.role_code, staff.id, c.req.header('CF-Connecting-IP') ?? null)
-        .run();
-      throw new AppError('Invalid staff credentials.', 401, 'INVALID_CREDENTIALS');
-    }
-
-    if (staff.mfa_enabled && staff.mfa_secret) {
-      if (!body.totpCode || !(await verifyTotpCode(staff.mfa_secret, body.totpCode))) {
-        throw new AppError('Valid 6-digit MFA TOTP code required.', 401, 'MFA_REQUIRED');
-      }
-    }
-
-    const sessionId = `asess_${crypto.randomUUID()}`;
-    const token = await signSessionToken(
-      {
-        sub: staff.id,
-        sid: sessionId,
-        email: staff.email,
-        name: staff.name,
-        role: staff.role_code,
-        kind: 'staff',
-        exp: Date.now() + 12 * 3600 * 1000,
-      },
-      await resolveSessionSecret(c.env)
-    );
-
-    await c.env.DB_CONTROL.batch([
-      c.env.DB_CONTROL.prepare(
-        `UPDATE admin_users SET failed_login_count = 0, locked_until = NULL, last_login_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
-      ).bind(staff.id),
-      c.env.DB_CONTROL.prepare(
-        `INSERT INTO admin_sessions (id, admin_user_id, token_hash, device_label, ip_address, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).bind(
-        sessionId,
-        staff.id,
-        await sha256Hex(token),
-        c.req.header('User-Agent') ?? 'Browser',
-        c.req.header('CF-Connecting-IP') ?? null,
-        new Date(Date.now() + 12 * 3600 * 1000).toISOString()
-      ),
-      c.env.DB_CONTROL.prepare(
-        `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json, ip_address)
-         VALUES (?, ?, ?, 'STAFF_LOGIN_SUCCESS', 'admin_user', ?, '{}', ?)`
-      ).bind(`aud_${crypto.randomUUID()}`, staff.id, staff.role_code, staff.id, c.req.header('CF-Connecting-IP') ?? null),
-    ]);
-
-    c.header('Set-Cookie', cookieHeader('vkshop_session', token, 12 * 3600));
-    return c.json(
-      okEnvelope(
-        {
-          user: { id: staff.id, name: staff.name, email: staff.email, role: staff.role_code },
-          token,
-        },
-        c.get('requestId')
-      )
-    );
+    const result = await completeStaffLogin({
+      env: c.env,
+      staff,
+      password: body.password,
+      totpCode: body.totpCode,
+      ip: c.req.header('CF-Connecting-IP') ?? null,
+      userAgent: c.req.header('User-Agent') ?? 'Browser',
+    });
+    c.header('Set-Cookie', cookieHeader('vkshop_session', result.token, result.maxAge));
+    return c.json(okEnvelope({ user: result.user, token: result.token }, c.get('requestId')));
   });
 
   app.post('/auth/staff/mfa/setup', async (c) => {

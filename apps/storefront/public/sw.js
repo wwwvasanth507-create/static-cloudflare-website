@@ -1,5 +1,5 @@
-const CACHE_NAME = 'vkshop-shell-v1';
-const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon.svg'];
+const CACHE_NAME = 'vkshop-shell-v2';
+const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/vkshop-logo.jpg'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -14,7 +14,6 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  // NEVER cache API, payment, admin, or private data in the service worker
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws/') || event.request.method !== 'GET') {
     return;
   }

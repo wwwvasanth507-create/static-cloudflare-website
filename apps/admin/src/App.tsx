@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge } from '@vkshop/ui';
+import { ErrorPanel, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo } from '@vkshop/ui';
 
 type AdminTab = 'overview' | 'catalog' | 'inventory' | 'orders' | 'storage' | 'payments' | 'security';
 
@@ -12,11 +12,12 @@ async function api<T>(url: string, opts?: RequestInit): Promise<T> {
 }
 
 const cardStyle: React.CSSProperties = {
-  background: '#fff',
-  border: '1px solid #cbd5e1',
-  borderRadius: 10,
-  padding: 16,
-  marginBottom: 14,
+  background: '#ffffff',
+  border: '1px solid #e2e8f0',
+  borderRadius: 16,
+  padding: 18,
+  marginBottom: 16,
+  boxShadow: '0 6px 20px rgba(15, 23, 42, 0.05)',
 };
 
 export function App() {
@@ -100,70 +101,23 @@ export function App() {
 
   if (loading) return <LoadingPanel label="Loading VKSHOP Super Admin Console..." />;
 
+  // Unified Role-Based Login Page when unauthenticated or unauthorized
   if (!user || (user.role !== 'super_admin' && user.role !== 'admin')) {
     return (
-      <div style={{ maxWidth: 460, margin: '60px auto', ...cardStyle }}>
-        <h2>{superAdminExists ? 'VKSHOP Staff / Admin Login' : 'Bootstrap First Super Admin'}</h2>
-        {error && <ErrorPanel message={error} />}
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            setError(null);
-            const fd = new FormData(e.currentTarget);
-            try {
-              if (!superAdminExists) {
-                await api('/api/v1/auth/staff/bootstrap', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    name: fd.get('name'),
-                    email: fd.get('email'),
-                    password: fd.get('password'),
-                  }),
-                });
-              } else {
-                await api('/api/v1/auth/staff/login', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    email: fd.get('email'),
-                    password: fd.get('password'),
-                    totpCode: String(fd.get('totpCode') || '').trim() || undefined,
-                  }),
-                });
-              }
-              await loadAuth();
-            } catch (err) {
-              setError(err instanceof Error ? err.message : 'Login failed');
-            }
-          }}
-        >
-          {!superAdminExists && (
-            <div style={{ marginBottom: 10 }}>
-              <label>Full Name</label>
-              <input name="name" required style={{ width: '100%', padding: 9 }} defaultValue="VKSHOP Super Admin" />
-            </div>
-          )}
-          <div style={{ marginBottom: 10 }}>
-            <label>Email</label>
-            <input name="email" type="email" required style={{ width: '100%', padding: 9 }} />
-          </div>
-          <div style={{ marginBottom: 10 }}>
-            <label>Password (min 10 chars)</label>
-            <input name="password" type="password" minLength={10} required style={{ width: '100%', padding: 9 }} />
-          </div>
-          {superAdminExists && (
-            <div style={{ marginBottom: 10 }}>
-              <label>MFA TOTP Code (if enabled)</label>
-              <input name="totpCode" placeholder="6-digit code" style={{ width: '100%', padding: 9 }} />
-            </div>
-          )}
-          <button type="submit" style={{ width: '100%', padding: 11, background: '#0f172a', color: '#fff', border: 'none', borderRadius: 8, fontWeight: 700, cursor: 'pointer' }}>
-            {superAdminExists ? 'Sign In' : 'Create Super Admin'}
-          </button>
-        </form>
-        <p style={{ marginTop: 12, fontSize: 13 }}><a href="/">← Back to Storefront</a></p>
-      </div>
+      <UnifiedAuthPage
+        portalContext="admin"
+        superAdminExists={superAdminExists}
+        onCancel={() => {
+          window.location.href = '/';
+        }}
+        onAuthenticated={async (res) => {
+          if (res.redirectTo !== '/admin/') {
+            window.location.href = res.redirectTo;
+            return;
+          }
+          await loadAuth();
+        }}
+      />
     );
   }
 
@@ -171,67 +125,97 @@ export function App() {
   const storageStats = (overview?.storage ?? {}) as Record<string, number>;
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: '230px 1fr', minHeight: '100vh' }}>
-      <aside style={{ background: '#0f172a', color: '#fff', padding: 18, display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <strong style={{ fontSize: 18, marginBottom: 6 }}>VKSHOP Admin</strong>
-        <small style={{ color: '#94a3b8', marginBottom: 12 }}>{user.name} ({user.role})</small>
+    <div style={{ display: 'grid', gridTemplateColumns: '250px 1fr', minHeight: '100vh', background: '#f4f7fb' }}>
+      <aside
+        style={{
+          background: 'linear-gradient(180deg, #070b14 0%, #0f172a 60%, #1e1b4b 100%)',
+          color: '#fff',
+          padding: 20,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8,
+          borderRight: '1px solid rgba(255,255,255,0.08)',
+        }}
+      >
+        <div style={{ marginBottom: 10 }}>
+          <VkLogo size={42} lightText subtitle="Admin Command Center" />
+        </div>
+        <div style={{ fontSize: 12, color: '#cbd5e1', background: 'rgba(255,255,255,0.06)', padding: '8px 10px', borderRadius: 10, marginBottom: 10 }}>
+          <strong>{user.name}</strong>
+          <div style={{ marginTop: 4 }}><StatusBadge status={user.role} /></div>
+        </div>
+
         {(['overview', 'catalog', 'inventory', 'orders', 'storage', 'payments', 'security'] as AdminTab[]).map((t) => (
           <button
             key={t}
             onClick={() => setTab(t)}
             style={{
               textAlign: 'left',
-              padding: '9px 12px',
-              borderRadius: 8,
+              padding: '10px 14px',
+              borderRadius: 10,
               border: 'none',
               cursor: 'pointer',
-              background: tab === t ? '#2563eb' : 'transparent',
+              background:
+                tab === t
+                  ? 'linear-gradient(135deg, #1d4ed8 0%, #06b6d4 100%)'
+                  : 'transparent',
               color: '#fff',
-              fontWeight: 600,
+              fontWeight: 700,
               textTransform: 'capitalize',
             }}
           >
             {t}
           </button>
         ))}
+
         <div style={{ marginTop: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <a href="/" style={{ color: '#93c5fd', fontSize: 13 }}>Storefront ↗</a>
-          <a href="/verifier/" style={{ color: '#93c5fd', fontSize: 13 }}>Payment Verifier ↗</a>
+          <a href="/" style={{ color: '#7dd3fc', fontSize: 13, textDecoration: 'none' }}>Storefront ↗</a>
+          <a href="/verifier/" style={{ color: '#f9a8d4', fontSize: 13, textDecoration: 'none' }}>Payment Verifier ↗</a>
           <button
             onClick={async () => {
               await api('/api/v1/auth/logout', { method: 'POST' });
               setUser(null);
             }}
-            style={{ padding: 8, borderRadius: 6, border: 'none', cursor: 'pointer' }}
+            style={{ padding: 9, borderRadius: 8, border: 'none', cursor: 'pointer', fontWeight: 700 }}
           >
-            Logout
+            Sign Out
           </button>
         </div>
       </aside>
 
-      <main style={{ padding: 22 }}>
-        {notice && <div style={{ ...cardStyle, background: '#dcfce7', borderColor: '#86efac' }}>{notice}</div>}
+      <main style={{ padding: 24 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18 }}>
+          <h1 style={{ margin: 0, fontSize: 22, textTransform: 'capitalize' }}>VKSHOP • {tab}</h1>
+          <VkLogo size={34} />
+        </div>
+
+        {notice && <div style={{ ...cardStyle, background: '#dcfce7', borderColor: '#86efac', color: '#065f46', fontWeight: 600 }}>{notice}</div>}
         {error && <ErrorPanel message={error} />}
 
         {tab === 'overview' && (
-          <div>
-            <h2>Platform Overview (Live D1 Telemetry)</h2>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 14 }}>
-              <div style={cardStyle}><small>Paid Revenue</small><h3>{formatINR(orderStats.paid_revenue_paise ?? 0)}</h3></div>
-              <div style={cardStyle}><small>Total Orders</small><h3>{orderStats.total_orders ?? 0}</h3></div>
-              <div style={cardStyle}><small>Pending UPI Verifications</small><h3>{Number(overview?.pendingVerifications ?? 0)}</h3></div>
-              <div style={cardStyle}><small>Active Products</small><h3>{Number(overview?.activeProducts ?? 0)}</h3></div>
-              <div style={cardStyle}><small>Registered Customers</small><h3>{Number(overview?.customers ?? 0)}</h3></div>
-              <div style={cardStyle}><small>R2 Pool Usage</small><h3>{((storageStats.used_bytes ?? 0) / 1048576).toFixed(2)} MB / {((storageStats.capacity_bytes ?? 0) / 1048576).toFixed(0)} MB</h3></div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 }}>
+            <div style={{ ...cardStyle, background: 'linear-gradient(135deg, #1d4ed8, #0891b2)', color: '#fff', border: 'none' }}>
+              <small style={{ opacity: 0.85 }}>Paid Revenue</small>
+              <h2 style={{ margin: '6px 0 0' }}>{formatINR(orderStats.paid_revenue_paise ?? 0)}</h2>
             </div>
+            <div style={{ ...cardStyle, background: 'linear-gradient(135deg, #f59e0b, #ea580c)', color: '#fff', border: 'none' }}>
+              <small style={{ opacity: 0.9 }}>Pending UPI Verifications</small>
+              <h2 style={{ margin: '6px 0 0' }}>{Number(overview?.pendingVerifications ?? 0)}</h2>
+            </div>
+            <div style={{ ...cardStyle, background: 'linear-gradient(135deg, #6d28d9, #db2777)', color: '#fff', border: 'none' }}>
+              <small style={{ opacity: 0.9 }}>Total Orders</small>
+              <h2 style={{ margin: '6px 0 0' }}>{orderStats.total_orders ?? 0}</h2>
+            </div>
+            <div style={cardStyle}><small>Active Products</small><h2 style={{ margin: '6px 0 0' }}>{Number(overview?.activeProducts ?? 0)}</h2></div>
+            <div style={cardStyle}><small>Registered Customers</small><h2 style={{ margin: '6px 0 0' }}>{Number(overview?.customers ?? 0)}</h2></div>
+            <div style={cardStyle}><small>R2 Pool Usage</small><h2 style={{ margin: '6px 0 0' }}>{((storageStats.used_bytes ?? 0) / 1048576).toFixed(2)} / {((storageStats.capacity_bytes ?? 0) / 1048576).toFixed(0)} MB</h2></div>
           </div>
         )}
 
         {tab === 'catalog' && (
           <div>
-            <h2>Catalog &amp; R2 Media Management</h2>
             <div style={cardStyle}>
-              <h3>Create Product</h3>
+              <h3>Create Product &amp; Upload Media to R2</h3>
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
@@ -298,7 +282,7 @@ export function App() {
                   <input name="image" type="file" accept="image/jpeg,image/png,image/webp" />
                 </div>
                 <textarea name="descriptionEn" placeholder="Product description" required style={{ width: '100%', marginTop: 10, padding: 8 }} />
-                <button type="submit" style={{ marginTop: 10, padding: '9px 16px', background: '#2563eb', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer' }}>Save Product</button>
+                <button type="submit" className="vk-btn-grad" style={{ marginTop: 10 }}>Save Product</button>
               </form>
             </div>
             <div style={cardStyle}>
@@ -322,6 +306,8 @@ export function App() {
                 <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
                   <span>Available: <strong>{Number(row.available_qty)}</strong> | Reserved: {Number(row.reserved_qty)}</span>
                   <button
+                    className="vk-btn-grad"
+                    style={{ padding: '6px 12px' }}
                     onClick={async () => {
                       await api('/api/v1/admin/inventory/adjust', {
                         method: 'POST',
@@ -378,7 +364,6 @@ export function App() {
 
         {tab === 'storage' && registry && (
           <div>
-            <h2>Multi-Account Cloudflare Resource &amp; R2 Storage Registry</h2>
             <div style={cardStyle}>
               <h3>Register Cloudflare Account</h3>
               <form
@@ -404,7 +389,7 @@ export function App() {
                 <input name="cloudflareAccountId" placeholder="Cloudflare Account ID" required />
                 <input name="credentialRef" placeholder="Credential Ref (e.g. acc_1)" required />
                 <input name="priority" type="number" defaultValue="100" />
-                <button type="submit">Add Account</button>
+                <button type="submit" className="vk-btn-grad">Add Account</button>
               </form>
             </div>
 
@@ -439,7 +424,7 @@ export function App() {
                 <input name="credentialRef" placeholder="Credential Ref" required />
                 <input name="maxMb" type="number" defaultValue="1024" placeholder="Max MB" required />
                 <input name="priority" type="number" defaultValue="1" />
-                <button type="submit">Add Bucket</button>
+                <button type="submit" className="vk-btn-grad">Add Bucket</button>
               </form>
             </div>
 
@@ -517,7 +502,7 @@ export function App() {
                 <input name="maxInr" type="number" defaultValue="100000" required />
               </div>
               <textarea name="instructions" defaultValue="Scan QR with any UPI app and submit your 12-digit UTR for verification." style={{ width: '100%', marginTop: 10, padding: 8 }} />
-              <button type="submit" style={{ marginTop: 10 }}>Save UPI Config</button>
+              <button type="submit" className="vk-btn-grad" style={{ marginTop: 10 }}>Save UPI Config</button>
             </form>
           </div>
         )}
@@ -528,6 +513,7 @@ export function App() {
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <h3>Staff &amp; Payment Verifier Accounts ({staff.length})</h3>
                 <button
+                  className="vk-btn-solar"
                   onClick={async () => {
                     const res = await api<{ otpauthUri: string; secret: string }>('/api/v1/auth/staff/mfa/setup', { method: 'POST' });
                     setNotice(`MFA Enabled! Secret: ${res.secret}`);
@@ -563,7 +549,7 @@ export function App() {
                   <option value="admin">Admin</option>
                   <option value="super_admin">Super Admin</option>
                 </select>
-                <button type="submit">Create Staff</button>
+                <button type="submit" className="vk-btn-grad">Create Staff</button>
               </form>
               {staff.map((s) => (
                 <div key={String(s.id)} style={{ padding: '6px 0', borderBottom: '1px solid #e2e8f0' }}>
@@ -576,6 +562,7 @@ export function App() {
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <h3>Database Backups ({backups.length})</h3>
                 <button
+                  className="vk-btn-grad"
                   onClick={async () => {
                     const b = await api<{ backupId: string; checksumSha256: string }>('/api/v1/admin/backups/export', { method: 'POST' });
                     setNotice(`Catalog backup ${b.backupId} exported (SHA-256: ${b.checksumSha256.slice(0, 12)}...)`);
