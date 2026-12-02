@@ -1,0 +1,10 @@
+{
+  "name": "@vkshop/database",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./sqlite-d1": "./src/sqlite-d1.ts"
+  }
+}

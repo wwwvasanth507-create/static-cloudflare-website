@@ -1,20 +1,45 @@
 {
-  "name": "edgekart-r2-ecommerce",
+  "name": "vkshop",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Full-featured Amazon/Flipkart-style e-commerce marketplace on Cloudflare Workers with strict 1-bucket-per-Cloudflare-account R2 storage, N-bucket code registry, and Super Admin bucket quota controls.",
+  "description": "VKSHOP — Production-grade multi-account Cloudflare E-Commerce Platform (Workers, D1, R2, KV, Durable Objects, React, TypeScript).",
+  "workspaces": [
+    "apps/*",
+    "packages/*",
+    "workers/*"
+  ],
   "scripts": {
-    "dev": "wrangler dev",
-    "preview:node": "node scripts/dev-node.ts",
-    "deploy": "wrangler deploy",
+    "dev:gateway": "wrangler dev --config wrangler.jsonc",
+    "dev:storefront": "vite --config apps/storefront/vite.config.ts",
+    "dev:admin": "vite --config apps/admin/vite.config.ts",
+    "dev:verifier": "vite --config apps/verifier/vite.config.ts",
+    "build:storefront": "vite build --config apps/storefront/vite.config.ts",
+    "build:admin": "vite build --config apps/admin/vite.config.ts",
+    "build:verifier": "vite build --config apps/verifier/vite.config.ts",
+    "build": "npm run build:storefront && npm run build:admin && npm run build:verifier",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts",
-    "check": "npm run typecheck && npm test"
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "verify:migrations": "node scripts/migrate/validate.mjs",
+    "deploy": "npm run build && wrangler deploy --config wrangler.jsonc"
+  },
+  "dependencies": {
+    "hono": "^4.7.10",
+    "qrcode": "^1.5.4",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zod": "^3.25.28"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
     "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.4",
     "wrangler": "^4.170.0"
   }
 }

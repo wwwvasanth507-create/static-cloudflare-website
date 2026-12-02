@@ -1,0 +1,15 @@
+{
+  "name": "VKSHOP — India's Multi-Account Cloudflare Store",
+  "short_name": "VKSHOP",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#131921",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

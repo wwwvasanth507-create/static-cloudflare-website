@@ -1,23 +1,47 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "edgekart-r2-ecommerce",
-  "main": "src/index.ts",
+  "name": "vkshop-gateway",
+  "main": "workers/gateway/src/index.ts",
   "compatibility_date": "2025-05-01",
   "assets": {
-    "directory": "./public",
+    "directory": "./dist/client",
     "binding": "ASSETS",
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": ["/api/*", "/ws/*"]
   },
-  "r2_buckets": [
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REALTIME_HUB",
+        "class_name": "RealtimeHub"
+      }
+    ]
+  },
+  "migrations": [
     {
-      "binding": "R2_BUCKET_1",
-      "bucket_name": "edgekart-store-1"
+      "tag": "v1",
+      "new_sqlite_classes": ["RealtimeHub"]
     }
   ],
+  "d1_databases": [
+    { "binding": "DB_CONTROL", "database_name": "vkshop-control", "database_id": "00000000-0000-0000-0000-000000000001", "migrations_dir": "migrations/control" },
+    { "binding": "DB_CUSTOMERS", "database_name": "vkshop-customers", "database_id": "00000000-0000-0000-0000-000000000002", "migrations_dir": "migrations/customers" },
+    { "binding": "DB_CATALOG", "database_name": "vkshop-catalog", "database_id": "00000000-0000-0000-0000-000000000003", "migrations_dir": "migrations/catalog" },
+    { "binding": "DB_ORDERS", "database_name": "vkshop-orders", "database_id": "00000000-0000-0000-0000-000000000004", "migrations_dir": "migrations/orders" },
+    { "binding": "DB_INVENTORY", "database_name": "vkshop-inventory", "database_id": "00000000-0000-0000-0000-000000000005", "migrations_dir": "migrations/inventory" },
+    { "binding": "DB_ANALYTICS", "database_name": "vkshop-analytics", "database_id": "00000000-0000-0000-0000-000000000006", "migrations_dir": "migrations/analytics" }
+  ],
+  "r2_buckets": [
+    { "binding": "R2_PRIMARY", "bucket_name": "vkshop-media-primary" }
+  ],
+  "kv_namespaces": [
+    { "binding": "KV_CACHE", "id": "00000000000000000000000000000001" }
+  ],
   "vars": {
-    "APP_NAME": "EdgeKart Marketplace",
-    "PRIMARY_ACCOUNT_ID": "cf-account-primary"
+    "APP_NAME": "VKSHOP",
+    "APP_CURRENCY": "INR",
+    "APP_TIMEZONE": "Asia/Kolkata",
+    "CASHFREE_ENV": "sandbox"
   }
 }

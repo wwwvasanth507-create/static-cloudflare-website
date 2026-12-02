@@ -1,0 +1,229 @@
+import { sha256Hex } from '@vkshop/auth';
+
+export interface SqlMigration {
+  version: string;
+  description: string;
+  sql: string;
+}
+
+export interface BackupSnapshot {
+  shardDomain: string;
+  exportedAt: string;
+  checksumSha256: string;
+  tables: Record<string, Record<string, unknown>[]>;
+}
+
+/**
+ * Strips SQL comments and splits statements cleanly on top-level semicolons
+ * (ignoring semicolons inside single-quoted string literals).
+ */
+export function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let current = '';
+  let inSingleQuote = false;
+
+  const lines = sql.split(/\r?\n/);
+  const cleaned = lines
+    .map((line) => (line.trimStart().startsWith('--') ? '' : line))
+    .join('\n');
+
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (ch === "'") {
+      if (inSingleQuote && cleaned[i + 1] === "'") {
+        current += "''";
+        i += 1;
+        continue;
+      }
+      inSingleQuote = !inSingleQuote;
+      current += ch;
+      continue;
+    }
+    if (ch === ';' && !inSingleQuote) {
+      const trimmed = current.trim();
+      if (trimmed) statements.push(trimmed);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  const tail = current.trim();
+  if (tail) statements.push(tail);
+  return statements;
+}
+
+export async function applyMigrations(
+  db: D1Database,
+  migrations: SqlMigration[]
+): Promise<{ applied: string[]; skipped: string[] }> {
+  const applied: string[] = [];
+  const skipped: string[] = [];
+
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS migration_versions (
+        version TEXT PRIMARY KEY,
+        description TEXT NOT NULL,
+        checksum TEXT NOT NULL,
+        applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )`
+    )
+    .run();
+
+  for (const mig of migrations) {
+    const checksum = await sha256Hex(mig.sql);
+    const existing = await db
+      .prepare('SELECT version, checksum FROM migration_versions WHERE version = ?')
+      .bind(mig.version)
+      .first<{ version: string; checksum: string }>();
+
+    if (existing) {
+      if (existing.checksum !== checksum) {
+        throw new Error(
+          `Migration checksum mismatch for version "${mig.version}". Never alter an already-applied migration.`
+        );
+      }
+      skipped.push(mig.version);
+      continue;
+    }
+
+    const stmts = splitSqlStatements(mig.sql).filter((s) => !/^PRAGMA\s+/i.test(s));
+    for (const stmt of stmts) {
+      await db.prepare(stmt).run();
+    }
+
+    await db
+      .prepare('INSERT INTO migration_versions (version, description, checksum) VALUES (?, ?, ?)')
+      .bind(mig.version, mig.description, checksum)
+      .run();
+
+    applied.push(mig.version);
+  }
+
+  return { applied, skipped };
+}
+
+export async function runIdempotent<T>(params: {
+  db: D1Database;
+  idempotencyKey: string;
+  route: string;
+  actorId: string;
+  requestBodyJson: string;
+  execute: () => Promise<{ status: number; body: T }>;
+}): Promise<{ status: number; body: T; replayed: boolean }> {
+  const reqHash = await sha256Hex(params.requestBodyJson);
+  const existing = await params.db
+    .prepare('SELECT request_hash, response_status, response_body_json FROM idempotency_records WHERE idempotency_key = ?')
+    .bind(params.idempotencyKey)
+    .first<{ request_hash: string; response_status: number; response_body_json: string }>();
+
+  if (existing) {
+    if (existing.request_hash !== reqHash) {
+      throw new Error('Idempotency key reused with different request payload.');
+    }
+    return {
+      status: existing.response_status,
+      body: JSON.parse(existing.response_body_json) as T,
+      replayed: true,
+    };
+  }
+
+  const result = await params.execute();
+  await params.db
+    .prepare(
+      `INSERT INTO idempotency_records (idempotency_key, route, actor_id, request_hash, response_status, response_body_json)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      params.idempotencyKey,
+      params.route,
+      params.actorId,
+      reqHash,
+      result.status,
+      JSON.stringify(result.body)
+    )
+    .run();
+
+  return { ...result, replayed: false };
+}
+
+export async function enqueueOutboxEvent(
+  db: D1Database,
+  params: {
+    aggregateType: string;
+    aggregateId: string;
+    eventType: string;
+    payload: unknown;
+  }
+): Promise<string> {
+  const id = `evt_${crypto.randomUUID()}`;
+  await db
+    .prepare(
+      `INSERT INTO outbox_events (id, aggregate_type, aggregate_id, event_type, payload_json, status)
+       VALUES (?, ?, ?, ?, ?, 'PENDING')`
+    )
+    .bind(id, params.aggregateType, params.aggregateId, params.eventType, JSON.stringify(params.payload))
+    .run();
+  return id;
+}
+
+export async function exportShardSnapshot(
+  db: D1Database,
+  shardDomain: string,
+  tableNames: string[]
+): Promise<BackupSnapshot> {
+  const tables: Record<string, Record<string, unknown>[]> = {};
+  for (const table of tableNames) {
+    if (!/^[a-z_][a-z0-9_]*$/i.test(table)) {
+      throw new Error(`Invalid table name "${table}"`);
+    }
+    const res = await db.prepare(`SELECT * FROM ${table}`).all<Record<string, unknown>>();
+    tables[table] = res.results ?? [];
+  }
+  const canonical = JSON.stringify({ shardDomain, tables });
+  const checksumSha256 = await sha256Hex(canonical);
+  return {
+    shardDomain,
+    exportedAt: new Date().toISOString(),
+    checksumSha256,
+    tables,
+  };
+}
+
+export async function verifyAndRestoreSnapshot(params: {
+  targetDb: D1Database;
+  migrations: SqlMigration[];
+  snapshot: BackupSnapshot;
+}): Promise<{ verified: boolean; restoredRows: number }> {
+  const recomputed = await sha256Hex(
+    JSON.stringify({ shardDomain: params.snapshot.shardDomain, tables: params.snapshot.tables })
+  );
+  if (recomputed !== params.snapshot.checksumSha256) {
+    throw new Error('Backup snapshot checksum verification failed.');
+  }
+
+  await applyMigrations(params.targetDb, params.migrations);
+  let restoredRows = 0;
+
+  for (const [table, rows] of Object.entries(params.snapshot.tables)) {
+    if (!/^[a-z_][a-z0-9_]*$/i.test(table)) continue;
+    for (const row of rows) {
+      const cols = Object.keys(row);
+      if (cols.length === 0) continue;
+      const placeholders = cols.map(() => '?').join(', ');
+      const values = cols.map((c) => row[c]);
+      const hasId = cols.includes('id');
+      const nonIdCols = cols.filter((c) => c !== 'id');
+      const sql =
+        hasId && nonIdCols.length > 0
+          ? `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders}) ON CONFLICT(id) DO UPDATE SET ${nonIdCols
+              .map((c) => `${c} = excluded.${c}`)
+              .join(', ')}`
+          : `INSERT OR IGNORE INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`;
+      await params.targetDb.prepare(sql).bind(...values).run();
+      restoredRows += 1;
+    }
+  }
+
+  return { verified: true, restoredRows };
+}

@@ -1,0 +1,350 @@
+import { hasPermission } from '@vkshop/auth';
+import { AppError, okEnvelope } from '@vkshop/shared';
+import { R2StorageRouter, type StorageCategory, type S3Credentials } from '@vkshop/storage';
+import { accountRegisterSchema, bucketRegisterSchema, storageReserveSchema } from '@vkshop/validation';
+import { Hono } from 'hono';
+import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
+
+export function buildCredentialResolver(env: VkshopEnv): (ref: string) => S3Credentials | null {
+  let accessMap: Record<string, string> = {};
+  let secretMap: Record<string, string> = {};
+  try {
+    if (env.R2_ACCESS_KEY_IDS) accessMap = JSON.parse(env.R2_ACCESS_KEY_IDS);
+    if (env.R2_SECRET_ACCESS_KEYS) secretMap = JSON.parse(env.R2_SECRET_ACCESS_KEYS);
+  } catch {
+    // ignore malformed JSON
+  }
+  return (ref: string) => {
+    const accessKeyId = accessMap[ref];
+    const secretAccessKey = secretMap[ref];
+    if (!accessKeyId || !secretAccessKey) return null;
+    return { accessKeyId, secretAccessKey, region: 'auto' };
+  };
+}
+
+export function createStorageRouter(env: VkshopEnv): R2StorageRouter {
+  return new R2StorageRouter({
+    controlDb: env.DB_CONTROL,
+    resolveCredentials: buildCredentialResolver(env),
+    primaryBinding: env.R2_PRIMARY,
+  });
+}
+
+export function createStorageRoutes() {
+  const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
+
+  // Steps 1-11: Reserve R2 bucket capacity & get short-lived presigned upload URL
+  app.post('/storage/reserve', async (c) => {
+    const session = c.get('session');
+    if (!session) throw new AppError('Authentication required.', 401, 'UNAUTHORIZED');
+    const body = storageReserveSchema.parse(await c.req.json());
+
+    if (
+      ['product_image', 'product_video', 'product_document', 'store_banner', 'category_image'].includes(
+        body.category
+      ) &&
+      !hasPermission(session.role, 'catalog:*')
+    ) {
+      throw new AppError('Admin permission required for catalog/store media.', 403, 'FORBIDDEN');
+    }
+
+    const router = createStorageRouter(c.env);
+    const result = await router.reserveAndPresignUpload({
+      requesterId: session.sub,
+      category: body.category,
+      entityType: body.entityType,
+      entityId: body.entityId,
+      mimeType: body.mimeType,
+      sizeBytes: body.sizeBytes,
+      checksumSha256: body.checksumSha256,
+      uploadMode: body.uploadMode,
+    });
+    return c.json(okEnvelope(result, c.get('requestId')), 201);
+  });
+
+  // Steps 13-17: Verify checksum/size & commit object metadata
+  app.post('/storage/commit', async (c) => {
+    const session = c.get('session');
+    if (!session) throw new AppError('Authentication required.', 401, 'UNAUTHORIZED');
+    const body = (await c.req.json()) as {
+      reservationId: string;
+      objectId: string;
+      verifiedSizeBytes: number;
+      verifiedChecksumSha256: string;
+      hlsManifestKey?: string;
+    };
+    const router = createStorageRouter(c.env);
+    await router.commitReservedUpload(body);
+    return c.json(okEnvelope({ committed: true, objectId: body.objectId }, c.get('requestId')));
+  });
+
+  // Direct multipart form upload through Storage Router (validates magic bytes + SHA-256 + automatic bucket failover)
+  app.post('/storage/upload', async (c) => {
+    const session = c.get('session');
+    if (!session) throw new AppError('Authentication required.', 401, 'UNAUTHORIZED');
+    const form = await c.req.formData();
+    const file = form.get('file');
+    if (!(file instanceof File)) {
+      throw new AppError('Multipart field "file" is required.', 400, 'MISSING_FILE');
+    }
+    const category = String(form.get('category') || 'other_media') as StorageCategory;
+    const entityType = String(form.get('entityType') || 'product');
+    const entityId = String(form.get('entityId') || 'general');
+    const hlsManifestKey = String(form.get('hlsManifestKey') || '').trim() || undefined;
+
+    if (
+      ['product_image', 'product_video', 'product_document', 'store_banner', 'category_image'].includes(category) &&
+      !hasPermission(session.role, 'catalog:*')
+    ) {
+      throw new AppError('Admin permission required.', 403, 'FORBIDDEN');
+    }
+
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const router = createStorageRouter(c.env);
+    const uploaded = await router.uploadBytesWithFailover({
+      requesterId: session.sub,
+      category,
+      entityType,
+      entityId,
+      mimeType: file.type,
+      bytes,
+      hlsManifestKey,
+    });
+
+    return c.json(
+      okEnvelope(
+        {
+          ...uploaded,
+          deliveryUrl: `/api/v1/storage/objects/${uploaded.objectId}`,
+        },
+        c.get('requestId')
+      ),
+      201
+    );
+  });
+
+  // Multipart Upload Lifecycle
+  app.post('/storage/multipart/init', async (c) => {
+    const session = c.get('session');
+    if (!session || !hasPermission(session.role, 'catalog:*')) {
+      throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+    }
+    const body = (await c.req.json()) as { bucketId: string; objectKey: string; mimeType: string };
+    const router = createStorageRouter(c.env);
+    const res = await router.initiateMultipartUpload(body);
+    return c.json(okEnvelope(res, c.get('requestId')), 201);
+  });
+
+  app.post('/storage/multipart/part-url', async (c) => {
+    const session = c.get('session');
+    if (!session || !hasPermission(session.role, 'catalog:*')) {
+      throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+    }
+    const body = (await c.req.json()) as {
+      bucketId: string;
+      objectKey: string;
+      uploadId: string;
+      partNumber: number;
+    };
+    const router = createStorageRouter(c.env);
+    const url = await router.presignMultipartPart(body);
+    return c.json(okEnvelope({ presignedPartUrl: url }, c.get('requestId')));
+  });
+
+  app.post('/storage/multipart/complete', async (c) => {
+    const session = c.get('session');
+    if (!session || !hasPermission(session.role, 'catalog:*')) {
+      throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+    }
+    const body = (await c.req.json()) as {
+      bucketId: string;
+      objectKey: string;
+      uploadId: string;
+      parts: Array<{ partNumber: number; etag: string }>;
+    };
+    const router = createStorageRouter(c.env);
+    await router.completeMultipartUpload(body);
+    return c.json(okEnvelope({ completed: true }, c.get('requestId')));
+  });
+
+  app.post('/storage/multipart/abort', async (c) => {
+    const session = c.get('session');
+    if (!session || !hasPermission(session.role, 'catalog:*')) {
+      throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+    }
+    const body = (await c.req.json()) as { bucketId: string; objectKey: string; uploadId: string };
+    const router = createStorageRouter(c.env);
+    await router.abortMultipartUpload(body);
+    return c.json(okEnvelope({ aborted: true }, c.get('requestId')));
+  });
+
+  // Safe Media Delivery (resolves object metadata from Control DB)
+  app.get('/storage/objects/:id', async (c) => {
+    const obj = await c.env.DB_CONTROL.prepare(
+      `SELECT o.*, b.bucket_name, b.endpoint_url, b.credential_ref, b.is_private, b.priority
+       FROM storage_objects o JOIN storage_buckets b ON b.id = o.bucket_id
+       WHERE o.id = ? AND o.status = 'ACTIVE'`
+    )
+      .bind(c.req.param('id'))
+      .first<{
+        id: string;
+        bucket_id: string;
+        object_key: string;
+        mime_type: string;
+        category: string;
+        uploaded_by: string;
+        is_private: number;
+        priority: number;
+      }>();
+
+    if (!obj) throw new AppError('Storage object not found.', 404, 'OBJECT_NOT_FOUND');
+
+    // Enforce authorization for private customer uploads & order invoices
+    if (obj.category === 'order_invoice' || obj.category === 'customer_upload') {
+      const session = c.get('session');
+      if (!session || (session.sub !== obj.uploaded_by && session.role !== 'super_admin' && session.role !== 'admin')) {
+        throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+      }
+    }
+
+    if (c.env.R2_PRIMARY && obj.priority === 1) {
+      const r2Obj = await c.env.R2_PRIMARY.get(obj.object_key);
+      if (r2Obj) {
+        return new Response(r2Obj.body, {
+          status: 200,
+          headers: {
+            'Content-Type': obj.mime_type,
+            'Cache-Control': obj.category === 'order_invoice' ? 'private, no-store' : 'public, max-age=86400',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        });
+      }
+    }
+
+    const router = createStorageRouter(c.env);
+    const signedUrl = await router.getSignedReadUrl(obj.bucket_id, obj.object_key, 120);
+    return c.redirect(signedUrl, 302);
+  });
+
+  // Super Admin Multi-Account Cloudflare Resource Registry & Bucket Controls
+  app.get('/admin/storage/registry', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'super_admin') {
+      throw new AppError('Super Admin required.', 403, 'FORBIDDEN');
+    }
+    const [accounts, buckets, shards, objects] = await Promise.all([
+      c.env.DB_CONTROL.prepare('SELECT * FROM cloudflare_accounts ORDER BY priority ASC').all(),
+      c.env.DB_CONTROL.prepare(
+        `SELECT b.*, a.account_name, a.cloudflare_account_id
+         FROM storage_buckets b JOIN cloudflare_accounts a ON a.id = b.account_uuid
+         ORDER BY b.priority ASC`
+      ).all(),
+      c.env.DB_CONTROL.prepare('SELECT * FROM database_shards ORDER BY priority ASC').all(),
+      c.env.DB_CONTROL.prepare('SELECT id, bucket_id, object_key, category, mime_type, size_bytes, status, created_at FROM storage_objects ORDER BY created_at DESC LIMIT 50').all(),
+    ]);
+    return c.json(
+      okEnvelope(
+        {
+          accounts: accounts.results ?? [],
+          buckets: buckets.results ?? [],
+          shards: shards.results ?? [],
+          recentObjects: objects.results ?? [],
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  app.post('/admin/storage/accounts', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'super_admin') {
+      throw new AppError('Super Admin required.', 403, 'FORBIDDEN');
+    }
+    const body = accountRegisterSchema.parse(await c.req.json());
+    const id = `acc_${crypto.randomUUID()}`;
+    await c.env.DB_CONTROL.prepare(
+      `INSERT INTO cloudflare_accounts (id, account_name, cloudflare_account_id, credential_ref, priority)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+      .bind(id, body.accountName, body.cloudflareAccountId, body.credentialRef, body.priority)
+      .run();
+    return c.json(okEnvelope({ id, ...body }, c.get('requestId')), 201);
+  });
+
+  app.post('/admin/storage/buckets', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'super_admin') {
+      throw new AppError('Super Admin required.', 403, 'FORBIDDEN');
+    }
+    const body = bucketRegisterSchema.parse(await c.req.json());
+    const id = `bkt_${crypto.randomUUID()}`;
+    await c.env.DB_CONTROL.prepare(
+      `INSERT INTO storage_buckets
+       (id, account_uuid, bucket_name, endpoint_url, credential_ref, max_capacity_bytes, priority, is_private)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        id,
+        body.accountUuid,
+        body.bucketName,
+        body.endpointUrl,
+        body.credentialRef,
+        body.maxCapacityBytes,
+        body.priority,
+        body.isPrivate ? 1 : 0
+      )
+      .run();
+    return c.json(okEnvelope({ id, ...body }, c.get('requestId')), 201);
+  });
+
+  app.patch('/admin/storage/buckets/:id', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'super_admin') {
+      throw new AppError('Super Admin required.', 403, 'FORBIDDEN');
+    }
+    const bucketId = c.req.param('id');
+    const body = (await c.req.json()) as {
+      maxCapacityBytes?: number;
+      priority?: number;
+      isEnabled?: boolean;
+      healthStatus?: 'healthy' | 'degraded' | 'offline';
+    };
+    await c.env.DB_CONTROL.prepare(
+      `UPDATE storage_buckets
+       SET max_capacity_bytes = COALESCE(?, max_capacity_bytes),
+           priority = COALESCE(?, priority),
+           is_enabled = COALESCE(?, is_enabled),
+           health_status = COALESCE(?, health_status)
+       WHERE id = ?`
+    )
+      .bind(
+        body.maxCapacityBytes ?? null,
+        body.priority ?? null,
+        typeof body.isEnabled === 'boolean' ? (body.isEnabled ? 1 : 0) : null,
+        body.healthStatus ?? null,
+        bucketId
+      )
+      .run();
+
+    await c.env.DB_CONTROL.prepare(
+      `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
+       VALUES (?, ?, ?, 'BUCKET_UPDATED', 'storage_bucket', ?, ?)`
+    )
+      .bind(`aud_${crypto.randomUUID()}`, session.sub, session.role, bucketId, JSON.stringify(body))
+      .run();
+
+    return c.json(okEnvelope({ updated: true, bucketId }, c.get('requestId')));
+  });
+
+  app.post('/admin/storage/reservations/cleanup', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'super_admin') {
+      throw new AppError('Super Admin required.', 403, 'FORBIDDEN');
+    }
+    const router = createStorageRouter(c.env);
+    const released = await router.cleanupExpiredReservations();
+    return c.json(okEnvelope({ released }, c.get('requestId')));
+  });
+
+  return app;
+}

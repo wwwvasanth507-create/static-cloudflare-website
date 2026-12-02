@@ -1,0 +1,346 @@
+import { hashPassword, sha256Hex, verifySessionToken } from '@vkshop/auth';
+import { exportShardSnapshot, verifyAndRestoreSnapshot } from '@vkshop/database';
+import { AppError, errEnvelope, okEnvelope } from '@vkshop/shared';
+import { adminCreateSchema } from '@vkshop/validation';
+import { Hono } from 'hono';
+import { ZodError } from 'zod';
+import { createCatalogRoutes } from '../../catalog-service/src/index.ts';
+import { createAuthAndCustomerRoutes } from '../../customer-service/src/index.ts';
+import { createInventoryRoutes } from '../../inventory-service/src/index.ts';
+import { RealtimeHub } from '../../notification-service/src/index.ts';
+import { createOrderRoutes } from '../../order-service/src/index.ts';
+import { createPaymentRoutes } from '../../payment-service/src/index.ts';
+import { createStorageRoutes } from '../../storage-service/src/index.ts';
+import type { GatewayVariables, VkshopEnv } from './env.ts';
+
+export { RealtimeHub };
+
+const IN_MEMORY_RATE_LIMIT = new Map<string, { count: number; resetAt: number }>();
+
+function extractBearerOrCookie(request: Request): string | null {
+  const auth = request.headers.get('Authorization');
+  if (auth?.startsWith('Bearer ')) return auth.slice(7).trim();
+  const cookie = request.headers.get('Cookie') ?? '';
+  for (const part of cookie.split(';')) {
+    const [k, ...rest] = part.trim().split('=');
+    if (k === 'vkshop_session') return decodeURIComponent(rest.join('='));
+  }
+  return null;
+}
+
+async function checkRateLimit(env: VkshopEnv, key: string, maxRequests = 60, windowSec = 60): Promise<boolean> {
+  if (env.KV_CACHE) {
+    try {
+      const cur = Number((await env.KV_CACHE.get(`rl:${key}`)) ?? 0);
+      if (cur >= maxRequests) return false;
+      await env.KV_CACHE.put(`rl:${key}`, String(cur + 1), { expirationTtl: windowSec });
+      return true;
+    } catch {
+      // fallback to isolate memory
+    }
+  }
+  const now = Date.now();
+  const rec = IN_MEMORY_RATE_LIMIT.get(key);
+  if (!rec || rec.resetAt < now) {
+    IN_MEMORY_RATE_LIMIT.set(key, { count: 1, resetAt: now + windowSec * 1000 });
+    return true;
+  }
+  if (rec.count >= maxRequests) return false;
+  rec.count += 1;
+  return true;
+}
+
+export function createGatewayApp() {
+  const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
+
+  // Global Request ID, Security Headers & Strict CORS
+  app.use('*', async (c, next) => {
+    const requestId = crypto.randomUUID();
+    c.set('requestId', requestId);
+    c.set('session', null);
+
+    const origin = c.req.header('Origin');
+    const allowedOrigin = c.env.APP_BASE_URL || new URL(c.req.url).origin;
+
+    if (c.req.method === 'OPTIONS') {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'Access-Control-Allow-Origin': origin === allowedOrigin ? origin : allowedOrigin,
+          'Access-Control-Allow-Credentials': 'true',
+          'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-CSRF-Token, Idempotency-Key',
+        },
+      });
+    }
+
+    await next();
+
+    c.header('X-Request-Id', requestId);
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+    c.header(
+      'Content-Security-Policy',
+      "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self' https://checkout.razorpay.com https://sdk.cashfree.com; connect-src 'self' wss: https:;"
+    );
+    if (origin && origin === allowedOrigin) {
+      c.header('Access-Control-Allow-Origin', origin);
+      c.header('Access-Control-Allow-Credentials', 'true');
+    }
+  });
+
+  // Rate limiting on sensitive auth & payment endpoints
+  app.use('/api/v1/auth/*', async (c, next) => {
+    const ip = c.req.header('CF-Connecting-IP') ?? 'local';
+    const allowed = await checkRateLimit(c.env, `auth:${ip}`, 30, 60);
+    if (!allowed) {
+      throw new AppError('Too many authentication requests. Please slow down.', 429, 'RATE_LIMITED');
+    }
+    await next();
+  });
+
+  // Session Hydration Middleware (checks JWT signature AND active DB session revocation)
+  app.use('/api/v1/*', async (c, next) => {
+    const token = extractBearerOrCookie(c.req.raw);
+    const secret = c.env.SESSION_SIGNING_SECRET;
+    if (token && secret) {
+      const claims = await verifySessionToken(token, secret);
+      if (claims) {
+        const tokenHash = await sha256Hex(token);
+        if (claims.kind === 'staff') {
+          const row = await c.env.DB_CONTROL.prepare(
+            'SELECT id FROM admin_sessions WHERE id = ? AND token_hash = ? AND revoked_at IS NULL AND expires_at > ?'
+          )
+            .bind(claims.sid, tokenHash, new Date().toISOString())
+            .first();
+          if (row) c.set('session', claims);
+        } else {
+          const row = await c.env.DB_CUSTOMERS.prepare(
+            'SELECT id FROM customer_sessions WHERE id = ? AND token_hash = ? AND revoked_at IS NULL AND expires_at > ?'
+          )
+            .bind(claims.sid, tokenHash, new Date().toISOString())
+            .first();
+          if (row) c.set('session', claims);
+        }
+      }
+    }
+    await next();
+  });
+
+  // Health & Shard Check
+  app.get('/api/v1/health', async (c) => {
+    const checks = await Promise.all([
+      c.env.DB_CONTROL.prepare('SELECT 1 AS ok').first(),
+      c.env.DB_CUSTOMERS.prepare('SELECT 1 AS ok').first(),
+      c.env.DB_CATALOG.prepare('SELECT 1 AS ok').first(),
+      c.env.DB_ORDERS.prepare('SELECT 1 AS ok').first(),
+      c.env.DB_INVENTORY.prepare('SELECT 1 AS ok').first(),
+      c.env.DB_ANALYTICS.prepare('SELECT 1 AS ok').first(),
+    ]);
+    return c.json(
+      okEnvelope(
+        {
+          service: 'vkshop-gateway',
+          currency: 'INR',
+          timezone: 'Asia/Kolkata',
+          shardsHealthy: checks.every(Boolean),
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  // Super Admin: Analytics, Staff RBAC, Audit Logs, Coupons, Backups
+  app.get('/api/v1/analytics/overview', async (c) => {
+    const session = c.get('session');
+    if (!session || (session.role !== 'super_admin' && session.role !== 'admin')) {
+      throw new AppError('Admin privileges required.', 403, 'FORBIDDEN');
+    }
+    const [orderStats, customerCount, productCount, storageStats, pendingVerifs] = await Promise.all([
+      c.env.DB_ORDERS.prepare(
+        `SELECT COUNT(*) AS total_orders,
+                COALESCE(SUM(CASE WHEN payment_status = 'PAID' THEN total_paise ELSE 0 END), 0) AS paid_revenue_paise,
+                SUM(CASE WHEN payment_status = 'PENDING_VERIFICATION' THEN 1 ELSE 0 END) AS awaiting_verification
+         FROM orders`
+      ).first(),
+      c.env.DB_CUSTOMERS.prepare('SELECT COUNT(*) AS count FROM customers').first<{ count: number }>(),
+      c.env.DB_CATALOG.prepare('SELECT COUNT(*) AS count FROM products WHERE is_active = 1').first<{ count: number }>(),
+      c.env.DB_CONTROL.prepare(
+        'SELECT COALESCE(SUM(used_bytes), 0) AS used_bytes, COALESCE(SUM(max_capacity_bytes), 0) AS capacity_bytes FROM storage_buckets'
+      ).first(),
+      c.env.DB_ORDERS.prepare(
+        "SELECT COUNT(*) AS count FROM payment_verifications WHERE verification_status = 'PENDING'"
+      ).first<{ count: number }>(),
+    ]);
+    return c.json(
+      okEnvelope(
+        {
+          orders: orderStats,
+          customers: customerCount?.count ?? 0,
+          activeProducts: productCount?.count ?? 0,
+          storage: storageStats,
+          pendingVerifications: pendingVerifs?.count ?? 0,
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  app.get('/api/v1/admin/staff', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'super_admin') throw new AppError('Super Admin required.', 403, 'FORBIDDEN');
+    const res = await c.env.DB_CONTROL.prepare(
+      'SELECT id, name, email, role_code, mfa_enabled, is_active, last_login_at, created_at FROM admin_users ORDER BY created_at DESC'
+    ).all();
+    return c.json(okEnvelope({ staff: res.results ?? [] }, c.get('requestId')));
+  });
+
+  app.post('/api/v1/admin/staff', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'super_admin') throw new AppError('Super Admin required.', 403, 'FORBIDDEN');
+    const body = adminCreateSchema.parse(await c.req.json());
+    const id = `adm_${crypto.randomUUID()}`;
+    const { hash, salt } = await hashPassword(body.password);
+    await c.env.DB_CONTROL.prepare(
+      `INSERT INTO admin_users (id, name, email, role_code, password_hash, password_salt)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+      .bind(id, body.name, body.email, body.roleCode, hash, salt)
+      .run();
+    await c.env.DB_CONTROL.prepare(
+      `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
+       VALUES (?, ?, ?, 'STAFF_CREATED', 'admin_user', ?, ?)`
+    )
+      .bind(`aud_${crypto.randomUUID()}`, session.sub, session.role, id, JSON.stringify({ role: body.roleCode }))
+      .run();
+    return c.json(okEnvelope({ id, name: body.name, email: body.email, roleCode: body.roleCode }, c.get('requestId')), 201);
+  });
+
+  app.get('/api/v1/admin/audit-logs', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'super_admin') throw new AppError('Super Admin required.', 403, 'FORBIDDEN');
+    const res = await c.env.DB_CONTROL.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100').all();
+    return c.json(okEnvelope({ logs: res.results ?? [] }, c.get('requestId')));
+  });
+
+  app.get('/api/v1/admin/customers', async (c) => {
+    const session = c.get('session');
+    if (!session || (session.role !== 'super_admin' && session.role !== 'admin')) {
+      throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+    }
+    const res = await c.env.DB_CUSTOMERS.prepare(
+      'SELECT id, full_name, email, phone, is_active, created_at FROM customers ORDER BY created_at DESC LIMIT 100'
+    ).all();
+    return c.json(okEnvelope({ customers: res.results ?? [] }, c.get('requestId')));
+  });
+
+  app.post('/api/v1/admin/coupons', async (c) => {
+    const session = c.get('session');
+    if (!session || (session.role !== 'super_admin' && session.role !== 'admin')) {
+      throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+    }
+    const body = (await c.req.json()) as {
+      code: string;
+      discountType: 'percent' | 'flat';
+      discountValue: number;
+      minOrderPaise?: number;
+      maxDiscountPaise?: number;
+    };
+    const id = `cpn_${crypto.randomUUID()}`;
+    await c.env.DB_ORDERS.prepare(
+      `INSERT INTO coupons (id, code, discount_type, discount_value, min_order_paise, max_discount_paise)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        id,
+        body.code.trim().toUpperCase(),
+        body.discountType,
+        body.discountValue,
+        body.minOrderPaise ?? 0,
+        body.maxDiscountPaise ?? 0
+      )
+      .run();
+    return c.json(okEnvelope({ id, code: body.code.toUpperCase() }, c.get('requestId')), 201);
+  });
+
+  app.get('/api/v1/admin/backups', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'super_admin') throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+    const res = await c.env.DB_CONTROL.prepare('SELECT * FROM backup_records ORDER BY created_at DESC LIMIT 50').all();
+    return c.json(okEnvelope({ backups: res.results ?? [] }, c.get('requestId')));
+  });
+
+  app.post('/api/v1/admin/backups/export', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'super_admin') throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+    const snap = await exportShardSnapshot(c.env.DB_CATALOG, 'catalog', ['categories', 'products']);
+    const id = `bkp_${crypto.randomUUID()}`;
+    const key = `backups/catalog/${id}.json`;
+    const bytes = new TextEncoder().encode(JSON.stringify(snap));
+    if (c.env.R2_PRIMARY) {
+      await c.env.R2_PRIMARY.put(key, bytes, { httpMetadata: { contentType: 'application/json' } });
+    }
+    await c.env.DB_CONTROL.prepare(
+      `INSERT INTO backup_records (id, shard_domain, bucket_id, object_key, checksum_sha256, size_bytes, restore_verified, status)
+       VALUES (?, 'catalog', 'primary', ?, ?, ?, 0, 'CREATED')`
+    )
+      .bind(id, key, snap.checksumSha256, bytes.byteLength)
+      .run();
+    return c.json(okEnvelope({ backupId: id, checksumSha256: snap.checksumSha256, sizeBytes: bytes.byteLength }, c.get('requestId')), 201);
+  });
+
+  // Mount domain service routers under /api/v1
+  const v1 = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
+  v1.route('/', createAuthAndCustomerRoutes());
+  v1.route('/', createCatalogRoutes());
+  v1.route('/', createInventoryRoutes());
+  v1.route('/', createStorageRoutes());
+  v1.route('/', createOrderRoutes());
+  v1.route('/', createPaymentRoutes());
+  app.route('/api/v1', v1);
+
+  // Authenticated WebSocket Real-Time Hub
+  app.all('/ws/realtime', async (c) => {
+    if (!c.env.REALTIME_HUB) {
+      throw new AppError('RealtimeHub Durable Object not configured.', 503, 'REALTIME_UNAVAILABLE');
+    }
+    const id = c.env.REALTIME_HUB.idFromName('global-hub');
+    return c.env.REALTIME_HUB.get(id).fetch(c.req.raw);
+  });
+
+  // Global Safe Error Handler (never leaks stack traces or internal DB details)
+  app.onError((err, c) => {
+    if (err instanceof AppError) {
+      return c.json(errEnvelope(err.code, err.message, err.details, c.get('requestId')), err.status as 400);
+    }
+    if (err instanceof ZodError) {
+      return c.json(
+        errEnvelope('VALIDATION_ERROR', 'Input validation failed.', err.flatten(), c.get('requestId')),
+        400
+      );
+    }
+    const msg = err instanceof Error ? err.message : 'Unexpected server error.';
+    if (/UNIQUE constraint failed/i.test(msg)) {
+      return c.json(errEnvelope('CONFLICT', 'Duplicate resource conflict.', undefined, c.get('requestId')), 409);
+    }
+    return c.json(errEnvelope('INTERNAL_ERROR', 'Internal server error.', undefined, c.get('requestId')), 500);
+  });
+
+  // Static Asset Delivery for Storefront (/), Admin (/admin), and Verifier (/verifier)
+  app.all('*', async (c) => {
+    if (c.env.ASSETS) {
+      return c.env.ASSETS.fetch(c.req.raw);
+    }
+    return c.json(errEnvelope('NOT_FOUND', 'Route not found.'), 404);
+  });
+
+  return app;
+}
+
+const gatewayApp = createGatewayApp();
+export { exportShardSnapshot, verifyAndRestoreSnapshot };
+
+export default {
+  fetch: gatewayApp.fetch,
+};

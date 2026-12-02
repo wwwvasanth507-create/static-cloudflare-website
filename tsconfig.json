@@ -3,14 +3,35 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "lib": ["ES2022", "WebWorker"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["@cloudflare/workers-types", "node"],
+    "jsx": "react-jsx",
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
     "isolatedModules": true,
     "allowImportingTsExtensions": true,
-    "forceConsistentCasingInFileNames": true
+    "forceConsistentCasingInFileNames": true,
+    "baseUrl": ".",
+    "paths": {
+      "@vkshop/shared": ["packages/shared/src/index.ts"],
+      "@vkshop/validation": ["packages/validation/src/index.ts"],
+      "@vkshop/auth": ["packages/auth/src/index.ts"],
+      "@vkshop/database/sqlite-d1": ["packages/database/src/sqlite-d1.ts"],
+      "@vkshop/database": ["packages/database/src/index.ts"],
+      "@vkshop/storage/sigv4": ["packages/storage/src/sigv4.ts"],
+      "@vkshop/storage": ["packages/storage/src/index.ts"],
+      "@vkshop/payments": ["packages/payments/src/index.ts"],
+      "@vkshop/ui": ["packages/ui/src/index.tsx"]
+    }
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "scripts/**/*.ts"]
+  "include": [
+    "apps/**/*.ts",
+    "apps/**/*.tsx",
+    "workers/**/*.ts",
+    "packages/**/*.ts",
+    "packages/**/*.tsx",
+    "tests/**/*.ts",
+    "scripts/**/*.ts"
+  ]
 }
