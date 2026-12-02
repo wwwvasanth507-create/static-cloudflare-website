@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { applyMigrations } from '@vkshop/database';
+import { SqliteD1Database } from '@vkshop/database/sqlite-d1';
 import {
   buildWhatsAppDeepLink,
   calculateCommissionDuePaise,
@@ -6,7 +8,7 @@ import {
   isProductAvailableInAddress,
   lockInCommissionRateChange,
 } from '@vkshop/shared';
-import { createVkshopTestHarness } from '../helpers/test-env.ts';
+import { createVkshopTestHarness, loadDomainMigrations } from '../helpers/test-env.ts';
 
 describe('VKShop Parity — Sellers, Commissions, Regions, Verifiers, Wallet & WhatsApp Queue', () => {
   it('enforces exact VKShop commission carryover math across rate changes', () => {
@@ -281,5 +283,24 @@ describe('VKShop Parity — Sellers, Commissions, Regions, Verifiers, Wallet & W
     expect(aiRes.status).toBe(200);
     const aiJson = (await aiRes.json()) as { data: { reply: string; products: unknown[] } };
     expect(aiJson.data.products.length).toBeGreaterThan(0);
+  });
+
+  it('recovers idempotently from partial ALTER TABLE migrations and concurrent cold-start isolates without 500 error', async () => {
+    const db = new SqliteD1Database();
+    const controlMigs = loadDomainMigrations('control');
+    // Apply only 0001 and 0002 (simulating an existing live D1 database before VKShop parity upgrade)
+    await applyMigrations(db, controlMigs.slice(0, 2));
+
+    // Simulate a partial/raced ALTER TABLE ADD COLUMN before migration_versions recorded 0003
+    await db.prepare("ALTER TABLE admin_users ADD COLUMN staff_type TEXT NOT NULL DEFAULT 'admin'").run();
+
+    // Concurrent isolate migration race must succeed cleanly without duplicate column error
+    const [r1, r2] = await Promise.all([
+      applyMigrations(db, controlMigs),
+      applyMigrations(db, controlMigs),
+    ]);
+    expect(r1.applied.length + r2.applied.length).toBeGreaterThanOrEqual(2);
+    const ver = await db.prepare("SELECT version FROM migration_versions WHERE version = '0004_sessions'").first();
+    expect(ver).toBeTruthy();
   });
 });

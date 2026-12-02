@@ -31,6 +31,20 @@ export { RealtimeHub };
 const INITIALIZED_CONTROLS = new WeakSet<D1Database>();
 const INIT_IN_FLIGHT = new WeakMap<D1Database, Promise<void>>();
 
+async function isShardUpToDate(db: D1Database, latestVersion: string): Promise<boolean> {
+  const hasTable = await db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'migration_versions'")
+    .first()
+    .catch(() => null);
+  if (!hasTable) return false;
+  const row = await db
+    .prepare('SELECT version FROM migration_versions WHERE version = ?')
+    .bind(latestVersion)
+    .first()
+    .catch(() => null);
+  return Boolean(row);
+}
+
 async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
   if (INITIALIZED_CONTROLS.has(env.DB_CONTROL)) return;
   const inflight = INIT_IN_FLIGHT.get(env.DB_CONTROL);
@@ -38,16 +52,14 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
 
   const task = (async () => {
     try {
-      const hasLatest = await env.DB_CONTROL.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'migration_versions'"
-      ).first();
-      const latestApplied = hasLatest
-        ? await env.DB_CONTROL.prepare(
-            "SELECT version FROM migration_versions WHERE version = '0004_sessions'"
-          ).first()
-        : null;
+      const [ctrlOk, custOk, catOk, ordOk] = await Promise.all([
+        isShardUpToDate(env.DB_CONTROL, '0004_sessions'),
+        isShardUpToDate(env.DB_CUSTOMERS, '0002_vkshop_features'),
+        isShardUpToDate(env.DB_CATALOG, '0003_vkshop_features'),
+        isShardUpToDate(env.DB_ORDERS, '0003_vkshop_features'),
+      ]);
 
-      if (!latestApplied) {
+      if (!ctrlOk || !custOk || !catOk || !ordOk) {
         await Promise.all([
           applyMigrations(env.DB_CONTROL, BUNDLED_MIGRATIONS.control),
           applyMigrations(env.DB_CUSTOMERS, BUNDLED_MIGRATIONS.customers),
@@ -473,6 +485,7 @@ export function createGatewayApp() {
       );
     }
     const msg = err instanceof Error ? err.message : 'Unexpected server error.';
+    console.error('[VKSHOP_GATEWAY_ERROR]', msg, err);
     if (/UNIQUE constraint failed/i.test(msg)) {
       return c.json(errEnvelope('CONFLICT', 'Duplicate resource conflict.', undefined, c.get('requestId')), 409);
     }

@@ -72,13 +72,14 @@ export async function applyMigrations(
 
   for (const mig of migrations) {
     const checksum = await sha256Hex(mig.sql);
+    const checksumLf = await sha256Hex(mig.sql.replace(/\r\n/g, '\n'));
     const existing = await db
       .prepare('SELECT version, checksum FROM migration_versions WHERE version = ?')
       .bind(mig.version)
       .first<{ version: string; checksum: string }>();
 
     if (existing) {
-      if (existing.checksum !== checksum) {
+      if (existing.checksum !== checksum && existing.checksum !== checksumLf) {
         throw new Error(
           `Migration checksum mismatch for version "${mig.version}". Never alter an already-applied migration.`
         );
@@ -89,11 +90,20 @@ export async function applyMigrations(
 
     const stmts = splitSqlStatements(mig.sql).filter((s) => !/^PRAGMA\s+/i.test(s));
     for (const stmt of stmts) {
-      await db.prepare(stmt).run();
+      try {
+        await db.prepare(stmt).run();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Idempotent recovery if an ADD COLUMN already ran in a concurrent isolate or partial migration
+        if (/^\s*ALTER\s+TABLE\s+[\s\S]*?\s+ADD\s+COLUMN\b/i.test(stmt) && /duplicate column name|already exists/i.test(msg)) {
+          continue;
+        }
+        throw err;
+      }
     }
 
     await db
-      .prepare('INSERT INTO migration_versions (version, description, checksum) VALUES (?, ?, ?)')
+      .prepare('INSERT OR IGNORE INTO migration_versions (version, description, checksum) VALUES (?, ?, ?)')
       .bind(mig.version, mig.description, checksum)
       .run();
 

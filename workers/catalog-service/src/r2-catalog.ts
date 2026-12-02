@@ -205,9 +205,11 @@ export async function loadCatalogSnapshot(env: VkshopEnv): Promise<{
     recordMetric(env, 'r2ClassB', 1);
     if (r2Obj) {
       const snapshot = JSON.parse(await r2Obj.text()) as R2CatalogSnapshot;
-      ISOLATE_SNAPSHOT_CACHE.set(rawCatalogDb, { snapshot, cachedAt: Date.now() });
-      recordMetric(env, 'r2CatalogHit', 1);
-      return { snapshot, servedFrom: 'r2_json' };
+      if ((snapshot.version ?? 1) >= 2) {
+        ISOLATE_SNAPSHOT_CACHE.set(rawCatalogDb, { snapshot, cachedAt: Date.now() });
+        recordMetric(env, 'r2CatalogHit', 1);
+        return { snapshot, servedFrom: 'r2_json' };
+      }
     }
   }
 
