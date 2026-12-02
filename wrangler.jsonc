@@ -3,6 +3,9 @@
   "name": "vkshop-gateway",
   "main": "workers/gateway/src/index.ts",
   "compatibility_date": "2025-05-01",
+  "build": {
+    "command": "npm run build"
+  },
   "assets": {
     "directory": "./dist/client",
     "binding": "ASSETS",
