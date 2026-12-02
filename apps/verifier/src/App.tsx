@@ -76,7 +76,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!user || (user.role !== 'payment_verifier' && user.role !== 'super_admin')) return;
+    if (!user || !['payment_verifier', 'verifier', 'super_admin'].includes(user.role)) return;
     void loadQueue();
     const timer = setInterval(() => void loadQueue(), 15000);
 
@@ -98,7 +98,7 @@ export function App() {
   if (loading) return <LoadingPanel label="Loading VKSHOP Payment Verifier Workbench..." />;
 
   // Unified Role-Based Login Page
-  if (!user || (user.role !== 'payment_verifier' && user.role !== 'super_admin')) {
+  if (!user || !['payment_verifier', 'verifier', 'super_admin'].includes(user.role)) {
     return (
       <UnifiedAuthPage
         portalContext="verifier"
@@ -107,11 +107,11 @@ export function App() {
           window.location.href = '/';
         }}
         onAuthenticated={async (res) => {
-          if (res.user.role === 'customer') {
-            window.location.href = '/';
+          if (res.user.role === 'customer' || res.user.role === 'seller') {
+            window.location.href = res.user.role === 'seller' ? '/?view=seller' : '/';
             return;
           }
-          if (res.user.role === 'admin') {
+          if (['admin', 'sub_admin', 'super_admin'].includes(res.user.role)) {
             window.location.href = '/admin/';
             return;
           }

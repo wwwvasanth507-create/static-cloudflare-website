@@ -4,6 +4,7 @@ import { AppError, OFFICIAL_CLOUDFLARE_FREE_LIMITS, errEnvelope, okEnvelope } fr
 import { adminCreateSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
 import { ZodError } from 'zod';
+import { createAdminRoutes } from '../../admin-service/src/index.ts';
 import { createCatalogRoutes } from '../../catalog-service/src/index.ts';
 import { loadCatalogSnapshot, syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
 import { createAuthAndCustomerRoutes } from '../../customer-service/src/index.ts';
@@ -11,6 +12,7 @@ import { createInventoryRoutes } from '../../inventory-service/src/index.ts';
 import { RealtimeHub } from '../../notification-service/src/index.ts';
 import { createOrderRoutes } from '../../order-service/src/index.ts';
 import { createPaymentRoutes } from '../../payment-service/src/index.ts';
+import { createSellerRoutes } from '../../seller-service/src/index.ts';
 import { createStorageRoutes } from '../../storage-service/src/index.ts';
 import type { GatewayVariables, VkshopEnv } from './env.ts';
 import {
@@ -36,10 +38,16 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
 
   const task = (async () => {
     try {
-      const hasTable = await env.DB_CONTROL.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cloudflare_accounts'"
+      const hasLatest = await env.DB_CONTROL.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'migration_versions'"
       ).first();
-      if (!hasTable) {
+      const latestApplied = hasLatest
+        ? await env.DB_CONTROL.prepare(
+            "SELECT version FROM migration_versions WHERE version = '0004_sessions'"
+          ).first()
+        : null;
+
+      if (!latestApplied) {
         await Promise.all([
           applyMigrations(env.DB_CONTROL, BUNDLED_MIGRATIONS.control),
           applyMigrations(env.DB_CUSTOMERS, BUNDLED_MIGRATIONS.customers),
@@ -132,7 +140,7 @@ export function createGatewayApp() {
     c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
     c.header(
       'Content-Security-Policy',
-      "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self' https://checkout.razorpay.com https://sdk.cashfree.com; connect-src 'self' wss: https:;"
+      "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com; script-src 'self' https://checkout.razorpay.com https://sdk.cashfree.com; connect-src 'self' wss: https:;"
     );
     if (origin && origin === allowedOrigin) {
       c.header('Access-Control-Allow-Origin', origin);
@@ -183,6 +191,13 @@ export function createGatewayApp() {
         if (claims.kind === 'staff') {
           const row = await c.env.DB_CONTROL.prepare(
             'SELECT id FROM admin_sessions WHERE id = ? AND token_hash = ? AND revoked_at IS NULL AND expires_at > ?'
+          )
+            .bind(claims.sid, tokenHash, new Date().toISOString())
+            .first();
+          if (row) c.set('session', claims);
+        } else if (claims.kind === 'seller' || claims.kind === 'verifier') {
+          const row = await c.env.DB_CONTROL.prepare(
+            'SELECT id FROM portal_sessions WHERE id = ? AND token_hash = ? AND revoked_at IS NULL AND expires_at > ?'
           )
             .bind(claims.sid, tokenHash, new Date().toISOString())
             .first();
@@ -433,6 +448,8 @@ export function createGatewayApp() {
   v1.route('/', createStorageRoutes());
   v1.route('/', createOrderRoutes());
   v1.route('/', createPaymentRoutes());
+  v1.route('/', createSellerRoutes());
+  v1.route('/', createAdminRoutes());
   app.route('/api/v1', v1);
 
   // Authenticated WebSocket Real-Time Hub

@@ -1,8 +1,23 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo } from '@vkshop/ui';
+import { ErrorPanel, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, useTheme } from '@vkshop/ui';
+import { VkshopAdminTabs, type VkshopAdminSummary } from './VkshopAdminTabs.tsx';
 
-type AdminTab = 'overview' | 'catalog' | 'inventory' | 'orders' | 'storage' | 'payments' | 'free_tier' | 'security';
+type AdminTab =
+  | 'overview'
+  | 'sellers'
+  | 'commissions'
+  | 'whatsapp'
+  | 'banners'
+  | 'returns'
+  | 'catalog'
+  | 'inventory'
+  | 'orders'
+  | 'storage'
+  | 'payments'
+  | 'sub_admins'
+  | 'free_tier'
+  | 'security';
 
 async function api<T>(url: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(url, { credentials: 'include', ...opts });
@@ -21,10 +36,15 @@ const cardStyle: React.CSSProperties = {
 };
 
 export function App() {
+  const { theme, toggleTheme } = useTheme();
   const [user, setUser] = useState<{ sub: string; name: string; email: string; role: string } | null>(null);
   const [superAdminExists, setSuperAdminExists] = useState(true);
   const [tab, setTab] = useState<AdminTab>('overview');
   const [overview, setOverview] = useState<Record<string, unknown> | null>(null);
+  const [vkSummary, setVkSummary] = useState<VkshopAdminSummary | null>(null);
+  const [whatsappMsgs, setWhatsappMsgs] = useState<Array<Record<string, unknown>>>([]);
+  const [whatsappFilter, setWhatsappFilter] = useState('PENDING');
+  const [notifications, setNotifications] = useState<Array<Record<string, unknown>>>([]);
   const [registry, setRegistry] = useState<{
     accounts: Array<Record<string, unknown>>;
     buckets: Array<Record<string, unknown>>;
@@ -67,20 +87,26 @@ export function App() {
   };
 
   const loadDashboardData = async () => {
-    if (!user || (user.role !== 'super_admin' && user.role !== 'admin')) return;
+    if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role)) return;
     try {
-      const [ov, cat, prd, inv, ord] = await Promise.all([
-        api<Record<string, unknown>>('/api/v1/analytics/overview'),
+      const [ov, cat, prd, inv, ord, vks, wa, notif] = await Promise.all([
+        api<Record<string, unknown>>('/api/v1/analytics/overview').catch(() => null),
         api<{ categories: Array<Record<string, unknown>> }>('/api/v1/categories'),
         api<{ items: Array<Record<string, unknown>> }>('/api/v1/products'),
-        api<{ items: Array<Record<string, unknown>> }>('/api/v1/inventory'),
-        api<{ orders: Array<Record<string, unknown>> }>('/api/v1/admin/orders'),
+        api<{ items: Array<Record<string, unknown>> }>('/api/v1/inventory').catch(() => ({ items: [] })),
+        api<{ orders: Array<Record<string, unknown>> }>('/api/v1/admin/orders').catch(() => ({ orders: [] })),
+        api<VkshopAdminSummary>('/api/v1/admin/vkshop-summary').catch(() => null),
+        api<{ messages: Array<Record<string, unknown>> }>(`/api/v1/admin/whatsapp/messages?status=${whatsappFilter}`).catch(() => ({ messages: [] })),
+        api<{ notifications: Array<Record<string, unknown>> }>('/api/v1/admin/notifications').catch(() => ({ notifications: [] })),
       ]);
       setOverview(ov);
       setCategories(cat.categories);
       setProducts(prd.items);
       setInventory(inv.items);
       setOrders(ord.orders);
+      setVkSummary(vks);
+      setWhatsappMsgs(wa.messages);
+      setNotifications(notif.notifications);
 
       if (user.role === 'super_admin') {
         const [reg, stf, aud, bkp, ft] = await Promise.all([
@@ -107,12 +133,12 @@ export function App() {
 
   useEffect(() => {
     if (user) void loadDashboardData();
-  }, [user]);
+  }, [user, whatsappFilter]);
 
   if (loading) return <LoadingPanel label="Loading VKSHOP Super Admin Console..." />;
 
   // Unified Role-Based Login Page when unauthenticated or unauthorized
-  if (!user || (user.role !== 'super_admin' && user.role !== 'admin')) {
+  if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role)) {
     return (
       <UnifiedAuthPage
         portalContext="admin"
@@ -155,26 +181,43 @@ export function App() {
           <div style={{ marginTop: 4 }}><StatusBadge status={user.role} /></div>
         </div>
 
-        {(['overview', 'catalog', 'inventory', 'orders', 'storage', 'payments', 'free_tier', 'security'] as AdminTab[]).map((t) => (
+        {(
+          [
+            ['overview', 'Overview'],
+            ['sellers', `Sellers (${vkSummary?.stores.filter((s) => s.status === 'Pending').length ?? 0} Pending)`],
+            ['commissions', 'Commissions & Reports'],
+            ['whatsapp', `WhatsApp Queue (${vkSummary?.pendingWhatsappCount ?? 0})`],
+            ['banners', 'Banners, Brands & Notices'],
+            ['returns', 'Returns & Complaints'],
+            ['catalog', 'Catalog & Media'],
+            ['inventory', 'Inventory'],
+            ['orders', 'Orders'],
+            ['storage', 'R2 Storage Pool'],
+            ['payments', 'Payments & UPI'],
+            ['sub_admins', 'Sub-Admins & Settings'],
+            ['free_tier', '$0 Free Tier Rules'],
+            ['security', 'Security & Backups'],
+          ] as Array<[AdminTab, string]>
+        ).map(([t, lbl]) => (
           <button
             key={t}
             onClick={() => setTab(t)}
             style={{
               textAlign: 'left',
-              padding: '10px 14px',
+              padding: '9px 13px',
               borderRadius: 10,
               border: 'none',
               cursor: 'pointer',
               background:
                 tab === t
-                  ? 'linear-gradient(135deg, #1d4ed8 0%, #06b6d4 100%)'
+                  ? 'linear-gradient(135deg, #2563eb 0%, #06b6d4 100%)'
                   : 'transparent',
               color: '#fff',
               fontWeight: 700,
-              textTransform: 'capitalize',
+              fontSize: 13,
             }}
           >
-            {t === 'free_tier' ? '$0 Free Tier Rules' : t}
+            {lbl}
           </button>
         ))}
 
@@ -193,14 +236,44 @@ export function App() {
         </div>
       </aside>
 
-      <main style={{ padding: 24 }}>
+      <main style={{ padding: 24, background: 'var(--bg-primary)', color: 'var(--text-primary)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18 }}>
-          <h1 style={{ margin: 0, fontSize: 22, textTransform: 'capitalize' }}>VKSHOP • {tab}</h1>
-          <VkLogo size={34} />
+          <h1 style={{ margin: 0, fontSize: 22, textTransform: 'capitalize' }}>VKSHOP • {tab.replace('_', ' ')}</h1>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+            <button
+              type="button"
+              onClick={toggleTheme}
+              style={{ border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)', borderRadius: 10, padding: '6px 10px', cursor: 'pointer' }}
+            >
+              {theme === 'dark' ? '☀️ Light' : '🌙 Dark'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('sub_admins')}
+              style={{ border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)', borderRadius: 10, padding: '6px 10px', cursor: 'pointer', fontWeight: 700 }}
+            >
+              🔔 Alerts ({vkSummary?.unreadNotifications ?? 0})
+            </button>
+            <VkLogo size={34} />
+          </div>
         </div>
 
         {notice && <div style={{ ...cardStyle, background: '#dcfce7', borderColor: '#86efac', color: '#065f46', fontWeight: 600 }}>{notice}</div>}
         {error && <ErrorPanel message={error} />}
+
+        <VkshopAdminTabs
+          tab={tab}
+          summary={vkSummary}
+          whatsappMsgs={whatsappMsgs}
+          whatsappFilter={whatsappFilter}
+          onWhatsappFilterChange={setWhatsappFilter}
+          notifications={notifications}
+          categories={categories}
+          api={api}
+          onRefresh={loadDashboardData}
+          setNotice={setNotice}
+          setError={setError}
+        />
 
         {tab === 'overview' && (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 }}>

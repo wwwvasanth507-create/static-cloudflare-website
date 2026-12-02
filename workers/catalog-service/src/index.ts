@@ -1,5 +1,5 @@
 import { hasPermission } from '@vkshop/auth';
-import { AppError, okEnvelope } from '@vkshop/shared';
+import { AppError, formatINR, isProductAvailableInAddress, okEnvelope } from '@vkshop/shared';
 import { categoryCreateSchema, productCreateSchema, reviewCreateSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
@@ -13,12 +13,38 @@ import {
 export function createCatalogRoutes() {
   const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
 
-  // Categories served from Edge Cache / R2 JSON Snapshot (0 D1 reads on steady state)
+  // Categories, Brands & Banners served from Edge Cache / R2 JSON Snapshot (0 D1 reads on steady state)
   app.get('/categories', async (c) => {
     const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
     return c.json(
-      okEnvelope({ categories: snapshot.categories, servedFrom }, c.get('requestId'))
+      okEnvelope(
+        {
+          categories: snapshot.categories,
+          brands: snapshot.brands ?? [],
+          banners: snapshot.banners ?? [],
+          servedFrom,
+        },
+        c.get('requestId')
+      )
     );
+  });
+
+  app.get('/search/suggestions', async (c) => {
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+    const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
+    if (!q) return c.json(okEnvelope({ suggestions: [], servedFrom }, c.get('requestId')));
+    const matches = snapshot.products
+      .filter((p) => `${p.title_en} ${p.title_ta} ${p.brand} ${p.category_name_en} ${p.sku}`.toLowerCase().includes(q))
+      .slice(0, 8)
+      .map((p) => ({
+        id: p.id,
+        slug: p.slug,
+        title: p.title_en,
+        brand: p.brand,
+        pricePaise: p.price_paise,
+        category: p.category_name_en,
+      }));
+    return c.json(okEnvelope({ suggestions: matches, servedFrom }, c.get('requestId')));
   });
 
   // Products served from Edge Cache / R2 JSON Snapshot (0 D1 reads on steady state)
@@ -50,11 +76,18 @@ export function createCatalogRoutes() {
     const product = snapshot.products.find((p) => p.id === idOrSlug || p.slug === idOrSlug);
     if (!product) throw new AppError('Product not found.', 404, 'PRODUCT_NOT_FOUND');
 
-    const reviews = await c.env.DB_CATALOG.prepare(
-      'SELECT * FROM product_reviews WHERE product_id = ? ORDER BY created_at DESC LIMIT 25'
-    )
-      .bind(product.id)
-      .all();
+    const [reviews, questions] = await Promise.all([
+      c.env.DB_CATALOG.prepare(
+        'SELECT * FROM product_reviews WHERE product_id = ? ORDER BY created_at DESC LIMIT 25'
+      )
+        .bind(product.id)
+        .all(),
+      c.env.DB_CATALOG.prepare(
+        'SELECT * FROM product_questions WHERE product_id = ? ORDER BY created_at DESC LIMIT 25'
+      )
+        .bind(product.id)
+        .all(),
+    ]);
 
     const related = snapshot.products
       .filter((p) => p.category_id === product.category_id && p.id !== product.id)
@@ -66,9 +99,135 @@ export function createCatalogRoutes() {
           product: {
             ...product,
             reviews: reviews.results ?? [],
+            questions: questions.results ?? [],
           },
           related,
           servedFrom,
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  app.post('/products/:id/track', async (c) => {
+    const productId = c.req.param('id');
+    const { event } = (await c.req.json().catch(() => ({ event: 'view' }))) as { event?: 'view' | 'click' };
+    const col = event === 'click' ? 'clicks_count' : 'views_count';
+    await c.env.DB_CATALOG.prepare(`UPDATE products SET ${col} = COALESCE(${col}, 0) + 1 WHERE id = ?`)
+      .bind(productId)
+      .run();
+    const session = c.get('session');
+    if (session?.role === 'customer') {
+      await c.env.DB_CUSTOMERS.prepare(
+        `INSERT INTO recently_viewed (customer_id, product_id, viewed_at)
+         VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT(customer_id, product_id) DO UPDATE SET viewed_at = excluded.viewed_at`
+      )
+        .bind(session.sub, productId)
+        .run();
+    }
+    return c.json(okEnvelope({ tracked: true }, c.get('requestId')));
+  });
+
+  app.post('/products/:id/check-availability', async (c) => {
+    const id = c.req.param('id');
+    const { snapshot } = await loadCatalogSnapshot(c.env);
+    const product = snapshot.products.find((p) => p.id === id);
+    if (!product) throw new AppError('Product not found.', 404, 'PRODUCT_NOT_FOUND');
+    const body = (await c.req.json()) as {
+      postalCode?: string;
+      district?: string;
+      state?: string;
+      country?: string;
+    };
+    const parseArr = (raw?: string): string[] => {
+      try {
+        return raw ? (JSON.parse(raw) as string[]) : [];
+      } catch {
+        return [];
+      }
+    };
+    const available = isProductAvailableInAddress(
+      {
+        available_countries: parseArr(product.available_countries_json),
+        available_states: parseArr(product.available_states_json),
+        available_districts: parseArr(product.available_districts_json),
+        available_pincodes: parseArr(product.available_pincodes_json),
+      },
+      {
+        country: body.country ?? 'India',
+        state: body.state ?? null,
+        district: body.district ?? null,
+        postalCode: body.postalCode ?? null,
+      }
+    );
+    return c.json(
+      okEnvelope(
+        {
+          available,
+          deliveryDays: product.delivery_days ?? 4,
+          message: available
+            ? `Available for delivery in ${product.delivery_days ?? 4} days`
+            : 'Currently not deliverable to this PIN code or region',
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  app.post('/products/:id/questions', async (c) => {
+    const session = c.get('session');
+    if (!session) throw new AppError('Sign in required to ask a question.', 401, 'UNAUTHORIZED');
+    const { question } = (await c.req.json()) as { question: string };
+    if (!question?.trim() || question.trim().length < 5) {
+      throw new AppError('Question must be at least 5 characters.', 400, 'INVALID_QUESTION');
+    }
+    const id = `qna_${crypto.randomUUID()}`;
+    await c.env.DB_CATALOG.prepare(
+      'INSERT INTO product_questions (id, product_id, customer_id, customer_name, question) VALUES (?, ?, ?, ?, ?)'
+    )
+      .bind(id, c.req.param('id'), session.sub, session.name, question.trim())
+      .run();
+    return c.json(okEnvelope({ id, question: question.trim() }, c.get('requestId')), 201);
+  });
+
+  // VKShop AI Shopping Assistant powered by R2 JSON Snapshot (Zero extra D1 cost!)
+  app.post('/ai/chat', async (c) => {
+    const { message } = (await c.req.json()) as { message: string };
+    const q = (message || '').trim().toLowerCase();
+    const { snapshot } = await loadCatalogSnapshot(c.env);
+    const budgetMatch = q.match(/(?:under|below|<|less than)\s*(\d{3,6})/);
+    const maxBudgetPaise = budgetMatch ? Number(budgetMatch[1]) * 100 : null;
+    const words = q.split(/[^a-z0-9]+/).filter((w) => w.length >= 3 && !['the', 'for', 'and', 'best', 'with', 'under', 'below'].includes(w));
+
+    let picks = snapshot.products.filter((p) => {
+      if (maxBudgetPaise && p.price_paise > maxBudgetPaise) return false;
+      if (words.length === 0) return true;
+      const hay = `${p.title_en} ${p.brand} ${p.category_name_en} ${p.description_en}`.toLowerCase();
+      return words.some((w) => hay.includes(w));
+    });
+    if (picks.length === 0) {
+      picks = snapshot.products.slice(0, 3);
+    } else {
+      picks = picks.sort((a, b) => b.rating_avg_bps - a.rating_avg_bps).slice(0, 3);
+    }
+
+    const lines = picks.map(
+      (p) => `- **${p.title_en}** (${p.brand}) — **${formatINR(p.price_paise)}** (Rating ${(p.rating_avg_bps / 100).toFixed(1)}★)`
+    );
+    const reply = `### VKShop AI Recommendations\nBased on our live catalog${maxBudgetPaise ? ` under ${formatINR(maxBudgetPaise)}` : ''}:\n${lines.join('\n')}\n\nAsk about delivery timelines, UPI/COD checkout, or specific categories anytime!`;
+
+    return c.json(
+      okEnvelope(
+        {
+          reply,
+          products: picks.map((p) => ({
+            id: p.id,
+            slug: p.slug,
+            title_en: p.title_en,
+            price_paise: p.price_paise,
+            brand: p.brand,
+          })),
         },
         c.get('requestId')
       )

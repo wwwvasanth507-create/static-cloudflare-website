@@ -45,9 +45,10 @@ export function createStorageRoutes() {
       ['product_image', 'product_video', 'product_document', 'store_banner', 'category_image'].includes(
         body.category
       ) &&
-      !hasPermission(session.role, 'catalog:*')
+      !hasPermission(session.role, 'catalog:*', session.permissions) &&
+      session.role !== 'seller'
     ) {
-      throw new AppError('Admin permission required for catalog/store media.', 403, 'FORBIDDEN');
+      throw new AppError('Seller or Admin permission required for catalog/store media.', 403, 'FORBIDDEN');
     }
 
     const router = createStorageRouter(c.env);
@@ -96,9 +97,10 @@ export function createStorageRoutes() {
 
     if (
       ['product_image', 'product_video', 'product_document', 'store_banner', 'category_image'].includes(category) &&
-      !hasPermission(session.role, 'catalog:*')
+      !hasPermission(session.role, 'catalog:*', session.permissions) &&
+      session.role !== 'seller'
     ) {
-      throw new AppError('Admin permission required.', 403, 'FORBIDDEN');
+      throw new AppError('Seller or Admin permission required.', 403, 'FORBIDDEN');
     }
 
     const bytes = new Uint8Array(await file.arrayBuffer());
@@ -206,7 +208,8 @@ export function createStorageRoutes() {
     // Enforce authorization for private customer uploads & order invoices
     if (obj.category === 'order_invoice' || obj.category === 'customer_upload') {
       const session = c.get('session');
-      if (!session || (session.sub !== obj.uploaded_by && session.role !== 'super_admin' && session.role !== 'admin')) {
+      const allowedRoles = ['super_admin', 'admin', 'sub_admin', 'payment_verifier', 'verifier'];
+      if (!session || (session.sub !== obj.uploaded_by && !allowedRoles.includes(session.role))) {
         throw new AppError('Forbidden.', 403, 'FORBIDDEN');
       }
     }

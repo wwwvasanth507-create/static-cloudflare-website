@@ -27,6 +27,8 @@ interface StaffRow {
   name: string;
   email: string;
   role_code: 'super_admin' | 'admin' | 'payment_verifier';
+  staff_type?: string;
+  custom_permissions_json?: string;
   password_hash: string;
   password_salt: string;
   mfa_enabled: number;
@@ -143,6 +145,16 @@ async function completeStaffLogin(params: {
     }
   }
 
+  const effectiveRole = staff.staff_type === 'sub_admin' ? 'sub_admin' : staff.role_code;
+  let customPerms: string[] | undefined;
+  if (effectiveRole === 'sub_admin' && staff.custom_permissions_json) {
+    try {
+      customPerms = JSON.parse(staff.custom_permissions_json) as string[];
+    } catch {
+      customPerms = [];
+    }
+  }
+
   const sessionId = `asess_${crypto.randomUUID()}`;
   const token = await signSessionToken(
     {
@@ -150,8 +162,9 @@ async function completeStaffLogin(params: {
       sid: sessionId,
       email: staff.email,
       name: staff.name,
-      role: staff.role_code,
+      role: effectiveRole,
       kind: 'staff',
+      permissions: customPerms,
       exp: Date.now() + 12 * 3600 * 1000,
     },
     await resolveSessionSecret(env)
@@ -175,28 +188,32 @@ async function completeStaffLogin(params: {
     env.DB_CONTROL.prepare(
       `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json, ip_address)
        VALUES (?, ?, ?, 'STAFF_LOGIN_SUCCESS', 'admin_user', ?, '{}', ?)`
-    ).bind(`aud_${crypto.randomUUID()}`, staff.id, staff.role_code, staff.id, params.ip),
+    ).bind(`aud_${crypto.randomUUID()}`, staff.id, effectiveRole, staff.id, params.ip),
   ]);
 
   return {
-    user: { id: staff.id, name: staff.name, email: staff.email, role: staff.role_code },
+    user: { id: staff.id, name: staff.name, email: staff.email, role: effectiveRole, permissions: customPerms },
     token,
     maxAge: 12 * 3600,
-    redirectTo: staff.role_code === 'payment_verifier' ? '/verifier/' : '/admin/',
+    redirectTo: effectiveRole === 'payment_verifier' ? '/verifier/' : '/admin/',
   };
 }
 
 export function createAuthAndCustomerRoutes() {
   const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
 
-  // Customer Registration
+  // Customer Registration (supports optional username & CID delivery address)
   app.post('/auth/register', async (c) => {
-    const body = customerRegisterSchema.parse(await c.req.json());
-    const existing = await c.env.DB_CUSTOMERS.prepare('SELECT id FROM customers WHERE email = ?')
-      .bind(body.email)
+    const raw = (await c.req.json()) as Record<string, unknown>;
+    const body = customerRegisterSchema.parse(raw);
+    const username = raw.username ? String(raw.username).trim() : null;
+    const existing = await c.env.DB_CUSTOMERS.prepare(
+      'SELECT id FROM customers WHERE email = ? OR (? IS NOT NULL AND username = ?)'
+    )
+      .bind(body.email, username, username)
       .first();
     if (existing) {
-      throw new AppError('An account with this email already exists.', 409, 'EMAIL_EXISTS');
+      throw new AppError('An account with this email or username already exists.', 409, 'EMAIL_EXISTS');
     }
 
     const customerId = `cust_${crypto.randomUUID()}`;
@@ -217,11 +234,11 @@ export function createAuthAndCustomerRoutes() {
     const tokenHash = await sha256Hex(token);
     const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
 
-    await c.env.DB_CUSTOMERS.batch([
+    const stmts: D1PreparedStatement[] = [
       c.env.DB_CUSTOMERS.prepare(
-        `INSERT INTO customers (id, full_name, email, phone, password_hash, password_salt)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).bind(customerId, body.fullName, body.email, body.phone ?? null, hash, salt),
+        `INSERT INTO customers (id, full_name, username, email, phone, password_hash, password_salt)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).bind(customerId, body.fullName, username, body.email, body.phone ?? null, hash, salt),
       c.env.DB_CUSTOMERS.prepare(
         `INSERT INTO customer_preferences (customer_id, language, currency) VALUES (?, ?, 'INR')`
       ).bind(customerId, body.language),
@@ -229,7 +246,45 @@ export function createAuthAndCustomerRoutes() {
         `INSERT INTO customer_sessions (id, customer_id, token_hash, ip_address, expires_at)
          VALUES (?, ?, ?, ?, ?)`
       ).bind(sessionId, customerId, tokenHash, c.req.header('CF-Connecting-IP') ?? null, expiresAt),
-    ]);
+    ];
+
+    const cid = raw.address as Record<string, string> | undefined;
+    if (cid && (cid.postalCode || cid.pin_code || cid.villageCity || cid.village_city || cid.line1)) {
+      const doorNo = cid.doorNo ?? cid.door_no ?? '';
+      const street = cid.street ?? '';
+      const villageCity = cid.villageCity ?? cid.village_city ?? cid.city ?? '';
+      const pinCode = cid.postalCode ?? cid.pin_code ?? '600001';
+      const contactNum = cid.contactNumber ?? cid.contact_number ?? body.phone ?? '9876543210';
+      stmts.push(
+        c.env.DB_CUSTOMERS.prepare(
+          `INSERT INTO customer_addresses (
+            id, customer_id, label, recipient_name, phone, line1, line2, city, state, postal_code, country, is_default,
+            door_no, street, village_city, post_name, taluk_name, district, landmark, contact_number
+          ) VALUES (?, ?, 'Home', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          `addr_${crypto.randomUUID()}`,
+          customerId,
+          body.fullName,
+          contactNum,
+          cid.line1 || `${doorNo} ${street}`.trim() || villageCity || 'Primary Address',
+          cid.landmark ?? '',
+          villageCity || cid.district || 'Chennai',
+          cid.state || 'Tamil Nadu',
+          pinCode,
+          cid.country || 'India',
+          doorNo,
+          street,
+          villageCity,
+          cid.postName ?? cid.post_name ?? '',
+          cid.talukName ?? cid.taluk_name ?? '',
+          cid.district ?? '',
+          cid.landmark ?? '',
+          contactNum
+        )
+      );
+    }
+
+    await c.env.DB_CUSTOMERS.batch(stmts);
 
     c.header('Set-Cookie', cookieHeader('vkshop_session', token, 24 * 3600));
     return c.json(
@@ -244,25 +299,30 @@ export function createAuthAndCustomerRoutes() {
     );
   });
 
-  // Unified Role-Based Login (Customer, Payment Verifier, Admin, Super Admin)
+  // Unified Role-Based Login (Customer, Seller, Seller/Platform Verifier, Sub-Admin, Admin, Super Admin by Email OR Username)
   app.post('/auth/unified-login', async (c) => {
-    const body = loginSchema.parse(await c.req.json());
+    const raw = (await c.req.json()) as { email?: string; identifier?: string; password?: string; totpCode?: string };
+    const identifier = (raw.identifier ?? raw.email ?? '').trim().toLowerCase();
+    const password = String(raw.password ?? '');
+    if (!identifier || !password) {
+      throw new AppError('Username/Email and password are required.', 400, 'INVALID_CREDENTIALS');
+    }
     const ip = c.req.header('CF-Connecting-IP') ?? null;
     const ua = c.req.header('User-Agent') ?? 'Browser';
 
     const staff = await c.env.DB_CONTROL.prepare(
-      `SELECT id, name, email, role_code, password_hash, password_salt, mfa_enabled, mfa_secret, is_active, failed_login_count, locked_until
-       FROM admin_users WHERE email = ?`
+      `SELECT id, name, email, role_code, staff_type, custom_permissions_json, password_hash, password_salt, mfa_enabled, mfa_secret, is_active, failed_login_count, locked_until
+       FROM admin_users WHERE LOWER(email) = ? OR LOWER(IFNULL(username,'')) = ?`
     )
-      .bind(body.email)
+      .bind(identifier, identifier)
       .first<StaffRow>();
 
     if (staff) {
       const result = await completeStaffLogin({
         env: c.env,
         staff,
-        password: body.password,
-        totpCode: body.totpCode,
+        password,
+        totpCode: raw.totpCode,
         ip,
         userAgent: ua,
       });
@@ -272,11 +332,148 @@ export function createAuthAndCustomerRoutes() {
       );
     }
 
+    const seller = await c.env.DB_CONTROL.prepare(
+      `SELECT id, owner_email, owner_username, owner_name, store_name, password_hash, password_salt, status, is_active
+       FROM store_profiles WHERE LOWER(owner_email) = ? OR LOWER(owner_username) = ?`
+    )
+      .bind(identifier, identifier)
+      .first<{
+        id: string;
+        owner_email: string;
+        owner_username: string;
+        owner_name: string;
+        store_name: string;
+        password_hash: string;
+        password_salt: string;
+        status: string;
+        is_active: number;
+      }>();
+
+    if (seller) {
+      if (!seller.is_active) throw new AppError('Seller account is disabled.', 401, 'INVALID_CREDENTIALS');
+      const ok = await verifyPassword(password, seller.password_hash, seller.password_salt);
+      if (!ok) throw new AppError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
+      const sessionId = `ssess_${crypto.randomUUID()}`;
+      const token = await signSessionToken(
+        {
+          sub: seller.id,
+          sid: sessionId,
+          email: seller.owner_email,
+          name: seller.store_name,
+          role: 'seller',
+          kind: 'seller',
+          storeId: seller.id,
+          exp: Date.now() + 12 * 3600 * 1000,
+        },
+        await resolveSessionSecret(c.env)
+      );
+      await c.env.DB_CONTROL.prepare(
+        `INSERT INTO portal_sessions (id, actor_id, actor_kind, token_hash, device_label, ip_address, expires_at)
+         VALUES (?, ?, 'seller', ?, ?, ?, ?)`
+      )
+        .bind(
+          sessionId,
+          seller.id,
+          await sha256Hex(token),
+          ua,
+          ip,
+          new Date(Date.now() + 12 * 3600 * 1000).toISOString()
+        )
+        .run();
+      c.header('Set-Cookie', cookieHeader('vkshop_session', token, 12 * 3600));
+      return c.json(
+        okEnvelope(
+          {
+            user: {
+              id: seller.id,
+              name: seller.store_name,
+              email: seller.owner_email,
+              role: 'seller',
+              storeId: seller.id,
+              storeStatus: seller.status,
+            },
+            token,
+            redirectTo: '/?view=seller',
+          },
+          c.get('requestId')
+        )
+      );
+    }
+
+    const sver = await c.env.DB_CONTROL.prepare(
+      `SELECT id, store_id, username, email, name, password_hash, password_salt, is_suspended, is_active
+       FROM seller_verifiers WHERE LOWER(email) = ? OR LOWER(username) = ?`
+    )
+      .bind(identifier, identifier)
+      .first<{
+        id: string;
+        store_id: string;
+        username: string;
+        email: string;
+        name: string;
+        password_hash: string;
+        password_salt: string;
+        is_suspended: number;
+        is_active: number;
+      }>();
+
+    if (sver) {
+      if (!sver.is_active || sver.is_suspended) {
+        throw new AppError('Your verifier account has been suspended by the seller.', 403, 'ACCOUNT_SUSPENDED');
+      }
+      const ok = await verifyPassword(password, sver.password_hash, sver.password_salt);
+      if (!ok) throw new AppError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
+      const sessionId = `vsess_${crypto.randomUUID()}`;
+      const token = await signSessionToken(
+        {
+          sub: sver.id,
+          sid: sessionId,
+          email: sver.email,
+          name: sver.name,
+          role: 'verifier',
+          kind: 'verifier',
+          storeId: sver.store_id,
+          exp: Date.now() + 12 * 3600 * 1000,
+        },
+        await resolveSessionSecret(c.env)
+      );
+      await c.env.DB_CONTROL.prepare(
+        `INSERT INTO portal_sessions (id, actor_id, actor_kind, token_hash, device_label, ip_address, expires_at)
+         VALUES (?, ?, 'verifier', ?, ?, ?, ?)`
+      )
+        .bind(
+          sessionId,
+          sver.id,
+          await sha256Hex(token),
+          ua,
+          ip,
+          new Date(Date.now() + 12 * 3600 * 1000).toISOString()
+        )
+        .run();
+      c.header('Set-Cookie', cookieHeader('vkshop_session', token, 12 * 3600));
+      return c.json(
+        okEnvelope(
+          {
+            user: {
+              id: sver.id,
+              name: sver.name,
+              email: sver.email,
+              role: 'verifier',
+              storeId: sver.store_id,
+            },
+            token,
+            redirectTo: '/verifier/',
+          },
+          c.get('requestId')
+        )
+      );
+    }
+
     const customer = await c.env.DB_CUSTOMERS.prepare(
       `SELECT id, full_name, email, password_hash, password_salt, is_active, failed_login_count, locked_until
-       FROM customers WHERE email = ?`
+       FROM customers WHERE LOWER(email) = ? OR LOWER(IFNULL(username,'')) = ?`
     )
-      .bind(body.email)
+      .bind(identifier, identifier)
       .first<CustomerRow>();
 
     if (!customer) {
@@ -286,7 +483,7 @@ export function createAuthAndCustomerRoutes() {
     const result = await completeCustomerLogin({
       env: c.env,
       customer,
-      password: body.password,
+      password,
       ip,
     });
     c.header('Set-Cookie', cookieHeader('vkshop_session', result.token, result.maxAge));
@@ -500,6 +697,12 @@ export function createAuthAndCustomerRoutes() {
         )
           .bind(session.sid)
           .run();
+      } else if (session.kind === 'seller' || session.kind === 'verifier') {
+        await c.env.DB_CONTROL.prepare(
+          `UPDATE portal_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
+        )
+          .bind(session.sid)
+          .run();
       } else {
         await c.env.DB_CUSTOMERS.prepare(
           `UPDATE customer_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
@@ -578,8 +781,9 @@ export function createAuthAndCustomerRoutes() {
     }
     await c.env.DB_CUSTOMERS.prepare(
       `INSERT INTO customer_addresses
-       (id, customer_id, label, recipient_name, phone, line1, line2, city, state, postal_code, is_default)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (id, customer_id, label, recipient_name, phone, line1, line2, city, state, postal_code, is_default,
+        door_no, street, village_city, post_name, taluk_name, district, landmark, contact_number)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
       .bind(
         id,
@@ -592,10 +796,96 @@ export function createAuthAndCustomerRoutes() {
         addr.city,
         addr.state,
         addr.postalCode,
-        addr.isDefault ? 1 : 0
+        addr.isDefault ? 1 : 0,
+        addr.doorNo ?? '',
+        addr.street ?? '',
+        addr.villageCity ?? addr.city,
+        addr.postName ?? '',
+        addr.talukName ?? '',
+        addr.district ?? addr.city,
+        addr.landmark ?? '',
+        addr.contactNumber ?? addr.phone
       )
       .run();
     return c.json(okEnvelope({ id, ...addr }, c.get('requestId')), 201);
+  });
+
+  app.get('/customers/dashboard', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'customer') {
+      throw new AppError('Customer authentication required.', 401, 'UNAUTHORIZED');
+    }
+    const [walletRes, rewardsRes, addressesRes, wishlistRes, ticketsRes, recentRes, ordersRes, complaintsRes] =
+      await Promise.all([
+        c.env.DB_CUSTOMERS.prepare('SELECT * FROM wallet_transactions WHERE customer_id = ? ORDER BY created_at DESC LIMIT 50')
+          .bind(session.sub)
+          .all<{ amount_paise: number; tx_type: 'credit' | 'debit' }>(),
+        c.env.DB_CUSTOMERS.prepare('SELECT * FROM reward_points WHERE customer_id = ? ORDER BY created_at DESC LIMIT 50')
+          .bind(session.sub)
+          .all<{ points: number; tx_type: 'credit' | 'debit' }>(),
+        c.env.DB_CUSTOMERS.prepare('SELECT * FROM customer_addresses WHERE customer_id = ? ORDER BY is_default DESC, created_at DESC')
+          .bind(session.sub)
+          .all(),
+        c.env.DB_CUSTOMERS.prepare('SELECT product_id, created_at FROM customer_wishlists WHERE customer_id = ? ORDER BY created_at DESC')
+          .bind(session.sub)
+          .all(),
+        c.env.DB_CUSTOMERS.prepare('SELECT * FROM support_tickets WHERE customer_id = ? ORDER BY created_at DESC LIMIT 30')
+          .bind(session.sub)
+          .all(),
+        c.env.DB_CUSTOMERS.prepare('SELECT product_id, viewed_at FROM recently_viewed WHERE customer_id = ? ORDER BY viewed_at DESC LIMIT 10')
+          .bind(session.sub)
+          .all(),
+        c.env.DB_ORDERS.prepare('SELECT * FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 50')
+          .bind(session.sub)
+          .all(),
+        c.env.DB_CONTROL.prepare('SELECT * FROM complaints WHERE customer_id = ? ORDER BY created_at DESC LIMIT 30')
+          .bind(session.sub)
+          .all(),
+      ]);
+
+    const walletBalancePaise = (walletRes.results ?? []).reduce(
+      (sum, t) => (t.tx_type === 'credit' ? sum + t.amount_paise : sum - t.amount_paise),
+      0
+    );
+    const rewardPointsBalance = (rewardsRes.results ?? []).reduce(
+      (sum, t) => (t.tx_type === 'credit' ? sum + t.points : sum - t.points),
+      0
+    );
+
+    return c.json(
+      okEnvelope(
+        {
+          walletBalancePaise: Math.max(0, walletBalancePaise),
+          walletTransactions: walletRes.results ?? [],
+          rewardPointsBalance: Math.max(0, rewardPointsBalance),
+          rewardTransactions: rewardsRes.results ?? [],
+          addresses: addressesRes.results ?? [],
+          wishlist: wishlistRes.results ?? [],
+          tickets: ticketsRes.results ?? [],
+          recentlyViewed: recentRes.results ?? [],
+          orders: ordersRes.results ?? [],
+          complaints: complaintsRes.results ?? [],
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  app.post('/customers/complaints', async (c) => {
+    const session = c.get('session');
+    if (!session) throw new AppError('Sign in required.', 401, 'UNAUTHORIZED');
+    const body = (await c.req.json()) as { sellerId?: string; orderId?: string; subject: string; description: string };
+    if (!body.subject?.trim() || !body.description?.trim()) {
+      throw new AppError('Subject and description required.', 400, 'INVALID_COMPLAINT');
+    }
+    const id = `cmp_${crypto.randomUUID()}`;
+    await c.env.DB_CONTROL.prepare(
+      `INSERT INTO complaints (id, customer_id, customer_name, seller_id, order_id, subject, description)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(id, session.sub, session.name, body.sellerId ?? null, body.orderId ?? null, body.subject.trim(), body.description.trim())
+      .run();
+    return c.json(okEnvelope({ id, status: 'Open' }, c.get('requestId')), 201);
   });
 
   app.get('/customers/wishlist', async (c) => {

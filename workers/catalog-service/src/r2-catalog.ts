@@ -15,6 +15,17 @@ export interface R2CatalogProduct {
   title_en: string;
   title_ta: string;
   brand: string;
+  seller_id?: string;
+  seller_name?: string;
+  warranty?: string;
+  delivery_days?: number;
+  is_digital?: number;
+  available_countries_json?: string;
+  available_states_json?: string;
+  available_districts_json?: string;
+  available_pincodes_json?: string;
+  views_count?: number;
+  clicks_count?: number;
   description_en: string;
   description_ta: string;
   price_paise: number;
@@ -45,6 +56,8 @@ export interface R2CatalogSnapshot {
   generatedAt: string;
   source: 'r2_json_snapshot';
   categories: Array<Record<string, unknown>>;
+  brands: Array<Record<string, unknown>>;
+  banners: Array<Record<string, unknown>>;
   products: R2CatalogProduct[];
 }
 
@@ -58,8 +71,10 @@ export function invalidateCatalogSnapshotCache(env: VkshopEnv): void {
 }
 
 export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2CatalogSnapshot> {
-  const [catRes, prodRes, mediaRes, varRes, attrRes, stockRes] = await Promise.all([
+  const [catRes, brandRes, bannerRes, prodRes, mediaRes, varRes, attrRes, stockRes] = await Promise.all([
     env.DB_CATALOG.prepare('SELECT * FROM categories WHERE is_active = 1 ORDER BY sort_order ASC, name_en ASC').all(),
+    env.DB_CATALOG.prepare('SELECT * FROM brands ORDER BY name ASC').all(),
+    env.DB_CONTROL.prepare('SELECT * FROM banners WHERE is_active = 1 ORDER BY sort_order ASC, created_at DESC').all(),
     env.DB_CATALOG.prepare(
       `SELECT p.*, c.slug AS category_slug, c.name_en AS category_name_en, c.name_ta AS category_name_ta
        FROM products p JOIN categories c ON c.id = p.category_id
@@ -122,10 +137,12 @@ export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2Catalog
   }));
 
   const snapshot: R2CatalogSnapshot = {
-    version: 1,
+    version: 2,
     generatedAt: new Date().toISOString(),
     source: 'r2_json_snapshot',
     categories: catRes.results ?? [],
+    brands: brandRes.results ?? [],
+    banners: bannerRes.results ?? [],
     products,
   };
 

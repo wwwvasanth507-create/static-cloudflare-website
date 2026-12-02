@@ -39,7 +39,7 @@ async function markPaymentPaidAtomically(params: {
   await params.env.DB_ORDERS.batch([
     params.env.DB_ORDERS.prepare(
       `UPDATE orders
-       SET payment_status = 'PAID', order_status = 'CONFIRMED', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       SET payment_status = 'PAID', order_status = 'CONFIRMED', delivery_stage = 'Confirmed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
        WHERE id = ?`
     ).bind(params.orderId),
     params.env.DB_ORDERS.prepare(
@@ -47,6 +47,33 @@ async function markPaymentPaidAtomically(params: {
        VALUES (?, ?, 'PAYMENT_PENDING', 'CONFIRMED', ?, ?)`
     ).bind(`osh_${crypto.randomUUID()}`, params.orderId, params.actorId, params.note),
   ]);
+
+  // Credit seller store balance/sales & award customer reward points (1 pt per Rs.100)
+  const ordRow = await params.env.DB_ORDERS.prepare('SELECT subtotal_paise FROM orders WHERE id = ?')
+    .bind(params.orderId)
+    .first<{ subtotal_paise: number }>();
+  const oiRows = await params.env.DB_ORDERS.prepare(
+    'SELECT seller_id, line_total_paise FROM order_items WHERE order_id = ?'
+  )
+    .bind(params.orderId)
+    .all<{ seller_id: string | null; line_total_paise: number }>();
+  for (const oi of oiRows.results ?? []) {
+    const sid = oi.seller_id || 'store-vkshop-official';
+    await params.env.DB_CONTROL.prepare(
+      'UPDATE store_profiles SET balance_paise = balance_paise + ?, total_sales_paise = total_sales_paise + ? WHERE id = ?'
+    )
+      .bind(oi.line_total_paise, oi.line_total_paise, sid)
+      .run();
+  }
+  const earnedPts = Math.floor((ordRow?.subtotal_paise ?? 0) / 10000);
+  if (earnedPts > 0) {
+    await params.env.DB_CUSTOMERS.prepare(
+      `INSERT INTO reward_points (id, customer_id, points, tx_type, description, order_id)
+       VALUES (?, ?, ?, 'credit', 'Purchase reward points', ?)`
+    )
+      .bind(`rpt_${crypto.randomUUID()}`, params.customerId, earnedPts, params.orderId)
+      .run();
+  }
 
   await commitInventoryReservation({ db: params.env.DB_INVENTORY, orderId: params.orderId });
   await enqueueOutboxEvent(params.env.DB_ORDERS, {
@@ -520,6 +547,10 @@ export function createPaymentRoutes() {
 
     const conditions: string[] = [];
     const binds: unknown[] = [];
+    if (session.role === 'verifier' && session.storeId) {
+      conditions.push('o.seller_id = ?');
+      binds.push(session.storeId);
+    }
     if (statusFilter && statusFilter !== 'ALL') {
       conditions.push('pv.verification_status = ?');
       binds.push(statusFilter);
@@ -532,7 +563,7 @@ export function createPaymentRoutes() {
 
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const rows = await c.env.DB_ORDERS.prepare(
-      `SELECT pv.*, o.order_number, o.customer_name, o.customer_email, p.amount_paise, p.provider
+      `SELECT pv.*, o.order_number, o.customer_name, o.customer_email, o.seller_id, p.amount_paise, p.provider
        FROM payment_verifications pv
        JOIN orders o ON o.id = pv.order_id
        JOIN payments p ON p.id = pv.payment_id
@@ -550,8 +581,13 @@ export function createPaymentRoutes() {
          SUM(CASE WHEN pv.verification_status = 'REJECTED' THEN 1 ELSE 0 END) AS rejected_count,
          SUM(CASE WHEN pv.verification_status = 'DISPUTED' THEN 1 ELSE 0 END) AS disputed_count,
          COALESCE(SUM(CASE WHEN pv.verification_status = 'APPROVED' THEN p.amount_paise ELSE 0 END), 0) AS total_verified_paise
-       FROM payment_verifications pv JOIN payments p ON p.id = pv.payment_id`
-    ).first();
+       FROM payment_verifications pv
+       JOIN orders o ON o.id = pv.order_id
+       JOIN payments p ON p.id = pv.payment_id
+       ${session.role === 'verifier' && session.storeId ? 'WHERE o.seller_id = ?' : ''}`
+    )
+      .bind(...(session.role === 'verifier' && session.storeId ? [session.storeId] : []))
+      .first();
 
     return c.json(
       okEnvelope(
@@ -586,6 +622,14 @@ export function createPaymentRoutes() {
       }>();
 
     if (!verif) throw new AppError('Verification record not found.', 404, 'VERIFICATION_NOT_FOUND');
+    if (session.role === 'verifier' && session.storeId) {
+      const ordStore = await c.env.DB_ORDERS.prepare('SELECT seller_id FROM orders WHERE id = ?')
+        .bind(verif.order_id)
+        .first<{ seller_id: string | null }>();
+      if (ordStore?.seller_id !== session.storeId) {
+        throw new AppError('Forbidden: order belongs to another seller store.', 403, 'FORBIDDEN');
+      }
+    }
     if (verif.customer_id === session.sub) {
       throw new AppError('Self-approval is strictly prohibited.', 403, 'SELF_APPROVAL_PROHIBITED');
     }

@@ -8,7 +8,9 @@ export interface SessionClaims {
   email: string;
   name: string;
   role: UserRole;
-  kind: 'customer' | 'staff';
+  kind: 'customer' | 'seller' | 'verifier' | 'staff';
+  storeId?: string | null;
+  permissions?: string[];
   exp: number;
 }
 
@@ -232,7 +234,19 @@ export async function verifyInternalHeaders(params: {
 
 export const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
   customer: ['catalog:read', 'cart:*', 'orders:own', 'profile:own'],
+  seller: ['seller:*', 'catalog:own', 'orders:own_store', 'verifiers:own_store', 'commissions:own'],
+  verifier: ['payments:read', 'payments:verify', 'payments:reject', 'orders:verify'],
   payment_verifier: ['payments:read', 'payments:verify', 'payments:reject', 'payments:escalate'],
+  sub_admin: [
+    'catalog:*',
+    'orders:read',
+    'orders:update',
+    'sellers:review',
+    'banners:*',
+    'complaints:*',
+    'whatsapp:*',
+    'analytics:read',
+  ],
   admin: [
     'catalog:*',
     'orders:read',
@@ -240,13 +254,18 @@ export const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'inventory:*',
     'customers:read',
     'coupons:*',
+    'sellers:*',
+    'commissions:*',
+    'banners:*',
+    'complaints:*',
+    'whatsapp:*',
     'analytics:read',
   ],
   super_admin: ['*'],
 };
 
-export function hasPermission(role: UserRole, required: string): boolean {
-  const perms = ROLE_PERMISSIONS[role] ?? [];
+export function hasPermission(role: UserRole, required: string, customPermissions?: string[]): boolean {
+  const perms = customPermissions && customPermissions.length > 0 ? customPermissions : (ROLE_PERMISSIONS[role] ?? []);
   if (perms.includes('*') || perms.includes(required)) return true;
   const [prefix] = required.split(':');
   return perms.includes(`${prefix}:*`);

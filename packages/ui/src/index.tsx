@@ -1,5 +1,5 @@
-import React, { createContext, useContext, useState } from 'react';
-import { I18N_DICTIONARY, type LanguageCode } from '@vkshop/shared';
+import React, { createContext, useContext, useEffect, useState } from 'react';
+import { formatINR, I18N_DICTIONARY, type LanguageCode, type UserRole } from '@vkshop/shared';
 import './theme.css';
 
 interface I18nCtx {
@@ -40,6 +40,45 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
 
 export function useI18n() {
   return useContext(I18nContext);
+}
+
+/* ---------- Light / Dark Theme Provider (matching VKShop theme toggle) ---------- */
+interface ThemeCtx {
+  theme: 'light' | 'dark';
+  toggleTheme: () => void;
+}
+
+const ThemeContext = createContext<ThemeCtx>({
+  theme: 'light',
+  toggleTheme: () => {},
+});
+
+export function ThemeProvider({ children }: { children: React.ReactNode }) {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      const saved = localStorage.getItem('vkshop-theme');
+      return saved === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
+  useEffect(() => {
+    try {
+      document.documentElement.setAttribute('data-theme', theme);
+      localStorage.setItem('vkshop-theme', theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+
+  return <ThemeContext.Provider value={{ theme, toggleTheme }}>{children}</ThemeContext.Provider>;
+}
+
+export function useTheme() {
+  return useContext(ThemeContext);
 }
 
 export function getLogoUrl(): string {
@@ -88,7 +127,7 @@ export function VkLogo({
             VKSHOP
           </span>
           {subtitle && (
-            <small style={{ fontSize: 10.5, fontWeight: 600, color: lightText ? '#cbd5e1' : '#64748b' }}>
+            <small style={{ fontSize: 10.5, fontWeight: 600, color: lightText ? '#cbd5e1' : 'var(--text-muted)' }}>
               {subtitle}
             </small>
           )}
@@ -98,25 +137,71 @@ export function VkLogo({
   );
 }
 
+/* ---------- First-Visit Splash Preloader (ported from VKShop base.html) ---------- */
+export function VkPreloader() {
+  const [visible, setVisible] = useState<boolean>(() => {
+    try {
+      return !sessionStorage.getItem('vkshop_splash_shown');
+    } catch {
+      return false;
+    }
+  });
+  const [fading, setFading] = useState(false);
+
+  useEffect(() => {
+    if (!visible) return;
+    try {
+      sessionStorage.setItem('vkshop_splash_shown', 'true');
+    } catch {
+      // ignore
+    }
+    const t1 = setTimeout(() => setFading(true), 1050);
+    const t2 = setTimeout(() => setVisible(false), 1500);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [visible]);
+
+  if (!visible) return null;
+
+  return (
+    <div className={`vk-preloader-overlay ${fading ? 'fade-out' : ''}`} id="vkshop-preloader">
+      <div className="vk-preloader-ring">
+        <img src={getLogoUrl()} alt="VKSHOP Logo" />
+      </div>
+      <div style={{ marginTop: 18, textAlign: 'center' }}>
+        <div className="vk-wordmark" style={{ fontSize: 28 }}>VKSHOP</div>
+        <div style={{ color: 'var(--text-secondary)', fontSize: 13.5, fontWeight: 600, marginTop: 4 }}>
+          Your Smart Shopping Destination • Seamless Shopping &amp; Trusted Sellers
+        </div>
+      </div>
+      <div className="vk-preloader-bar">
+        <div className="vk-preloader-fill" />
+      </div>
+    </div>
+  );
+}
+
 export function StatusBadge({ status }: { status: string }) {
   const upper = status.toUpperCase();
-  let bg = '#e2e8f0';
-  let color = '#0f172a';
-  if (['PAID', 'APPROVED', 'ACTIVE', 'HEALTHY', 'DELIVERED', 'VERIFIED', 'CONFIRMED'].includes(upper)) {
+  let bg = 'var(--bg-tertiary)';
+  let color = 'var(--text-primary)';
+  if (['PAID', 'APPROVED', 'ACTIVE', 'HEALTHY', 'DELIVERED', 'VERIFIED', 'CONFIRMED', 'SENT', 'RESOLVED'].includes(upper)) {
     bg = 'linear-gradient(135deg, #dcfce7, #d1fae5)';
     color = '#065f46';
   } else if (
-    ['PENDING', 'PENDING_VERIFICATION', 'CREATED', 'DEGRADED', 'ESCALATED', 'PACKED', 'SHIPPED'].includes(upper)
+    ['PENDING', 'PENDING_VERIFICATION', 'CREATED', 'DEGRADED', 'ESCALATED', 'PACKED', 'SHIPPED', 'ORDERED', 'REQUESTED', 'SUBMITTED', 'SENDING', 'IN PROGRESS', 'IN_PROGRESS', 'OUT FOR DELIVERY'].includes(upper)
   ) {
     bg = 'linear-gradient(135deg, #fef3c7, #ffedd5)';
     color = '#9a3412';
-  } else if (['FAILED', 'REJECTED', 'OFFLINE', 'DISPUTED', 'CANCELLED'].includes(upper)) {
+  } else if (['FAILED', 'REJECTED', 'OFFLINE', 'DISPUTED', 'CANCELLED', 'SUSPENDED', 'RETURNED', 'REFUNDED'].includes(upper)) {
     bg = 'linear-gradient(135deg, #fee2e2, #fce7f3)';
     color = '#9f1239';
-  } else if (upper === 'SUPER_ADMIN' || upper === 'ADMIN') {
+  } else if (upper === 'SUPER_ADMIN' || upper === 'ADMIN' || upper === 'SUB_ADMIN') {
     bg = 'linear-gradient(135deg, #ede9fe, #fae8ff)';
     color = '#6b21a8';
-  } else if (upper === 'PAYMENT_VERIFIER') {
+  } else if (upper === 'PAYMENT_VERIFIER' || upper === 'VERIFIER' || upper === 'SELLER') {
     bg = 'linear-gradient(135deg, #cffafe, #dbeafe)';
     color = '#155e75';
   }
@@ -144,11 +229,11 @@ export function LoadingPanel({ label = 'Loading...' }: { label?: string }) {
       style={{
         padding: 28,
         textAlign: 'center',
-        color: '#475569',
-        background: '#ffffff',
+        color: 'var(--text-secondary)',
+        background: 'var(--bg-secondary)',
         borderRadius: 14,
-        border: '1px solid #e2e8f0',
-        boxShadow: '0 4px 14px rgba(15, 23, 42, 0.06)',
+        border: '1px solid var(--border-color)',
+        boxShadow: 'var(--shadow-sm)',
       }}
     >
       {label}
@@ -175,16 +260,166 @@ export function ErrorPanel({ message }: { message: string }) {
   );
 }
 
+/* ---------- Floating Gemini AI Shopping Assistant Drawer (ported from ai_assistant.js) ---------- */
+export function AiAssistantWidget({ onOpenProduct }: { onOpenProduct?: (slug: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [input, setInput] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [messages, setMessages] = useState<
+    Array<{
+      sender: 'bot' | 'user';
+      text: string;
+      products?: Array<{ id: string; slug: string; title_en: string; price_paise: number; brand: string }>;
+    }>
+  >([
+    {
+      sender: 'bot',
+      text: 'Hello! I am your VKShop AI Store Assistant. Ask me for product recommendations, deals under a budget, or delivery options!',
+    },
+  ]);
+
+  const sendPrompt = async (q: string) => {
+    const trimmed = q.trim();
+    if (!trimmed || busy) return;
+    setMessages((prev) => [...prev, { sender: 'user', text: trimmed }]);
+    setInput('');
+    setBusy(true);
+    try {
+      const res = await fetch('/api/v1/ai/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: trimmed }),
+      });
+      const json = (await res.json()) as {
+        data?: {
+          reply: string;
+          products?: Array<{ id: string; slug: string; title_en: string; price_paise: number; brand: string }>;
+        };
+      };
+      setMessages((prev) => [
+        ...prev,
+        {
+          sender: 'bot',
+          text: json.data?.reply || 'Browse our Featured Products section for top deals today!',
+          products: json.data?.products,
+        },
+      ]);
+    } catch {
+      setMessages((prev) => [
+        ...prev,
+        { sender: 'bot', text: 'I can help find trending deals across Electronics, Fashion, Home & Books!' },
+      ]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        id="gemini-ai-floating-btn"
+        className="gemini-ai-floating-btn"
+        onClick={() => setOpen((v) => !v)}
+        aria-label="Open VKShop AI Shopping Assistant"
+      >
+        <span>✨ Ask VKShop AI</span>
+      </button>
+
+      {open && (
+        <div id="gemini-ai-drawer" className="gemini-ai-drawer">
+          <div className="gemini-ai-header">
+            <strong style={{ fontSize: 14 }}>✨ VKShop AI Store Assistant</strong>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              style={{ background: 'none', border: 'none', color: '#fff', fontSize: 20, cursor: 'pointer', lineHeight: 1 }}
+            >
+              ×
+            </button>
+          </div>
+
+          <div className="gemini-ai-body">
+            {messages.map((m, idx) => (
+              <div key={idx} className={`gemini-msg ${m.sender}`}>
+                <div style={{ whiteSpace: 'pre-wrap' }}>{m.text.replace(/\*\*/g, '').replace(/^###\s*/gm, '')}</div>
+                {m.products && m.products.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginTop: 8 }}>
+                    {m.products.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => {
+                          if (onOpenProduct) onOpenProduct(p.slug);
+                          setOpen(false);
+                        }}
+                        style={{
+                          textAlign: 'left',
+                          padding: '6px 9px',
+                          borderRadius: 8,
+                          border: '1px solid var(--border-color)',
+                          background: 'var(--bg-tertiary)',
+                          color: 'var(--primary)',
+                          cursor: 'pointer',
+                          fontSize: 12,
+                          fontWeight: 700,
+                        }}
+                      >
+                        {p.title_en} — {formatINR(p.price_paise)} →
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button type="button" className="gemini-ai-badge-btn" onClick={() => sendPrompt('Top deals under 2000')}>
+                🔥 Deals under ₹2,000
+              </button>
+              <button type="button" className="gemini-ai-badge-btn" onClick={() => sendPrompt('Best electronics')}>
+                📱 Electronics
+              </button>
+              <button type="button" className="gemini-ai-badge-btn" onClick={() => sendPrompt('Traditional gifts')}>
+                🎁 Heritage Gifts
+              </button>
+            </div>
+          </div>
+
+          <form
+            className="gemini-ai-footer"
+            onSubmit={(e) => {
+              e.preventDefault();
+              sendPrompt(input);
+            }}
+          >
+            <input
+              className="gemini-ai-input"
+              placeholder="Ask AI (e.g. best deals under 5000)..."
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+            />
+            <button type="submit" className="gemini-ai-send" disabled={busy}>
+              {busy ? '...' : 'Send'}
+            </button>
+          </form>
+        </div>
+      )}
+    </>
+  );
+}
+
 export interface UnifiedUserPayload {
   id: string;
   name: string;
   email: string;
-  role: 'customer' | 'payment_verifier' | 'admin' | 'super_admin';
+  role: UserRole;
+  storeId?: string | null;
+  storeStatus?: string;
+  permissions?: string[];
 }
 
 /**
- * Unified Role-Based Login Page used consistently across Storefront (/), Admin (/admin/), and Verifier (/verifier/).
- * Server determines the authoritative role & redirect target; browser never chooses or escalates roles.
+ * Unified Role-Based Login + VKShop Customer/Seller KYC Registration Page.
  */
 export function UnifiedAuthPage({
   portalContext,
@@ -200,6 +435,7 @@ export function UnifiedAuthPage({
   const [mode, setMode] = useState<'login' | 'register' | 'reset' | 'bootstrap'>(
     !superAdminExists && portalContext === 'admin' ? 'bootstrap' : 'login'
   );
+  const [regRole, setRegRole] = useState<'customer' | 'seller'>('customer');
   const [needMfa, setNeedMfa] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -218,7 +454,7 @@ export function UnifiedAuthPage({
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          email: String(fd.get('email') || ''),
+          identifier: String(fd.get('email') || ''),
           password: String(fd.get('password') || ''),
           totpCode: String(fd.get('totpCode') || '').trim() || undefined,
         }),
@@ -229,9 +465,7 @@ export function UnifiedAuthPage({
         error?: { code?: string; message?: string };
       };
       if (!res.ok || !json.ok || !json.data) {
-        if (json.error?.code === 'MFA_REQUIRED') {
-          setNeedMfa(true);
-        }
+        if (json.error?.code === 'MFA_REQUIRED') setNeedMfa(true);
         throw new Error(json.error?.message || 'Sign in failed');
       }
       onAuthenticated(json.data);
@@ -247,16 +481,67 @@ export function UnifiedAuthPage({
     setBusy(true);
     setError(null);
     const fd = new FormData(e.currentTarget);
+    const pass = String(fd.get('password') || '');
+    const confirmPass = String(fd.get('confirm_password') || '');
+    if (confirmPass && pass !== confirmPass) {
+      setBusy(false);
+      setError('Password and Confirm Password do not match.');
+      return;
+    }
+
     try {
+      if (regRole === 'seller') {
+        const res = await fetch('/api/v1/sellers/register', {
+          method: 'POST',
+          credentials: 'include',
+          body: fd,
+        });
+        const json = (await res.json()) as {
+          ok: boolean;
+          data?: { storeId: string; storeName: string; status: string; token: string };
+          error?: { message?: string };
+        };
+        if (!res.ok || !json.ok || !json.data) {
+          throw new Error(json.error?.message || 'Seller registration failed');
+        }
+        onAuthenticated({
+          user: {
+            id: json.data.storeId,
+            name: json.data.storeName,
+            email: String(fd.get('email') || ''),
+            role: 'seller',
+            storeId: json.data.storeId,
+            storeStatus: json.data.status,
+          },
+          token: json.data.token,
+          redirectTo: '/?view=seller',
+        });
+        return;
+      }
+
       const res = await fetch('/api/v1/auth/register', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          fullName: String(fd.get('fullName') || ''),
+          username: String(fd.get('username') || '').trim() || undefined,
+          fullName: String(fd.get('fullName') || fd.get('username') || '').trim(),
           email: String(fd.get('email') || ''),
-          phone: String(fd.get('phone') || '').trim() || undefined,
-          password: String(fd.get('password') || ''),
+          phone: String(fd.get('contact_number') || fd.get('phone') || '').trim() || undefined,
+          password: pass,
+          address: {
+            doorNo: String(fd.get('door_no') || ''),
+            street: String(fd.get('street') || ''),
+            villageCity: String(fd.get('village_city') || ''),
+            postName: String(fd.get('post_name') || ''),
+            talukName: String(fd.get('taluk_name') || ''),
+            district: String(fd.get('district') || ''),
+            state: String(fd.get('state') || ''),
+            country: String(fd.get('country') || 'India'),
+            postalCode: String(fd.get('pin_code') || ''),
+            landmark: String(fd.get('landmark') || ''),
+            contactNumber: String(fd.get('contact_number') || ''),
+          },
         }),
       });
       const json = (await res.json()) as {
@@ -345,34 +630,29 @@ export function UnifiedAuthPage({
       <div className="vk-auth-grid">
         <div className="vk-auth-showcase">
           <div>
-            <VkLogo size={54} lightText subtitle="Unified Edge Identity Portal" />
-            <h1>One Sign-In for Every VKSHOP Experience</h1>
+            <VkLogo size={54} lightText subtitle="Unified Cloudflare Edge Identity" />
+            <h1>Sign In to VKSHOP</h1>
             <p>
-              Enter your VKSHOP email and password. Our Cloudflare edge gateway automatically verifies your role, MFA status, and routes you to your authorized workspace.
+              Enter your Username or Email and Password. Our edge gateway automatically routes Customers, Sellers, Verifiers, Sub-Admins, and Super Admin to their exact dashboard.
             </p>
           </div>
 
           <div className="vk-role-cards">
             <div className="vk-role-chip">
-              <span>
-                <span className="vk-role-dot" style={{ background: '#06b6d4' }} />
-                <strong>Customers</strong>
-              </span>
-              <span style={{ color: '#93c5fd' }}>Storefront &amp; Orders → /</span>
+              <span><span className="vk-role-dot" style={{ background: '#06b6d4' }} /><strong>Customers</strong></span>
+              <span style={{ color: '#93c5fd' }}>Storefront, Wallet &amp; Orders → /</span>
             </div>
             <div className="vk-role-chip">
-              <span>
-                <span className="vk-role-dot" style={{ background: '#f59e0b' }} />
-                <strong>Super Admin &amp; Admins</strong>
-              </span>
-              <span style={{ color: '#fcd34d' }}>Command Center → /admin/</span>
+              <span><span className="vk-role-dot" style={{ background: '#10b981' }} /><strong>Sellers (KYC Verified)</strong></span>
+              <span style={{ color: '#6ee7b7' }}>Seller Portal &amp; Catalog → /?view=seller</span>
             </div>
             <div className="vk-role-chip">
-              <span>
-                <span className="vk-role-dot" style={{ background: '#ec4899' }} />
-                <strong>Payment Verifiers</strong>
-              </span>
+              <span><span className="vk-role-dot" style={{ background: '#ec4899' }} /><strong>Payment Verifiers</strong></span>
               <span style={{ color: '#f9a8d4' }}>Live UPI Queue → /verifier/</span>
+            </div>
+            <div className="vk-role-chip">
+              <span><span className="vk-role-dot" style={{ background: '#f59e0b' }} /><strong>Super Admin &amp; Sub-Admins</strong></span>
+              <span style={{ color: '#fcd34d' }}>Admin Control Center → /admin/</span>
             </div>
           </div>
 
@@ -384,7 +664,7 @@ export function UnifiedAuthPage({
                 onClick={onCancel}
                 style={{ background: 'none', border: 'none', color: '#38bdf8', cursor: 'pointer', fontWeight: 700 }}
               >
-                ← Back to Store
+                ← Back to VKSHOP
               </button>
             )}
           </div>
@@ -392,18 +672,18 @@ export function UnifiedAuthPage({
 
         <div className="vk-auth-card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <VkLogo size={38} subtitle="Single Sign-On" />
+            <VkLogo size={36} subtitle="Single Sign-On" />
             <span
               style={{
                 fontSize: 11,
                 fontWeight: 700,
                 padding: '4px 10px',
                 borderRadius: 999,
-                background: '#eff6ff',
-                color: '#1d4ed8',
+                background: 'var(--primary-light)',
+                color: 'var(--primary)',
               }}
             >
-              TLS • PBKDF2 • MFA
+              Serverless Edge Auth
             </span>
           </div>
 
@@ -411,31 +691,22 @@ export function UnifiedAuthPage({
             <button
               type="button"
               className={`vk-auth-tab ${mode === 'login' ? 'active' : ''}`}
-              onClick={() => {
-                setMode('login');
-                setError(null);
-              }}
+              onClick={() => { setMode('login'); setError(null); }}
             >
               Sign In
             </button>
             <button
               type="button"
               className={`vk-auth-tab ${mode === 'register' ? 'active' : ''}`}
-              onClick={() => {
-                setMode('register');
-                setError(null);
-              }}
+              onClick={() => { setMode('register'); setError(null); }}
             >
-              Register
+              Create Account
             </button>
             {!superAdminExists && (
               <button
                 type="button"
                 className={`vk-auth-tab ${mode === 'bootstrap' ? 'active' : ''}`}
-                onClick={() => {
-                  setMode('bootstrap');
-                  setError(null);
-                }}
+                onClick={() => { setMode('bootstrap'); setError(null); }}
               >
                 Setup Admin
               </button>
@@ -452,12 +723,12 @@ export function UnifiedAuthPage({
           {mode === 'login' && (
             <form onSubmit={handleLoginSubmit}>
               <div className="vk-input-group">
-                <label>Email Address</label>
-                <input name="email" type="email" required placeholder="you@vkshop.in" autoComplete="email" />
+                <label>Username or Email</label>
+                <input name="email" type="text" required placeholder="Enter your username or email" autoComplete="username" />
               </div>
               <div className="vk-input-group">
                 <label>Password</label>
-                <input name="password" type="password" required placeholder="Enter password" autoComplete="current-password" />
+                <input name="password" type="password" required placeholder="••••••••" autoComplete="current-password" />
               </div>
               {needMfa && (
                 <div className="vk-input-group">
@@ -466,20 +737,20 @@ export function UnifiedAuthPage({
                 </div>
               )}
               <button type="submit" className="vk-btn-grad" style={{ width: '100%' }} disabled={busy}>
-                {busy ? 'Authenticating...' : 'Sign In to VKSHOP'}
+                {busy ? 'Signing In...' : 'Sign In'}
               </button>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 12, fontSize: 12.5 }}>
                 <button
                   type="button"
                   onClick={() => setMode('reset')}
-                  style={{ background: 'none', border: 'none', color: '#1d4ed8', cursor: 'pointer', padding: 0, fontWeight: 600 }}
+                  style={{ background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', padding: 0, fontWeight: 600 }}
                 >
                   Forgot password?
                 </button>
                 <button
                   type="button"
                   onClick={() => setNeedMfa((v) => !v)}
-                  style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', padding: 0 }}
+                  style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: 0 }}
                 >
                   {needMfa ? 'Hide MFA code' : 'Have an MFA code?'}
                 </button>
@@ -489,24 +760,119 @@ export function UnifiedAuthPage({
 
           {mode === 'register' && (
             <form onSubmit={handleRegisterSubmit}>
-              <div className="vk-input-group">
-                <label>Full Name *</label>
-                <input name="fullName" required placeholder="Arun Kumar" />
-              </div>
-              <div className="vk-input-group">
-                <label>10-Digit Indian Mobile</label>
-                <input name="phone" pattern="[6-9][0-9]{9}" placeholder="9876543210" />
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div className="vk-input-group">
+                  <label>Username *</label>
+                  <input name="username" required placeholder="Choose a username" />
+                </div>
+                <div className="vk-input-group">
+                  <label>{regRole === 'seller' ? 'Store Name *' : 'Full Name *'}</label>
+                  <input name={regRole === 'seller' ? 'storeName' : 'fullName'} required placeholder={regRole === 'seller' ? 'My Store' : 'Arun Kumar'} />
+                </div>
               </div>
               <div className="vk-input-group">
                 <label>Email Address *</label>
-                <input name="email" type="email" required placeholder="arun@example.com" />
+                <input name="email" type="email" required placeholder="Enter your email" />
               </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div className="vk-input-group">
+                  <label>Password (min 8 chars) *</label>
+                  <input name="password" type="password" minLength={8} required placeholder="At least 8 characters" />
+                </div>
+                <div className="vk-input-group">
+                  <label>Confirm Password *</label>
+                  <input name="confirm_password" type="password" minLength={8} required placeholder="Re-enter password" />
+                </div>
+              </div>
+
               <div className="vk-input-group">
-                <label>Password (min 8 characters) *</label>
-                <input name="password" type="password" minLength={8} required />
+                <label>Select Account Type</label>
+                <select name="role" value={regRole} onChange={(e) => setRegRole(e.target.value as 'customer' | 'seller')}>
+                  <option value="customer">Customer (Buy products)</option>
+                  <option value="seller">Seller (Sell products &amp; manage inventory)</option>
+                </select>
               </div>
+
+              {regRole === 'customer' ? (
+                <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 12, marginTop: 8 }}>
+                  <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Optional Delivery Address (CID)</div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <div className="vk-input-group"><label>Door No</label><input name="door_no" placeholder="e.g. 4B" /></div>
+                    <div className="vk-input-group"><label>Street</label><input name="street" placeholder="e.g. MG Road" /></div>
+                    <div className="vk-input-group"><label>Village/City name</label><input name="village_city" placeholder="e.g. Chennai" /></div>
+                    <div className="vk-input-group"><label>Post name</label><input name="post_name" placeholder="e.g. Anna Salai PO" /></div>
+                    <div className="vk-input-group"><label>Taluk name</label><input name="taluk_name" placeholder="e.g. Egmore" /></div>
+                    <div className="vk-input-group"><label>District</label><input name="district" placeholder="e.g. Chennai" /></div>
+                    <div className="vk-input-group"><label>State</label><input name="state" placeholder="e.g. Tamil Nadu" /></div>
+                    <div className="vk-input-group"><label>Country</label><input name="country" defaultValue="India" /></div>
+                    <div className="vk-input-group"><label>Pin code</label><input name="pin_code" placeholder="e.g. 600001" /></div>
+                    <div className="vk-input-group"><label>Nearby Landmark</label><input name="landmark" placeholder="Near Metro Station" /></div>
+                  </div>
+                  <div className="vk-input-group"><label>Contact Number</label><input name="contact_number" placeholder="9876543210" /></div>
+                </div>
+              ) : (
+                <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 12, marginTop: 8 }}>
+                  <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 8 }}>Seller Verification &amp; Payment Details (KYC)</div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <div className="vk-input-group">
+                      <label>Seller Contact Phone *</label>
+                      <input name="store_contact" required placeholder="10-digit mobile number" />
+                    </div>
+                    <div className="vk-input-group">
+                      <label>Payment Receiving UPI ID *</label>
+                      <input name="upi_id" required placeholder="yourname@upi" />
+                    </div>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <div className="vk-input-group">
+                      <label>Aadhaar Number (12 digits) *</label>
+                      <input name="aadhaar_number" required placeholder="Enter 12-digit Aadhaar Number" />
+                    </div>
+                    <div className="vk-input-group">
+                      <label>Upload UPI QR Code (Optional)</label>
+                      <input name="qr_code" type="file" accept="image/*" />
+                    </div>
+                    <div className="vk-input-group">
+                      <label>Aadhaar Card Front *</label>
+                      <input name="aadhaar_front" type="file" accept="image/*" required />
+                    </div>
+                    <div className="vk-input-group">
+                      <label>Aadhaar Card Back *</label>
+                      <input name="aadhaar_back" type="file" accept="image/*" required />
+                    </div>
+                    <div className="vk-input-group">
+                      <label>Upload Seller Photo *</label>
+                      <input name="photo" type="file" accept="image/*" required />
+                    </div>
+                    <div className="vk-input-group">
+                      <label>Upload Signature *</label>
+                      <input name="signature" type="file" accept="image/*" required />
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      border: '1px solid #fecaca',
+                      borderRadius: 10,
+                      padding: 10,
+                      background: 'var(--bg-tertiary)',
+                      marginBottom: 10,
+                      fontSize: 12,
+                    }}
+                  >
+                    <strong style={{ color: 'var(--danger)' }}>Legal Agreement:</strong>
+                    <p style={{ margin: '4px 0 6px', color: 'var(--text-secondary)' }}>
+                      If you do not fulfill orders, collect money outside platform rules, or refuse commission, legal proceedings will be initiated against your registered address and phone number.
+                    </p>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, cursor: 'pointer' }}>
+                      <input type="checkbox" name="agreed" required />
+                      <span>I read and agree to the consequences of the legal agreement</span>
+                    </label>
+                  </div>
+                </div>
+              )}
+
               <button type="submit" className="vk-btn-solar" style={{ width: '100%' }} disabled={busy}>
-                {busy ? 'Creating Account...' : 'Create VKSHOP Account'}
+                {busy ? 'Creating Account...' : 'Sign Up'}
               </button>
             </form>
           )}
@@ -543,7 +909,7 @@ export function UnifiedAuthPage({
               <button
                 type="button"
                 onClick={() => setMode('login')}
-                style={{ marginTop: 10, background: 'none', border: 'none', color: '#1d4ed8', cursor: 'pointer', fontWeight: 600 }}
+                style={{ marginTop: 10, background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', fontWeight: 600 }}
               >
                 ← Back to Sign In
               </button>

@@ -1,6 +1,6 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { I18nProvider } from '@vkshop/ui';
+import { I18nProvider, ThemeProvider, VkPreloader } from '@vkshop/ui';
 import { App } from './App.tsx';
 import './styles.css';
 
@@ -12,8 +12,11 @@ if ('serviceWorker' in navigator) {
 
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <I18nProvider>
-      <App />
-    </I18nProvider>
+    <ThemeProvider>
+      <I18nProvider>
+        <VkPreloader />
+        <App />
+      </I18nProvider>
+    </ThemeProvider>
   </React.StrictMode>
 );

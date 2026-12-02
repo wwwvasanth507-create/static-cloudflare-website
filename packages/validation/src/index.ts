@@ -27,12 +27,20 @@ export const addressSchema = z.object({
   label: z.string().trim().min(1).max(30).default('Home'),
   recipientName: z.string().trim().min(2).max(100),
   phone: z.string().trim().regex(/^[6-9]\d{9}$/, 'Valid 10-digit Indian phone number required'),
-  line1: z.string().trim().min(4).max(200),
+  line1: z.string().trim().min(2).max(200),
   line2: z.string().trim().max(200).optional(),
   city: z.string().trim().min(2).max(80),
   state: z.string().trim().min(2).max(80),
   postalCode: z.string().trim().regex(/^\d{6}$/, 'Enter a valid 6-digit Indian PIN code'),
   isDefault: z.boolean().default(false),
+  doorNo: z.string().trim().max(40).optional(),
+  street: z.string().trim().max(120).optional(),
+  villageCity: z.string().trim().max(80).optional(),
+  postName: z.string().trim().max(80).optional(),
+  talukName: z.string().trim().max(80).optional(),
+  district: z.string().trim().max(80).optional(),
+  landmark: z.string().trim().max(120).optional(),
+  contactNumber: z.string().trim().max(20).optional(),
 });
 
 export const categoryCreateSchema = z.object({
@@ -78,7 +86,9 @@ export const checkoutCreateSchema = z.object({
   addressId: z.string().optional(),
   shippingAddress: addressSchema.optional(),
   couponCode: z.string().trim().max(40).optional(),
-  paymentMethod: z.enum(['razorpay', 'cashfree', 'direct_upi']),
+  paymentMethod: z.enum(['razorpay', 'cashfree', 'direct_upi', 'cod', 'wallet_points']),
+  useWallet: z.boolean().optional().default(false),
+  useRewardPoints: z.boolean().optional().default(false),
   items: z
     .array(
       z.object({

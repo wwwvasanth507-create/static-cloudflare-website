@@ -1,6 +1,15 @@
 import { hasPermission } from '@vkshop/auth';
 import { enqueueOutboxEvent } from '@vkshop/database';
-import { AppError, calculateOrderPricing, formatINR, okEnvelope, type CouponRule } from '@vkshop/shared';
+import {
+  AppError,
+  buildWhatsAppDeepLink,
+  calculateOrderPricing,
+  formatINR,
+  formatInternationalPhone,
+  isProductAvailableInAddress,
+  okEnvelope,
+  type CouponRule,
+} from '@vkshop/shared';
 import { cartMutateSchema, checkoutCreateSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
 import { syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
@@ -154,6 +163,7 @@ export function createOrderRoutes() {
     const resolvedLines: Array<{
       productId: string;
       variantId: string | null;
+      sellerId: string;
       sku: string;
       title: string;
       unitPricePaise: number;
@@ -163,11 +173,57 @@ export function createOrderRoutes() {
 
     for (const reqItem of requestedItems) {
       const prod = await c.env.DB_CATALOG.prepare(
-        'SELECT id, sku, title_en, price_paise, gst_bps FROM products WHERE id = ? AND is_active = 1'
+        `SELECT id, sku, title_en, price_paise, gst_bps, seller_id,
+         available_countries_json, available_states_json, available_districts_json, available_pincodes_json
+         FROM products WHERE id = ? AND is_active = 1`
       )
         .bind(reqItem.productId)
-        .first<{ id: string; sku: string; title_en: string; price_paise: number; gst_bps: number }>();
+        .first<{
+          id: string;
+          sku: string;
+          title_en: string;
+          price_paise: number;
+          gst_bps: number;
+          seller_id: string;
+          available_countries_json: string;
+          available_states_json: string;
+          available_districts_json: string;
+          available_pincodes_json: string;
+        }>();
       if (!prod) throw new AppError(`Product ${reqItem.productId} not found.`, 404, 'PRODUCT_NOT_FOUND');
+
+      const parseArr = (s?: string): string[] => {
+        try {
+          return s ? (JSON.parse(s) as string[]) : [];
+        } catch {
+          return [];
+        }
+      };
+      const deliverable = isProductAvailableInAddress(
+        {
+          available_countries: parseArr(prod.available_countries_json),
+          available_states: parseArr(prod.available_states_json),
+          available_districts: parseArr(prod.available_districts_json),
+          available_pincodes: parseArr(prod.available_pincodes_json),
+        },
+        {
+          country: 'India',
+          state: shippingAddress.state,
+          district: shippingAddress.district ?? shippingAddress.city,
+          city: shippingAddress.city,
+          village_city: shippingAddress.villageCity,
+          taluk_name: shippingAddress.talukName,
+          post_name: shippingAddress.postName,
+          postalCode: shippingAddress.postalCode,
+        }
+      );
+      if (!deliverable) {
+        throw new AppError(
+          `Product "${prod.title_en}" is currently unavailable in PIN code ${shippingAddress.postalCode} (${shippingAddress.city}).`,
+          400,
+          'REGION_UNAVAILABLE'
+        );
+      }
 
       let unitPricePaise = prod.price_paise;
       let sku = prod.sku;
@@ -188,6 +244,7 @@ export function createOrderRoutes() {
       resolvedLines.push({
         productId: prod.id,
         variantId: reqItem.variantId ?? null,
+        sellerId: prod.seller_id || 'store-vkshop-official',
         sku,
         title,
         unitPricePaise,
@@ -233,6 +290,52 @@ export function createOrderRoutes() {
       coupon: couponRule,
     });
 
+    // Wallet & Reward Points Deductions (VKShop exact checkout deduction rules)
+    let remainingPayablePaise = pricing.totalPaise;
+    let walletDeductionPaise = 0;
+    let rewardPointsUsed = 0;
+
+    if (body.useWallet && remainingPayablePaise > 0) {
+      const wRows = await c.env.DB_CUSTOMERS.prepare(
+        'SELECT amount_paise, tx_type FROM wallet_transactions WHERE customer_id = ?'
+      )
+        .bind(session.sub)
+        .all<{ amount_paise: number; tx_type: 'credit' | 'debit' }>();
+      const balance = Math.max(
+        0,
+        (wRows.results ?? []).reduce((s, r) => (r.tx_type === 'credit' ? s + r.amount_paise : s - r.amount_paise), 0)
+      );
+      walletDeductionPaise = Math.min(balance, remainingPayablePaise);
+      remainingPayablePaise -= walletDeductionPaise;
+    }
+
+    if (body.useRewardPoints && remainingPayablePaise > 0) {
+      const rRows = await c.env.DB_CUSTOMERS.prepare(
+        'SELECT points, tx_type FROM reward_points WHERE customer_id = ?'
+      )
+        .bind(session.sub)
+        .all<{ points: number; tx_type: 'credit' | 'debit' }>();
+      const pts = Math.max(
+        0,
+        (rRows.results ?? []).reduce((s, r) => (r.tx_type === 'credit' ? s + r.points : s - r.points), 0)
+      );
+      const ptsUsed = Math.min(pts, Math.floor(remainingPayablePaise / 100));
+      rewardPointsUsed = ptsUsed;
+      remainingPayablePaise -= ptsUsed * 100;
+    }
+
+    const dbProvider: 'razorpay' | 'cashfree' | 'direct_upi' =
+      body.paymentMethod === 'razorpay' || body.paymentMethod === 'cashfree'
+        ? body.paymentMethod
+        : 'direct_upi';
+    const isCod = body.paymentMethod === 'cod' && remainingPayablePaise > 0;
+    const isPaidImmediately = remainingPayablePaise === 0;
+    const initialPaymentStatus = isPaidImmediately ? 'PAID' : 'PENDING';
+    const initialOrderStatus = isPaidImmediately || isCod ? 'CONFIRMED' : 'PAYMENT_PENDING';
+    const initialStage = isPaidImmediately || isCod ? 'Confirmed' : 'Ordered';
+    const primarySellerId = resolvedLines[0]?.sellerId || 'store-vkshop-official';
+    const trackingNumber = `TRK-${crypto.randomUUID().slice(0, 10).toUpperCase()}`;
+
     const orderId = `ord_${crypto.randomUUID()}`;
     const orderNumber = `VK-${Date.now().toString(36).toUpperCase()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`;
     const paymentId = `pay_${crypto.randomUUID()}`;
@@ -254,8 +357,10 @@ export function createOrderRoutes() {
         c.env.DB_ORDERS.prepare(
           `INSERT INTO orders
            (id, order_number, customer_id, customer_name, customer_email, shipping_address_json, coupon_code,
-            subtotal_paise, discount_paise, tax_paise, shipping_paise, total_paise, currency, payment_method, payment_status, order_status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, 'PENDING', 'PAYMENT_PENDING')`
+            subtotal_paise, discount_paise, tax_paise, shipping_paise, total_paise, currency,
+            payment_method, payment_channel, payment_status, order_status, delivery_stage,
+            seller_id, tracking_number, courier_partner, wallet_deduction_paise, reward_points_used)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'VKshop Logistics', ?, ?)`
         ).bind(
           orderId,
           orderNumber,
@@ -269,29 +374,38 @@ export function createOrderRoutes() {
           pricing.taxPaise,
           pricing.shippingPaise,
           pricing.totalPaise,
-          body.paymentMethod
+          dbProvider,
+          body.paymentMethod,
+          initialPaymentStatus,
+          initialOrderStatus,
+          initialStage,
+          primarySellerId,
+          trackingNumber,
+          walletDeductionPaise,
+          rewardPointsUsed
         ),
         c.env.DB_ORDERS.prepare(
           `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
-           VALUES (?, ?, NULL, 'PAYMENT_PENDING', ?, 'Order created awaiting authoritative payment')`
-        ).bind(`osh_${crypto.randomUUID()}`, orderId, session.sub),
+           VALUES (?, ?, NULL, ?, ?, ?)`
+        ).bind(`osh_${crypto.randomUUID()}`, orderId, initialOrderStatus, session.sub, `Order created via ${body.paymentMethod}`),
         c.env.DB_ORDERS.prepare(
           `INSERT INTO payments (id, order_id, customer_id, provider, amount_paise, currency, status)
-           VALUES (?, ?, ?, ?, ?, 'INR', 'CREATED')`
-        ).bind(paymentId, orderId, session.sub, body.paymentMethod, pricing.totalPaise),
+           VALUES (?, ?, ?, ?, ?, 'INR', ?)`
+        ).bind(paymentId, orderId, session.sub, dbProvider, Math.max(100, remainingPayablePaise || pricing.totalPaise), isPaidImmediately ? 'PAID' : 'CREATED'),
       ];
 
       for (const line of resolvedLines) {
         stmts.push(
           c.env.DB_ORDERS.prepare(
             `INSERT INTO order_items
-             (id, order_id, product_id, variant_id, sku, title_snapshot, unit_price_paise, gst_bps_snapshot, quantity, line_total_paise)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             (id, order_id, product_id, variant_id, seller_id, sku, title_snapshot, unit_price_paise, gst_bps_snapshot, quantity, line_total_paise)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).bind(
             `oi_${crypto.randomUUID()}`,
             orderId,
             line.productId,
             line.variantId,
+            line.sellerId,
             line.sku,
             line.title,
             line.unitPricePaise,
@@ -303,6 +417,59 @@ export function createOrderRoutes() {
       }
 
       await c.env.DB_ORDERS.batch(stmts);
+
+      // Deduct wallet & points if applied
+      if (walletDeductionPaise > 0) {
+        await c.env.DB_CUSTOMERS.prepare(
+          `INSERT INTO wallet_transactions (id, customer_id, amount_paise, tx_type, description, order_id)
+           VALUES (?, ?, ?, 'debit', 'Order checkout deduction', ?)`
+        ).bind(`wtx_${crypto.randomUUID()}`, session.sub, walletDeductionPaise, orderId).run();
+      }
+      if (rewardPointsUsed > 0) {
+        await c.env.DB_CUSTOMERS.prepare(
+          `INSERT INTO reward_points (id, customer_id, points, tx_type, description, order_id)
+           VALUES (?, ?, ?, 'debit', 'Order checkout points redeem', ?)`
+        ).bind(`rpt_${crypto.randomUUID()}`, session.sub, rewardPointsUsed, orderId).run();
+      }
+      if (isPaidImmediately) {
+        // Credit seller & award purchase reward points
+        for (const line of resolvedLines) {
+          await c.env.DB_CONTROL.prepare(
+            'UPDATE store_profiles SET balance_paise = balance_paise + ?, total_sales_paise = total_sales_paise + ? WHERE id = ?'
+          ).bind(line.unitPricePaise * line.quantity, line.unitPricePaise * line.quantity, line.sellerId).run();
+        }
+        const earned = Math.floor(pricing.subtotalPaise / 10000);
+        if (earned > 0) {
+          await c.env.DB_CUSTOMERS.prepare(
+            `INSERT INTO reward_points (id, customer_id, points, tx_type, description, order_id)
+             VALUES (?, ?, ?, 'credit', 'Purchase reward points', ?)`
+          ).bind(`rpt_${crypto.randomUUID()}`, session.sub, earned, orderId).run();
+        }
+      }
+
+      // Enqueue Live Multi-Admin WhatsApp Message + Admin Bell Notification
+      const waPhone = shippingAddress.contactNumber ?? shippingAddress.phone ?? '';
+      const waText = `Namaste ${session.name}! Your VKSHOP order ${orderNumber} (${formatINR(pricing.totalPaise)}) has been received via ${body.paymentMethod.toUpperCase()}. Track ID: ${trackingNumber}. Thank you for shopping with VKSHOP!`;
+      await c.env.DB_CONTROL.batch([
+        c.env.DB_CONTROL.prepare(
+          `INSERT INTO whatsapp_messages (id, order_id, order_number, customer_name, customer_phone, formatted_phone, message_text, deep_link)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          `wa_${crypto.randomUUID()}`,
+          orderId,
+          orderNumber,
+          session.name,
+          waPhone,
+          formatInternationalPhone(waPhone),
+          waText,
+          buildWhatsAppDeepLink(waPhone, waText)
+        ),
+        c.env.DB_CONTROL.prepare(
+          `INSERT INTO admin_notifications (id, title, message, notif_type, related_id)
+           VALUES (?, 'New Order Received', ?, 'order_created', ?)`
+        ).bind(`notif_${crypto.randomUUID()}`, `Order ${orderNumber} (${formatINR(pricing.totalPaise)}) placed by ${session.name}`, orderId),
+      ]);
+
       await enqueueOutboxEvent(c.env.DB_ORDERS, {
         aggregateType: 'order',
         aggregateId: orderId,
@@ -318,6 +485,7 @@ export function createOrderRoutes() {
         await c.env.DB_ORDERS.prepare('DELETE FROM cart_items WHERE cart_id = ?').bind(cartRow.id).run();
       }
       await syncCatalogToR2Snapshot(c.env);
+      await publishRealtimeEvent(c.env, 'admin:all', 'NEW_ORDER', { orderId, orderNumber, totalPaise: pricing.totalPaise });
     } catch (err) {
       // Compensating release of inventory reservation if DB_ORDERS transaction failed!
       await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId });
@@ -332,6 +500,9 @@ export function createOrderRoutes() {
           paymentId,
           paymentMethod: body.paymentMethod,
           pricing,
+          walletDeductionPaise,
+          rewardPointsUsed,
+          remainingPayablePaise,
           formattedTotal: formatINR(pricing.totalPaise),
         },
         c.get('requestId')
@@ -409,6 +580,36 @@ export function createOrderRoutes() {
     await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId: order.id });
     await syncCatalogToR2Snapshot(c.env);
     return c.json(okEnvelope({ cancelled: true, orderId: order.id }, c.get('requestId')));
+  });
+
+  app.post('/orders/:id/return', async (c) => {
+    const session = c.get('session');
+    if (!session) throw new AppError('Authentication required.', 401, 'UNAUTHORIZED');
+    const featRow = await c.env.DB_CONTROL.prepare(
+      "SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'"
+    ).first<{ setting_value_json: string }>();
+    const feats = featRow ? (JSON.parse(featRow.setting_value_json) as { enableReturns?: boolean }) : { enableReturns: true };
+    if (feats.enableReturns === false) {
+      throw new AppError('Return system is currently disabled by Admin.', 403, 'RETURNS_DISABLED');
+    }
+    const orderId = c.req.param('id');
+    const order = await c.env.DB_ORDERS.prepare('SELECT id, customer_id, seller_id FROM orders WHERE id = ?')
+      .bind(orderId)
+      .first<{ id: string; customer_id: string; seller_id: string | null }>();
+    if (!order || order.customer_id !== session.sub) {
+      throw new AppError('Order not found.', 404, 'ORDER_NOT_FOUND');
+    }
+    const { orderItemId, reason } = (await c.req.json()) as { orderItemId?: string; reason: string };
+    if (!reason?.trim()) throw new AppError('Return reason is required.', 400, 'MISSING_REASON');
+    const retId = `ret_${crypto.randomUUID()}`;
+    await c.env.DB_ORDERS.batch([
+      c.env.DB_ORDERS.prepare(
+        `INSERT INTO return_requests (id, order_id, order_item_id, customer_id, seller_id, reason)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).bind(retId, order.id, orderItemId || order.id, session.sub, order.seller_id ?? 'store-vkshop-official', reason.trim()),
+      c.env.DB_ORDERS.prepare("UPDATE orders SET delivery_stage = 'Returned' WHERE id = ?").bind(order.id),
+    ]);
+    return c.json(okEnvelope({ id: retId, status: 'Pending' }, c.get('requestId')), 201);
   });
 
   app.patch('/admin/orders/:id/status', async (c) => {
