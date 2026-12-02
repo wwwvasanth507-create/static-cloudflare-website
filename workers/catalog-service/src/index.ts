@@ -3,123 +3,42 @@ import { AppError, okEnvelope } from '@vkshop/shared';
 import { categoryCreateSchema, productCreateSchema, reviewCreateSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
-
-async function invalidateCatalogCache(env: VkshopEnv): Promise<void> {
-  if (!env.KV_CACHE) return;
-  try {
-    await env.KV_CACHE.delete('catalog:categories');
-    await env.KV_CACHE.delete('catalog:featured');
-  } catch {
-    // non-fatal
-  }
-}
+import {
+  invalidateCatalogSnapshotCache,
+  loadCatalogSnapshot,
+  queryR2SnapshotProducts,
+  syncCatalogToR2Snapshot,
+} from './r2-catalog.ts';
 
 export function createCatalogRoutes() {
   const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
 
+  // Categories served from Edge Cache / R2 JSON Snapshot (0 D1 reads on steady state)
   app.get('/categories', async (c) => {
-    if (c.env.KV_CACHE) {
-      const cached = await c.env.KV_CACHE.get('catalog:categories', 'json');
-      if (cached) {
-        return c.json(okEnvelope({ categories: cached, cached: true }, c.get('requestId')));
-      }
-    }
-    const res = await c.env.DB_CATALOG.prepare(
-      'SELECT * FROM categories WHERE is_active = 1 ORDER BY sort_order ASC, name_en ASC'
-    ).all();
-    const categories = res.results ?? [];
-    if (c.env.KV_CACHE) {
-      await c.env.KV_CACHE.put('catalog:categories', JSON.stringify(categories), { expirationTtl: 300 });
-    }
-    return c.json(okEnvelope({ categories, cached: false }, c.get('requestId')));
+    const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
+    return c.json(
+      okEnvelope({ categories: snapshot.categories, servedFrom }, c.get('requestId'))
+    );
   });
 
+  // Products served from Edge Cache / R2 JSON Snapshot (0 D1 reads on steady state)
   app.get('/products', async (c) => {
-    const q = (c.req.query('q') ?? '').trim().toLowerCase();
-    const category = c.req.query('category') ?? '';
-    const featured = c.req.query('featured');
-    const trending = c.req.query('trending');
-    const minPrice = Number(c.req.query('minPrice') || 0);
-    const maxPrice = Number(c.req.query('maxPrice') || 0);
-    const sort = c.req.query('sort') ?? 'featured';
-    const page = Math.max(1, Number(c.req.query('page') || 1));
-    const limit = Math.min(48, Math.max(1, Number(c.req.query('limit') || 24)));
-    const offset = (page - 1) * limit;
-
-    const conditions: string[] = ['p.is_active = 1'];
-    const binds: unknown[] = [];
-
-    if (category && category !== 'all') {
-      conditions.push('(c.slug = ? OR p.category_id = ?)');
-      binds.push(category, category);
-    }
-    if (featured === '1' || featured === 'true') conditions.push('p.is_featured = 1');
-    if (trending === '1' || trending === 'true') conditions.push('p.is_trending = 1');
-    if (minPrice > 0) {
-      conditions.push('p.price_paise >= ?');
-      binds.push(Math.round(minPrice));
-    }
-    if (maxPrice > 0) {
-      conditions.push('p.price_paise <= ?');
-      binds.push(Math.round(maxPrice));
-    }
-    if (q) {
-      conditions.push(
-        '(LOWER(p.title_en) LIKE ? OR LOWER(p.title_ta) LIKE ? OR LOWER(p.brand) LIKE ? OR LOWER(p.sku) LIKE ?)'
-      );
-      const pat = `%${q}%`;
-      binds.push(pat, pat, pat, pat);
-    }
-
-    const orderBy =
-      sort === 'price_asc'
-        ? 'p.price_paise ASC'
-        : sort === 'price_desc'
-          ? 'p.price_paise DESC'
-          : sort === 'rating'
-            ? 'p.rating_avg_bps DESC'
-            : sort === 'newest'
-              ? 'p.created_at DESC'
-              : 'p.is_featured DESC, p.is_trending DESC, p.rating_avg_bps DESC';
-
-    const sql = `
-      SELECT p.*, c.slug AS category_slug, c.name_en AS category_name_en, c.name_ta AS category_name_ta
-      FROM products p
-      JOIN categories c ON c.id = p.category_id
-      WHERE ${conditions.join(' AND ')}
-      ORDER BY ${orderBy}
-      LIMIT ? OFFSET ?
-    `;
-
-    const rows = await c.env.DB_CATALOG.prepare(sql)
-      .bind(...binds, limit, offset)
-      .all<Record<string, unknown>>();
-    const products = rows.results ?? [];
-
-    // Attach primary media & aggregate inventory stock cleanly
-    const enriched = await Promise.all(
-      products.map(async (prod) => {
-        const media = await c.env.DB_CATALOG.prepare(
-          'SELECT id, bucket_id, object_key, media_type, mime_type, hls_manifest_key, is_primary FROM product_media WHERE product_id = ? ORDER BY is_primary DESC, sort_order ASC'
-        )
-          .bind(prod.id)
-          .all();
-        const stockRow = await c.env.DB_INVENTORY.prepare(
-          'SELECT COALESCE(SUM(available_qty), 0) AS total_stock FROM inventory WHERE product_id = ?'
-        )
-          .bind(prod.id)
-          .first<{ total_stock: number }>();
-        return {
-          ...prod,
-          media: media.results ?? [],
-          availableStock: Number(stockRow?.total_stock ?? 0),
-        };
-      })
-    );
+    const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
+    const result = queryR2SnapshotProducts(snapshot, {
+      q: c.req.query('q') ?? undefined,
+      category: c.req.query('category') ?? undefined,
+      featured: c.req.query('featured') === '1' || c.req.query('featured') === 'true',
+      trending: c.req.query('trending') === '1' || c.req.query('trending') === 'true',
+      minPrice: Number(c.req.query('minPrice') || 0) || undefined,
+      maxPrice: Number(c.req.query('maxPrice') || 0) || undefined,
+      sort: c.req.query('sort') ?? 'featured',
+      page: Number(c.req.query('page') || 1),
+      limit: Number(c.req.query('limit') || 24),
+    });
 
     return c.json(
       okEnvelope(
-        { items: enriched, page, limit },
+        { ...result, servedFrom, snapshotGeneratedAt: snapshot.generatedAt },
         c.get('requestId')
       )
     );
@@ -127,36 +46,29 @@ export function createCatalogRoutes() {
 
   app.get('/products/:idOrSlug', async (c) => {
     const idOrSlug = c.req.param('idOrSlug');
-    const product = await c.env.DB_CATALOG.prepare(
-      `SELECT p.*, c.slug AS category_slug, c.name_en AS category_name_en, c.name_ta AS category_name_ta
-       FROM products p JOIN categories c ON c.id = p.category_id
-       WHERE p.id = ? OR p.slug = ?`
-    )
-      .bind(idOrSlug, idOrSlug)
-      .first<Record<string, unknown>>();
+    const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
+    const product = snapshot.products.find((p) => p.id === idOrSlug || p.slug === idOrSlug);
     if (!product) throw new AppError('Product not found.', 404, 'PRODUCT_NOT_FOUND');
 
-    const [variants, media, attributes, reviews, stockRow, related] = await Promise.all([
-      c.env.DB_CATALOG.prepare('SELECT * FROM product_variants WHERE product_id = ? AND is_active = 1').bind(product.id).all(),
-      c.env.DB_CATALOG.prepare('SELECT * FROM product_media WHERE product_id = ? ORDER BY is_primary DESC, sort_order ASC').bind(product.id).all(),
-      c.env.DB_CATALOG.prepare('SELECT * FROM product_attributes WHERE product_id = ?').bind(product.id).all(),
-      c.env.DB_CATALOG.prepare('SELECT * FROM product_reviews WHERE product_id = ? ORDER BY created_at DESC LIMIT 25').bind(product.id).all(),
-      c.env.DB_INVENTORY.prepare('SELECT COALESCE(SUM(available_qty), 0) AS total_stock FROM inventory WHERE product_id = ?').bind(product.id).first<{ total_stock: number }>(),
-      c.env.DB_CATALOG.prepare('SELECT id, slug, title_en, title_ta, brand, price_paise, mrp_paise, rating_avg_bps FROM products WHERE category_id = ? AND id != ? AND is_active = 1 LIMIT 4').bind(product.category_id, product.id).all(),
-    ]);
+    const reviews = await c.env.DB_CATALOG.prepare(
+      'SELECT * FROM product_reviews WHERE product_id = ? ORDER BY created_at DESC LIMIT 25'
+    )
+      .bind(product.id)
+      .all();
+
+    const related = snapshot.products
+      .filter((p) => p.category_id === product.category_id && p.id !== product.id)
+      .slice(0, 4);
 
     return c.json(
       okEnvelope(
         {
           product: {
             ...product,
-            availableStock: Number(stockRow?.total_stock ?? 0),
-            variants: variants.results ?? [],
-            media: media.results ?? [],
-            attributes: attributes.results ?? [],
             reviews: reviews.results ?? [],
           },
-          related: related.results ?? [],
+          related,
+          servedFrom,
         },
         c.get('requestId')
       )
@@ -200,10 +112,11 @@ export function createCatalogRoutes() {
       .bind(stats?.cnt ?? 1, Math.round((stats?.avg_rating ?? body.rating) * 100), productId)
       .run();
 
+    await syncCatalogToR2Snapshot(c.env);
     return c.json(okEnvelope({ reviewId: revId }, c.get('requestId')), 201);
   });
 
-  // Admin Category & Product Management
+  // Admin Category & Product Management (syncs updates into R2 JSON snapshot)
   app.post('/admin/categories', async (c) => {
     const session = c.get('session');
     if (!session || !hasPermission(session.role, 'catalog:*')) {
@@ -217,7 +130,7 @@ export function createCatalogRoutes() {
     )
       .bind(id, body.parentId ?? null, body.slug, body.nameEn, body.nameTa, body.description ?? null, body.sortOrder)
       .run();
-    await invalidateCatalogCache(c.env);
+    await syncCatalogToR2Snapshot(c.env);
     return c.json(okEnvelope({ id, ...body }, c.get('requestId')), 201);
   });
 
@@ -254,7 +167,6 @@ export function createCatalogRoutes() {
       )
       .run();
 
-    // Initialize inventory row in DB_INVENTORY
     const invId = `inv_${crypto.randomUUID()}`;
     await c.env.DB_INVENTORY.prepare(
       `INSERT OR IGNORE INTO warehouses (id, code, name, city, state) VALUES ('wh-chennai-01', 'MAA-01', 'VKSHOP Chennai Hub', 'Chennai', 'Tamil Nadu')`
@@ -273,7 +185,7 @@ export function createCatalogRoutes() {
       .bind(`aud_${crypto.randomUUID()}`, session.sub, session.role, id, JSON.stringify({ sku: body.sku }))
       .run();
 
-    await invalidateCatalogCache(c.env);
+    await syncCatalogToR2Snapshot(c.env);
     return c.json(okEnvelope({ id, inventoryId: invId, ...body }, c.get('requestId')), 201);
   });
 
@@ -309,6 +221,7 @@ export function createCatalogRoutes() {
         body.isPrimary ? 1 : 0
       )
       .run();
+    await syncCatalogToR2Snapshot(c.env);
     return c.json(okEnvelope({ id }, c.get('requestId')), 201);
   });
 
@@ -319,7 +232,8 @@ export function createCatalogRoutes() {
     }
     const id = c.req.param('id');
     await c.env.DB_CATALOG.prepare('UPDATE products SET is_active = 0 WHERE id = ?').bind(id).run();
-    await invalidateCatalogCache(c.env);
+    invalidateCatalogSnapshotCache(c.env);
+    await syncCatalogToR2Snapshot(c.env);
     return c.json(okEnvelope({ deactivated: true, id }, c.get('requestId')));
   });
 

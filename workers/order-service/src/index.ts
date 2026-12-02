@@ -3,6 +3,7 @@ import { enqueueOutboxEvent } from '@vkshop/database';
 import { AppError, calculateOrderPricing, formatINR, okEnvelope, type CouponRule } from '@vkshop/shared';
 import { cartMutateSchema, checkoutCreateSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
+import { syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import {
   releaseInventoryReservation,
@@ -316,6 +317,7 @@ export function createOrderRoutes() {
       if (cartRow) {
         await c.env.DB_ORDERS.prepare('DELETE FROM cart_items WHERE cart_id = ?').bind(cartRow.id).run();
       }
+      await syncCatalogToR2Snapshot(c.env);
     } catch (err) {
       // Compensating release of inventory reservation if DB_ORDERS transaction failed!
       await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId });
@@ -405,6 +407,7 @@ export function createOrderRoutes() {
       ).bind(`osh_${crypto.randomUUID()}`, order.id, order.order_status, session.sub),
     ]);
     await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId: order.id });
+    await syncCatalogToR2Snapshot(c.env);
     return c.json(okEnvelope({ cancelled: true, orderId: order.id }, c.get('requestId')));
   });
 

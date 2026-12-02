@@ -49,6 +49,9 @@ export class MemoryR2Bucket {
       async text() {
         return new TextDecoder().decode(copy);
       },
+      async json<T = unknown>() {
+        return JSON.parse(new TextDecoder().decode(copy)) as T;
+      },
     } as unknown as R2ObjectBody;
   }
 

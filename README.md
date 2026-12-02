@@ -24,5 +24,6 @@ npx wrangler deploy --dry-run --config wrangler.jsonc
 - [Multi-Account R2 Storage Router](docs/STORAGE.md)
 - [Payments (Razorpay, Cashfree, Direct UPI)](docs/PAYMENTS.md)
 - [Security Controls](docs/SECURITY.md)
+- [$0 Free-Tier Guardrails & R2 JSON Catalog](docs/FREE_TIER_RULES.md)
 - [Production Deployment Guide](docs/DEPLOYMENT.md)
 - [Backup & Disaster Recovery](docs/RECOVERY.md)

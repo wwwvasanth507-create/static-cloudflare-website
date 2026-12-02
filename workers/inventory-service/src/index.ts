@@ -2,6 +2,7 @@ import { hasPermission } from '@vkshop/auth';
 import { AppError, okEnvelope } from '@vkshop/shared';
 import { stockAdjustSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
+import { syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
 
@@ -175,6 +176,8 @@ export function createInventoryRoutes() {
          VALUES (?, ?, 'ADJUST', ?, 'manual_adjustment', ?)`
       ).bind(`smov_${crypto.randomUUID()}`, inv.id, body.quantityDelta, session.sub),
     ]);
+
+    await syncCatalogToR2Snapshot(c.env);
 
     await publishRealtimeEvent(c.env, 'admin', 'INVENTORY_ADJUSTED', {
       inventoryId: inv.id,

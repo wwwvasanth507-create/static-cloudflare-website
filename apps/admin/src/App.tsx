@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
 import { ErrorPanel, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo } from '@vkshop/ui';
 
-type AdminTab = 'overview' | 'catalog' | 'inventory' | 'orders' | 'storage' | 'payments' | 'security';
+type AdminTab = 'overview' | 'catalog' | 'inventory' | 'orders' | 'storage' | 'payments' | 'free_tier' | 'security';
 
 async function api<T>(url: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(url, { credentials: 'include', ...opts });
@@ -38,6 +38,14 @@ export function App() {
   const [staff, setStaff] = useState<Array<Record<string, unknown>>>([]);
   const [logs, setLogs] = useState<Array<Record<string, unknown>>>([]);
   const [backups, setBackups] = useState<Array<Record<string, unknown>>>([]);
+  const [freeTier, setFreeTier] = useState<{
+    totalProjectCostUsd: number;
+    officialFreeLimits: Record<string, number>;
+    rules: Record<string, number | boolean>;
+    counters: Record<string, number | string>;
+    r2Storage: { used_bytes: number; reserved_bytes: number; bucket_count: number };
+    r2CatalogSnapshot: { servedFrom: string; generatedAt: string; productCount: number; categoryCount: number };
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -75,16 +83,18 @@ export function App() {
       setOrders(ord.orders);
 
       if (user.role === 'super_admin') {
-        const [reg, stf, aud, bkp] = await Promise.all([
+        const [reg, stf, aud, bkp, ft] = await Promise.all([
           api<NonNullable<typeof registry>>('/api/v1/admin/storage/registry'),
           api<{ staff: Array<Record<string, unknown>> }>('/api/v1/admin/staff'),
           api<{ logs: Array<Record<string, unknown>> }>('/api/v1/admin/audit-logs'),
           api<{ backups: Array<Record<string, unknown>> }>('/api/v1/admin/backups'),
+          api<NonNullable<typeof freeTier>>('/api/v1/admin/free-tier-status'),
         ]);
         setRegistry(reg);
         setStaff(stf.staff);
         setLogs(aud.logs);
         setBackups(bkp.backups);
+        setFreeTier(ft);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed loading admin data');
@@ -145,7 +155,7 @@ export function App() {
           <div style={{ marginTop: 4 }}><StatusBadge status={user.role} /></div>
         </div>
 
-        {(['overview', 'catalog', 'inventory', 'orders', 'storage', 'payments', 'security'] as AdminTab[]).map((t) => (
+        {(['overview', 'catalog', 'inventory', 'orders', 'storage', 'payments', 'free_tier', 'security'] as AdminTab[]).map((t) => (
           <button
             key={t}
             onClick={() => setTab(t)}
@@ -164,7 +174,7 @@ export function App() {
               textTransform: 'capitalize',
             }}
           >
-            {t}
+            {t === 'free_tier' ? '$0 Free Tier Rules' : t}
           </button>
         ))}
 
@@ -504,6 +514,50 @@ export function App() {
               <textarea name="instructions" defaultValue="Scan QR with any UPI app and submit your 12-digit UTR for verification." style={{ width: '100%', marginTop: 10, padding: 8 }} />
               <button type="submit" className="vk-btn-grad" style={{ marginTop: 10 }}>Save UPI Config</button>
             </form>
+          </div>
+        )}
+
+        {tab === 'free_tier' && freeTier && (
+          <div>
+            <div style={{ ...cardStyle, background: 'linear-gradient(135deg, #059669, #0891b2)', color: '#fff', border: 'none' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                <div>
+                  <h2 style={{ margin: 0 }}>TOTAL PROJECT COST: ₹0 / $0 (Strict Free-Tier Guardrails Active)</h2>
+                  <small>
+                    R2 Catalog JSON Snapshot: <strong>{freeTier.r2CatalogSnapshot.productCount}</strong> products • Served via <code>{freeTier.r2CatalogSnapshot.servedFrom}</code> • R2 Cache Hits Today: <strong>{String(freeTier.counters.r2CatalogHitsToday ?? 0)}</strong>
+                  </small>
+                </div>
+                <button
+                  className="vk-btn-solar"
+                  onClick={async () => {
+                    const res = await api<{ productCount: number }>('/api/v1/admin/catalog/sync-r2', { method: 'POST' });
+                    setNotice(`Rebuilt R2 Catalog JSON snapshot (${res.productCount} products).`);
+                    await loadDashboardData();
+                  }}
+                >
+                  Rebuild R2 Catalog JSON
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
+              {[
+                ['D1 Databases', `6 / ${freeTier.officialFreeLimits.d1Databases}`, 'Within 10 free DBs'],
+                ['D1 Rows Read (Today)', `${freeTier.counters.d1RowsReadToday} / ${freeTier.rules.d1DailyRowsReadCap}`, `Official Free: ${freeTier.officialFreeLimits.d1DailyRowsRead.toLocaleString()}/day`],
+                ['D1 Rows Written (Today)', `${freeTier.counters.d1RowsWrittenToday} / ${freeTier.rules.d1DailyRowsWrittenCap}`, `Official Free: ${freeTier.officialFreeLimits.d1DailyRowsWritten.toLocaleString()}/day`],
+                ['Workers Requests (Today)', `${freeTier.counters.workersRequestsToday} / ${freeTier.rules.workersDailyRequestsCap}`, `Official Free: ${freeTier.officialFreeLimits.workersDailyRequests.toLocaleString()}/day`],
+                ['R2 Storage Used', `${(freeTier.r2Storage.used_bytes / 1048576).toFixed(2)} MB / ${(Number(freeTier.rules.r2StorageBytesCap) / 1073741824).toFixed(1)} GB`, 'Official Free: 10 GB/mo'],
+                ['R2 Class A Ops (Month)', `${freeTier.counters.r2ClassAOpsMonth} / ${freeTier.rules.r2MonthlyClassAOpsCap}`, 'Official Free: 1,000,000/mo'],
+                ['R2 Class B Ops (Month)', `${freeTier.counters.r2ClassBOpsMonth} / ${freeTier.rules.r2MonthlyClassBOpsCap}`, 'Official Free: 10,000,000/mo'],
+                ['KV Writes (Today)', `${freeTier.counters.kvWritesToday} / ${freeTier.rules.kvDailyWritesCap}`, 'Official Free: 1,000/day'],
+              ].map(([title, val, sub]) => (
+                <div key={String(title)} style={cardStyle}>
+                  <small style={{ color: '#64748b', fontWeight: 700 }}>{title}</small>
+                  <div style={{ fontSize: 18, fontWeight: 800, margin: '6px 0 4px' }}>{val}</div>
+                  <small style={{ color: '#059669', fontWeight: 600 }}>{sub}</small>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

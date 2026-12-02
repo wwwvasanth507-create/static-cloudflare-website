@@ -4,6 +4,7 @@ import { R2StorageRouter, type StorageCategory, type S3Credentials } from '@vksh
 import { accountRegisterSchema, bucketRegisterSchema, storageReserveSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
+import { assertR2UploadAllowed, recordMetric } from '../../gateway/src/free-tier-guard.ts';
 
 export function buildCredentialResolver(env: VkshopEnv): (ref: string) => S3Credentials | null {
   let accessMap: Record<string, string> = {};
@@ -38,6 +39,7 @@ export function createStorageRoutes() {
     const session = c.get('session');
     if (!session) throw new AppError('Authentication required.', 401, 'UNAUTHORIZED');
     const body = storageReserveSchema.parse(await c.req.json());
+    await assertR2UploadAllowed(c.env, body.sizeBytes);
 
     if (
       ['product_image', 'product_video', 'product_document', 'store_banner', 'category_image'].includes(
@@ -100,6 +102,7 @@ export function createStorageRoutes() {
     }
 
     const bytes = new Uint8Array(await file.arrayBuffer());
+    await assertR2UploadAllowed(c.env, bytes.byteLength);
     const router = createStorageRouter(c.env);
     const uploaded = await router.uploadBytesWithFailover({
       requesterId: session.sub,
@@ -110,6 +113,7 @@ export function createStorageRoutes() {
       bytes,
       hlsManifestKey,
     });
+    recordMetric(c.env, 'r2ClassA', 1);
 
     return c.json(
       okEnvelope(
@@ -209,6 +213,7 @@ export function createStorageRoutes() {
 
     if (c.env.R2_PRIMARY && obj.priority === 1) {
       const r2Obj = await c.env.R2_PRIMARY.get(obj.object_key);
+      recordMetric(c.env, 'r2ClassB', 1);
       if (r2Obj) {
         return new Response(r2Obj.body, {
           status: 200,

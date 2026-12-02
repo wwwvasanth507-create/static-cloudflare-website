@@ -1,10 +1,11 @@
 import { hashPassword, sha256Hex, verifySessionToken } from '@vkshop/auth';
 import { applyMigrations, exportShardSnapshot, verifyAndRestoreSnapshot } from '@vkshop/database';
-import { AppError, errEnvelope, okEnvelope } from '@vkshop/shared';
+import { AppError, OFFICIAL_CLOUDFLARE_FREE_LIMITS, errEnvelope, okEnvelope } from '@vkshop/shared';
 import { adminCreateSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
 import { ZodError } from 'zod';
 import { createCatalogRoutes } from '../../catalog-service/src/index.ts';
+import { loadCatalogSnapshot, syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
 import { createAuthAndCustomerRoutes } from '../../customer-service/src/index.ts';
 import { createInventoryRoutes } from '../../inventory-service/src/index.ts';
 import { RealtimeHub } from '../../notification-service/src/index.ts';
@@ -12,6 +13,14 @@ import { createOrderRoutes } from '../../order-service/src/index.ts';
 import { createPaymentRoutes } from '../../payment-service/src/index.ts';
 import { createStorageRoutes } from '../../storage-service/src/index.ts';
 import type { GatewayVariables, VkshopEnv } from './env.ts';
+import {
+  assertAndRecordWorkerRequest,
+  flushCountersToR2,
+  getFreeTierCountersSnapshot,
+  getFreeTierRules,
+  updateFreeTierRules,
+  wrapD1WithGuard,
+} from './free-tier-guard.ts';
 import { BUNDLED_MIGRATIONS } from './generated-migrations.ts';
 import { resolveSessionSecret } from './session-secret.ts';
 
@@ -78,17 +87,8 @@ function extractBearerOrCookie(request: Request): string | null {
   return null;
 }
 
-async function checkRateLimit(env: VkshopEnv, key: string, maxRequests = 60, windowSec = 60): Promise<boolean> {
-  if (env.KV_CACHE) {
-    try {
-      const cur = Number((await env.KV_CACHE.get(`rl:${key}`)) ?? 0);
-      if (cur >= maxRequests) return false;
-      await env.KV_CACHE.put(`rl:${key}`, String(cur + 1), { expirationTtl: windowSec });
-      return true;
-    } catch {
-      // fallback to isolate memory
-    }
-  }
+async function checkRateLimit(key: string, maxRequests = 60, windowSec = 60): Promise<boolean> {
+  // Uses isolate memory (never burns Cloudflare KV's 1,000/day free write quota!)
   const now = Date.now();
   const rec = IN_MEMORY_RATE_LIMIT.get(key);
   if (!rec || rec.resetAt < now) {
@@ -140,16 +140,32 @@ export function createGatewayApp() {
     }
   });
 
-  // Auto-initialize freshly provisioned D1 shards on first API/WS hit
+  // Auto-initialize freshly provisioned D1 shards & enforce $0 free-tier guardrails
   app.use('/api/v1/*', async (c, next) => {
     await ensureShardsInitialized(c.env);
+    await assertAndRecordWorkerRequest(c.env, c.req.path);
+
+    // Wrap D1 shards for real-time free-tier read/write metering & hard cap enforcement
+    const rawControl = c.env.DB_CONTROL;
+    const bypassWriteCap = c.req.path.startsWith('/api/v1/admin/free-tier');
+    c.env = {
+      ...c.env,
+      DB_CONTROL: wrapD1WithGuard(rawControl, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap }),
+      DB_CUSTOMERS: wrapD1WithGuard(c.env.DB_CUSTOMERS, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap }),
+      DB_CATALOG: wrapD1WithGuard(c.env.DB_CATALOG, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap }),
+      DB_ORDERS: wrapD1WithGuard(c.env.DB_ORDERS, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap }),
+      DB_INVENTORY: wrapD1WithGuard(c.env.DB_INVENTORY, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap }),
+      DB_ANALYTICS: wrapD1WithGuard(c.env.DB_ANALYTICS, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap }),
+    };
+
     await next();
+    await flushCountersToR2({ ...c.env, DB_CONTROL: rawControl });
   });
 
-  // Rate limiting on sensitive auth & payment endpoints
+  // Rate limiting on sensitive auth & payment endpoints (0 KV writes)
   app.use('/api/v1/auth/*', async (c, next) => {
     const ip = c.req.header('CF-Connecting-IP') ?? 'local';
-    const allowed = await checkRateLimit(c.env, `auth:${ip}`, 30, 60);
+    const allowed = await checkRateLimit(`auth:${ip}`, 30, 60);
     if (!allowed) {
       throw new AppError('Too many authentication requests. Please slow down.', 429, 'RATE_LIMITED');
     }
@@ -344,6 +360,69 @@ export function createGatewayApp() {
       .bind(id, key, snap.checksumSha256, bytes.byteLength)
       .run();
     return c.json(okEnvelope({ backupId: id, checksumSha256: snap.checksumSha256, sizeBytes: bytes.byteLength }, c.get('requestId')), 201);
+  });
+
+  // Super Admin $0 Free-Tier Rules, Live Metering & R2 Catalog Snapshot Controls
+  app.get('/api/v1/admin/free-tier-status', async (c) => {
+    const session = c.get('session');
+    if (!session || (session.role !== 'super_admin' && session.role !== 'admin')) {
+      throw new AppError('Admin privileges required.', 403, 'FORBIDDEN');
+    }
+    const [rules, r2Totals, catalogInfo] = await Promise.all([
+      getFreeTierRules(c.env),
+      c.env.DB_CONTROL.prepare(
+        'SELECT COALESCE(SUM(used_bytes), 0) AS used_bytes, COALESCE(SUM(reserved_bytes), 0) AS reserved_bytes, COUNT(*) AS bucket_count FROM storage_buckets'
+      ).first<{ used_bytes: number; reserved_bytes: number; bucket_count: number }>(),
+      loadCatalogSnapshot(c.env),
+    ]);
+    await flushCountersToR2(c.env, true);
+
+    return c.json(
+      okEnvelope(
+        {
+          totalProjectCostUsd: 0,
+          officialFreeLimits: OFFICIAL_CLOUDFLARE_FREE_LIMITS,
+          rules,
+          counters: getFreeTierCountersSnapshot(c.env),
+          r2Storage: r2Totals,
+          r2CatalogSnapshot: {
+            servedFrom: catalogInfo.servedFrom,
+            generatedAt: catalogInfo.snapshot.generatedAt,
+            productCount: catalogInfo.snapshot.products.length,
+            categoryCount: catalogInfo.snapshot.categories.length,
+          },
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  app.put('/api/v1/admin/free-tier-rules', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'super_admin') {
+      throw new AppError('Only Super Admin can update $0 free-tier caps.', 403, 'FORBIDDEN');
+    }
+    const patch = (await c.req.json()) as Record<string, unknown>;
+    const updated = await updateFreeTierRules(c.env, patch, session.sub);
+    return c.json(okEnvelope({ rules: updated }, c.get('requestId')));
+  });
+
+  app.post('/api/v1/admin/catalog/sync-r2', async (c) => {
+    const session = c.get('session');
+    if (!session || (session.role !== 'super_admin' && session.role !== 'admin')) {
+      throw new AppError('Admin privileges required.', 403, 'FORBIDDEN');
+    }
+    const snapshot = await syncCatalogToR2Snapshot(c.env);
+    return c.json(
+      okEnvelope(
+        {
+          synced: true,
+          generatedAt: snapshot.generatedAt,
+          productCount: snapshot.products.length,
+        },
+        c.get('requestId')
+      )
+    );
   });
 
   // Mount domain service routers under /api/v1

@@ -207,3 +207,5 @@ export const I18N_DICTIONARY: Record<LanguageCode, Record<string, string>> = {
     payDirectUpi: 'நேரடி UPI QR மூலம் செலுத்தவும்',
   },
 };
+
+export * from './free-tier.ts';
