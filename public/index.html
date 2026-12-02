@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenWave Studio — Open-Source Audio, Video &amp; MP3 Platform</title>
+  <meta name="description" content="Legal open-source and Creative Commons song, MP3, and video discovery, license analyzer, and studio player running on Cloudflare Workers." />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">◈</div>
+        <div>
+          <div class="brand-title">OpenWave</div>
+          <div class="brand-sub">Cloudflare Edge Studio</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-btn active" data-view="discover">
+          <span>✦</span> Discover Open Media
+        </button>
+        <button class="nav-btn" data-view="search">
+          <span>⌕</span> Search &amp; URL Analyzer
+        </button>
+        <button class="nav-btn" data-view="studio">
+          <span>♫</span> Audio Studio &amp; EQ
+        </button>
+        <button class="nav-btn" data-view="theater">
+          <span>▶</span> Video &amp; Embed Theater
+        </button>
+        <button class="nav-btn" data-view="library">
+          <span>☰</span> Playlists &amp; Favorites
+        </button>
+        <button class="nav-btn" data-view="legal">
+          <span>⚖</span> Licenses &amp; Policy
+        </button>
+      </nav>
+
+      <div class="sidebar-card">
+        <div class="sidebar-card-title">Edge Worker Status</div>
+        <div id="worker-status" class="status-pill">Checking edge API...</div>
+        <p class="sidebar-card-note">
+          100% serverless on Cloudflare Workers. Direct MP3/video downloads are enabled strictly for verified Public Domain &amp; Creative Commons items.
+        </p>
+      </div>
+    </aside>
+
+    <div class="main-column">
+      <header class="topbar">
+        <form id="global-search-form" class="search-bar" role="search">
+          <input
+            id="global-search-input"
+            type="search"
+            placeholder="Search open-license songs, MP3s, videos or paste an Archive / Wikimedia / YouTube / Spotify URL..."
+            aria-label="Search open-license media or paste URL"
+          />
+          <select id="global-kind-select" aria-label="Media type">
+            <option value="all">All Media</option>
+            <option value="audio">Audio / MP3</option>
+            <option value="video">Video</option>
+          </select>
+          <button type="submit" class="btn btn-primary">Search / Analyze</button>
+        </form>
+        <div class="topbar-actions">
+          <button id="toggle-queue-btn" class="btn btn-ghost" title="Toggle Up Next Queue">
+            Queue (<span id="queue-count">0</span>)
+          </button>
+        </div>
+      </header>
+
+      <main class="content-area">
+        <!-- DISCOVER VIEW -->
+        <section id="view-discover" class="view active">
+          <div class="hero-banner">
+            <div>
+              <span class="badge badge-open">100% Legal • Open-License &amp; Official Embeds</span>
+              <h1>Ad-Free Open-Source Audio, Video &amp; MP3 Studio</h1>
+              <p>
+                Discover, analyze licenses, stream with background Media Session controls, and download verified Creative Commons &amp; Public Domain tracks directly from Internet Archive and Wikimedia Commons.
+              </p>
+              <div class="hero-chips" id="topic-chips">
+                <button class="chip" data-query="ambient electronic" data-kind="audio">Ambient &amp; Electronic</button>
+                <button class="chip" data-query="classical piano" data-kind="audio">Classical Piano</button>
+                <button class="chip" data-query="jazz" data-kind="audio">Public Domain Jazz</button>
+                <button class="chip" data-query="synthwave" data-kind="audio">Netlabel Synthwave</button>
+                <button class="chip" data-query="nasa apollo" data-kind="video">NASA Space Video</button>
+                <button class="chip" data-query="nature documentary" data-kind="video">Open Nature Films</button>
+              </div>
+            </div>
+            <div class="hero-stats">
+              <div class="stat-box">
+                <span class="stat-label">Audio Features</span>
+                <strong>Visualizer + 5-Band EQ</strong>
+              </div>
+              <div class="stat-box">
+                <span class="stat-label">Video Features</span>
+                <strong>PiP + Speed + MP4/WebM</strong>
+              </div>
+              <div class="stat-box">
+                <span class="stat-label">Proprietary Links</span>
+                <strong>Official Embed Only</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-header">
+            <h2>Featured Open-License Audio &amp; MP3s</h2>
+            <button id="refresh-discover-btn" class="btn btn-ghost btn-sm">Refresh Edge Feed</button>
+          </div>
+          <div id="discover-audio-grid" class="media-grid"></div>
+
+          <div class="section-header">
+            <h2>Featured Open-License Videos</h2>
+          </div>
+          <div id="discover-video-grid" class="media-grid"></div>
+        </section>
+
+        <!-- SEARCH & ANALYZE VIEW -->
+        <section id="view-search" class="view">
+          <div class="panel">
+            <div class="section-header">
+              <h2>Media URL &amp; License Analyzer</h2>
+              <span class="muted">Inspect formats, bitrates, license terms &amp; download eligibility</span>
+            </div>
+            <form id="analyze-form" class="analyze-form">
+              <input
+                id="analyze-url-input"
+                type="url"
+                placeholder="Paste URL (e.g. https://archive.org/details/... or https://commons.wikimedia.org/wiki/File:... or YouTube/Spotify link)"
+                required
+              />
+              <button type="submit" class="btn btn-primary">Analyze URL</button>
+            </form>
+            <div class="sample-links">
+              <span class="muted">Try sample:</span>
+              <button type="button" class="link-btn" data-sample="https://archive.org/details/gd1977-05-08.sbd.hicks.4982.sbeok.shnf">Archive.org Live Audio</button>
+              <button type="button" class="link-btn" data-sample="https://archive.org/details/Popeye_for_President">Public Domain Cartoon</button>
+              <button type="button" class="link-btn" data-sample="https://www.youtube.com/watch?v=aqz-KE-bpKQ">YouTube Official Embed (Blender Open Movie)</button>
+            </div>
+            <div id="analyze-result" class="analyze-result hidden"></div>
+          </div>
+
+          <div class="panel">
+            <div class="section-header">
+              <h2>Search Results</h2>
+              <div class="filter-row">
+                <select id="search-source-filter" aria-label="Filter by source">
+                  <option value="all">All Sources</option>
+                  <option value="internet-archive">Internet Archive</option>
+                  <option value="wikimedia-commons">Wikimedia Commons</option>
+                  <option value="jamendo">Jamendo (if configured)</option>
+                </select>
+              </div>
+            </div>
+            <div id="source-status-bar" class="source-status-bar"></div>
+            <div id="search-results-grid" class="media-grid">
+              <div class="empty-state">Search above or click any topic chip on Discover to explore open-source songs and videos.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- AUDIO STUDIO VIEW -->
+        <section id="view-studio" class="view">
+          <div class="panel studio-panel">
+            <div class="section-header">
+              <h2>Audio Studio, Spectrum &amp; 5-Band Equalizer</h2>
+              <div class="eq-presets">
+                <button class="chip eq-preset" data-preset="flat">Flat</button>
+                <button class="chip eq-preset" data-preset="bass">Bass Boost</button>
+                <button class="chip eq-preset" data-preset="clarity">Studio Clarity</button>
+                <button class="chip eq-preset" data-preset="warm">Warm Vinyl</button>
+              </div>
+            </div>
+
+            <div class="studio-layout">
+              <div class="studio-now-playing">
+                <div id="studio-art" class="studio-art">♫</div>
+                <div>
+                  <div id="studio-title" class="studio-title">No audio track loaded</div>
+                  <div id="studio-creator" class="muted">Select any open-license MP3/audio item to start</div>
+                  <div id="studio-license" class="badge badge-open" style="margin-top:8px;">Ready</div>
+                  <div class="studio-controls-row">
+                    <label>
+                      Speed
+                      <select id="audio-speed-select">
+                        <option value="0.75">0.75x</option>
+                        <option value="1" selected>1.0x</option>
+                        <option value="1.25">1.25x</option>
+                        <option value="1.5">1.5x</option>
+                        <option value="2">2.0x</option>
+                      </select>
+                    </label>
+                    <button id="studio-copy-attr-btn" class="btn btn-ghost btn-sm" disabled>Copy Attribution</button>
+                    <button id="studio-download-btn" class="btn btn-primary btn-sm" disabled>Download MP3 / Audio</button>
+                  </div>
+                </div>
+              </div>
+
+              <canvas id="visualizer-canvas" width="760" height="160" aria-label="Audio frequency visualizer"></canvas>
+
+              <div class="eq-grid" id="eq-sliders">
+                <div class="eq-band">
+                  <span id="eq-val-0">0 dB</span>
+                  <input type="range" min="-12" max="12" step="1" value="0" data-band="0" />
+                  <label>60 Hz</label>
+                </div>
+                <div class="eq-band">
+                  <span id="eq-val-1">0 dB</span>
+                  <input type="range" min="-12" max="12" step="1" value="0" data-band="1" />
+                  <label>230 Hz</label>
+                </div>
+                <div class="eq-band">
+                  <span id="eq-val-2">0 dB</span>
+                  <input type="range" min="-12" max="12" step="1" value="0" data-band="2" />
+                  <label>910 Hz</label>
+                </div>
+                <div class="eq-band">
+                  <span id="eq-val-3">0 dB</span>
+                  <input type="range" min="-12" max="12" step="1" value="0" data-band="3" />
+                  <label>3.6 kHz</label>
+                </div>
+                <div class="eq-band">
+                  <span id="eq-val-4">0 dB</span>
+                  <input type="range" min="-12" max="12" step="1" value="0" data-band="4" />
+                  <label>14 kHz</label>
+                </div>
+              </div>
+              <p id="visualizer-note" class="muted small-note">
+                Tip: Real-time Web Audio EQ &amp; spectrum analysis run locally in your browser; if an external CDN omits CORS headers, OpenWave gracefully switches to native playback with an animated spectrum display.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIDEO & EMBED THEATER VIEW -->
+        <section id="view-theater" class="view">
+          <div class="panel">
+            <div class="section-header">
+              <div>
+                <h2 id="theater-title">Video &amp; Official Embed Theater</h2>
+                <div id="theater-subtitle" class="muted">Play open-license MP4/WebM videos natively or preview YouTube/Spotify via official embeds.</div>
+              </div>
+              <div class="theater-actions">
+                <button id="pip-btn" class="btn btn-ghost btn-sm" disabled>Picture-in-Picture</button>
+                <select id="video-speed-select" aria-label="Video speed">
+                  <option value="0.75">0.75x</option>
+                  <option value="1" selected>1.0x</option>
+                  <option value="1.25">1.25x</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="2">2.0x</option>
+                </select>
+                <button id="theater-download-btn" class="btn btn-primary btn-sm" disabled>Download Video</button>
+              </div>
+            </div>
+
+            <div class="theater-stage">
+              <video id="video-player" controls playsinline class="hidden"></video>
+              <iframe
+                id="embed-iframe"
+                class="hidden"
+                title="Official media embed player"
+                allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
+                allowfullscreen
+              ></iframe>
+              <div id="theater-placeholder" class="theater-placeholder">
+                Select any open-license video from Discover/Search, or analyze an official YouTube/Spotify URL to launch it here.
+              </div>
+            </div>
+
+            <div id="theater-formats" class="format-pills"></div>
+          </div>
+        </section>
+
+        <!-- LIBRARY & PLAYLISTS VIEW -->
+        <section id="view-library" class="view">
+          <div class="panel">
+            <div class="section-header">
+              <h2>Saved Favorites &amp; Playlists</h2>
+              <div class="library-actions">
+                <button id="export-library-btn" class="btn btn-ghost btn-sm">Export JSON</button>
+                <label class="btn btn-ghost btn-sm import-label">
+                  Import JSON
+                  <input id="import-library-input" type="file" accept="application/json" hidden />
+                </label>
+              </div>
+            </div>
+
+            <form id="create-playlist-form" class="analyze-form" style="margin-bottom:16px;">
+              <input id="new-playlist-name" type="text" placeholder="Create a new playlist (e.g. Focus Ambient, Space Documentaries)..." required />
+              <button type="submit" class="btn btn-primary">Create Playlist</button>
+            </form>
+
+            <div id="playlists-container" class="playlists-container"></div>
+
+            <div class="section-header" style="margin-top:24px;">
+              <h3>Favorites (<span id="favorites-count">0</span>)</h3>
+            </div>
+            <div id="favorites-grid" class="media-grid"></div>
+
+            <div class="section-header" style="margin-top:24px;">
+              <h3>Recently Played</h3>
+              <button id="clear-history-btn" class="btn btn-ghost btn-sm">Clear History</button>
+            </div>
+            <div id="history-grid" class="media-grid"></div>
+          </div>
+        </section>
+
+        <!-- LEGAL & POLICY VIEW -->
+        <section id="view-legal" class="view">
+          <div class="panel legal-panel">
+            <h2>Legal Architecture &amp; Open-License Policy</h2>
+            <p>
+              OpenWave Media Studio runs 100% on Cloudflare Workers + Static Assets and is designed strictly around lawful, creator-respecting media access:
+            </p>
+            <div class="legal-grid">
+              <div class="legal-card">
+                <h3>1. Verified Open-License Downloads</h3>
+                <p>
+                  Audio, MP3, and video files from <strong>Internet Archive</strong> and <strong>Wikimedia Commons</strong> (and optionally <strong>Jamendo</strong> when configured with a free client ID) are checked for Creative Commons or Public Domain metadata before offering direct streaming and downloads.
+                </p>
+              </div>
+              <div class="legal-card">
+                <h3>2. Official Embed-Only for Proprietary Platforms</h3>
+                <p>
+                  YouTube and Spotify links are recognized strictly to render their <strong>official IFrame / oEmbed players</strong> (`youtube-nocookie.com/embed` and `open.spotify.com/embed`). OpenWave never extracts, decrypts, or converts proprietary streams to MP3.
+                </p>
+              </div>
+              <div class="legal-card">
+                <h3>3. Attribution &amp; SSRF Protection</h3>
+                <p>
+                  Every item includes a one-click attribution credit string. The Worker's `/api/download` endpoint enforces an HTTPS allowlist (`archive.org`, `upload.wikimedia.org`, `jamendo.com`) to prevent misuse as an open proxy.
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- QUEUE DRAWER -->
+    <aside id="queue-drawer" class="queue-drawer hidden" aria-label="Up Next Queue">
+      <div class="queue-header">
+        <h3>Up Next Queue</h3>
+        <div style="display:flex;gap:8px;">
+          <button id="clear-queue-btn" class="btn btn-ghost btn-sm">Clear</button>
+          <button id="close-queue-btn" class="btn btn-ghost btn-sm">✕</button>
+        </div>
+      </div>
+      <div id="queue-list" class="queue-list"></div>
+    </aside>
+  </div>
+
+  <!-- PERSISTENT BOTTOM AUDIO PLAYER -->
+  <footer class="player-bar" aria-label="Audio player controls">
+    <div class="player-track-info">
+      <div id="player-thumb" class="player-thumb">♫</div>
+      <div class="player-meta">
+        <div id="player-title" class="player-title">Ready to play open-source media</div>
+        <div id="player-creator" class="player-creator">Pick a track or analyze a URL</div>
+      </div>
+      <button id="player-fav-btn" class="icon-btn" title="Save to Favorites" disabled>♡</button>
+    </div>
+
+    <div class="player-center">
+      <div class="player-buttons">
+        <button id="shuffle-btn" class="icon-btn" title="Shuffle">⇄</button>
+        <button id="prev-btn" class="icon-btn" title="Previous">⏮</button>
+        <button id="play-pause-btn" class="play-btn" title="Play / Pause (Space)" disabled>▶</button>
+        <button id="next-btn" class="icon-btn" title="Next">⏭</button>
+        <button id="loop-btn" class="icon-btn" title="Repeat">↻</button>
+      </div>
+      <div class="progress-row">
+        <span id="time-current">0:00</span>
+        <input id="seek-bar" type="range" min="0" max="100" value="0" disabled aria-label="Seek progress" />
+        <span id="time-total">0:00</span>
+      </div>
+    </div>
+
+    <div class="player-right">
+      <button id="player-attr-btn" class="btn btn-ghost btn-sm" disabled>Credit</button>
+      <button id="player-download-btn" class="btn btn-primary btn-sm" disabled>Download</button>
+      <div class="volume-wrap">
+        <button id="mute-btn" class="icon-btn" title="Mute (M)">🔊</button>
+        <input id="volume-bar" type="range" min="0" max="1" step="0.02" value="0.85" aria-label="Volume" />
+      </div>
+    </div>
+
+    <audio id="audio-player" preload="metadata"></audio>
+  </footer>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{
+  "name": "openwave-cloudflare-media",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Legal open-source and Creative Commons audio, video, and MP3 discovery, analysis, and streaming platform running on Cloudflare Workers.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.170.0"
+  }
+}
