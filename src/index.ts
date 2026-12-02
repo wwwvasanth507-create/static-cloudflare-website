@@ -1,235 +1,408 @@
-import { analyzeMediaUrl } from './analyzer.ts';
 import {
-  isAllowedMediaProxyUrl,
-  jsonResponse,
-  sanitizeFilename,
-  securityHeaders,
-  withEdgeCache,
-} from './cache.ts';
-import { searchInternetArchive } from './sources/archive.ts';
-import { searchJamendo } from './sources/jamendo.ts';
-import { searchWikimediaCommons } from './sources/wikimedia.ts';
-import type { Env, MediaItem, MediaKind, SearchResponse, SourceId, SourceStatus } from './types.ts';
+  authenticateUser,
+  buildSessionCookie,
+  createSessionToken,
+  getSessionUser,
+  hasSuperAdmin,
+  registerUser,
+} from './auth.ts';
+import {
+  ALLOWED_CATEGORIES,
+  addProductReview,
+  createProductInR2,
+  deleteProductFromR2,
+  filterAndSortProducts,
+  loadCatalog,
+  saveCatalog,
+  seedInitialCatalogIfEmpty,
+} from './catalog.ts';
+import { errorResponse, jsonResponse, securityHeaders } from './http.ts';
+import { listOrders, placeOrder, updateOrderStatus } from './orders.ts';
+import { BucketPoolManager, StorageQuotaError } from './storage/r2-manager.ts';
+import type { ConfiguredBucket, Env, OrderRecord, ProductCategory } from './types.ts';
 
-function parseKind(raw: string | null): MediaKind | 'all' {
-  if (raw === 'audio' || raw === 'video') return raw;
-  return 'all';
+export interface WorkerRuntimeOptions {
+  customBuckets?: ConfiguredBucket[];
+  fetchFn?: typeof fetch;
 }
 
-function interleaveGroups(groups: MediaItem[][]): MediaItem[] {
-  const result: MediaItem[] = [];
-  const maxLen = groups.reduce((max, g) => Math.max(max, g.length), 0);
-  for (let i = 0; i < maxLen; i += 1) {
-    for (const group of groups) {
-      if (i < group.length) result.push(group[i]);
-    }
+function parseBytesInput(body: { maxBytes?: number; sizeValue?: number; unit?: 'MB' | 'GB' }): number {
+  if (typeof body.maxBytes === 'number' && Number.isFinite(body.maxBytes)) {
+    return body.maxBytes;
   }
-  return result;
-}
-
-async function runUnifiedSearch(
-  query: string,
-  kind: MediaKind | 'all',
-  sourceFilter: string,
-  env: Env,
-  fetchFn: typeof fetch
-): Promise<Omit<SearchResponse, 'cached'>> {
-  const wantIA = sourceFilter === 'all' || sourceFilter === 'internet-archive';
-  const wantWM = sourceFilter === 'all' || sourceFilter === 'wikimedia-commons';
-  const wantJamendo = (sourceFilter === 'all' || sourceFilter === 'jamendo') && kind !== 'video';
-
-  const tasks: Array<{
-    source: SourceId;
-    promise: Promise<{ items: MediaItem[]; note?: string }>;
-  }> = [];
-
-  if (wantIA) {
-    tasks.push({
-      source: 'internet-archive',
-      promise: searchInternetArchive(query, kind, 8, fetchFn).then((items) => ({ items })),
-    });
+  const val = Number(body.sizeValue);
+  if (!Number.isFinite(val) || val <= 0) {
+    throw new Error('Provide a positive bucket size.');
   }
-  if (wantWM) {
-    tasks.push({
-      source: 'wikimedia-commons',
-      promise: searchWikimediaCommons(query, kind, 6, fetchFn).then((items) => ({ items })),
-    });
-  }
-  if (wantJamendo) {
-    tasks.push({
-      source: 'jamendo',
-      promise: searchJamendo(query, env.JAMENDO_CLIENT_ID, 6, fetchFn),
-    });
-  }
-
-  const settled = await Promise.allSettled(tasks.map((t) => t.promise));
-  const sources: SourceStatus[] = [];
-  const groups: MediaItem[][] = [];
-
-  settled.forEach((outcome, index) => {
-    const source = tasks[index].source;
-    if (outcome.status === 'fulfilled') {
-      groups.push(outcome.value.items);
-      sources.push({
-        source,
-        ok: true,
-        count: outcome.value.items.length,
-        ...(outcome.value.note ? { note: outcome.value.note } : {}),
-      });
-    } else {
-      sources.push({
-        source,
-        ok: false,
-        count: 0,
-        note: outcome.reason instanceof Error ? outcome.reason.message : 'Upstream error',
-      });
-    }
-  });
-
-  return {
-    query,
-    kind,
-    items: interleaveGroups(groups),
-    sources,
-  };
+  const multiplier = body.unit === 'GB' ? 1024 * 1024 * 1024 : 1024 * 1024;
+  return Math.floor(val * multiplier);
 }
 
 export async function handleApiRequest(
   request: Request,
   env: Env,
-  fetchFn: typeof fetch = fetch
+  options: WorkerRuntimeOptions = {}
 ): Promise<Response> {
-  if (request.method === 'OPTIONS') {
-    return new Response(null, {
-      status: 204,
-      headers: securityHeaders({
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type',
-      }),
-    });
-  }
-
   const url = new URL(request.url);
   const path = url.pathname;
+  const pool = new BucketPoolManager(env, options.customBuckets, options.fetchFn);
 
-  if (path === '/api/health' && request.method === 'GET') {
-    return jsonResponse({
-      ok: true,
-      service: env.APP_NAME || 'OpenWave Media Studio',
-      runtime: 'cloudflare-workers',
-      legalPolicy: 'Open-license / Creative Commons direct media & official ToS-compliant embeds only.',
-      sources: {
-        internetArchive: true,
-        wikimediaCommons: true,
-        jamendo: Boolean(env.JAMENDO_CLIENT_ID),
-        officialEmbeds: ['youtube', 'spotify'],
-      },
-    });
-  }
-
-  if (path === '/api/search' && request.method === 'GET') {
-    const query = (url.searchParams.get('q') ?? '').trim();
-    const kind = parseKind(url.searchParams.get('kind'));
-    const source = url.searchParams.get('source') ?? 'all';
-    const effectiveQuery = query || (kind === 'video' ? 'space exploration' : 'ambient electronic');
-
-    const { data, cached } = await withEdgeCache(request, 180, () =>
-      runUnifiedSearch(effectiveQuery, kind, source, env, fetchFn)
-    );
-
-    return jsonResponse({ ...data, cached } satisfies SearchResponse, 200, 180);
-  }
-
-  if (path === '/api/discover' && request.method === 'GET') {
-    const { data, cached } = await withEdgeCache(request, 300, async () => {
-      const [audioFeed, videoFeed] = await Promise.all([
-        runUnifiedSearch('ambient', 'audio', 'all', env, fetchFn),
-        runUnifiedSearch('space', 'video', 'all', env, fetchFn),
-      ]);
-      return {
-        audio: audioFeed.items.slice(0, 8),
-        video: videoFeed.items.slice(0, 8),
-        sources: [...audioFeed.sources, ...videoFeed.sources],
-      };
-    });
-
-    return jsonResponse({ ...data, cached }, 200, 300);
-  }
-
-  if (path === '/api/analyze' && (request.method === 'GET' || request.method === 'POST')) {
-    let targetUrl = url.searchParams.get('url') ?? '';
-    if (request.method === 'POST' && !targetUrl) {
-      try {
-        const body = (await request.json()) as { url?: string };
-        targetUrl = body.url ?? '';
-      } catch {
-        return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
-      }
+  try {
+    // Health & R2 Pool Summary
+    if (path === '/api/health' && request.method === 'GET') {
+      const buckets = await pool.getBucketStatuses();
+      return jsonResponse({
+        ok: true,
+        service: env.APP_NAME || 'EdgeKart Marketplace',
+        runtime: 'cloudflare-workers-r2',
+        strictOneBucketPerAccount: true,
+        totalConfiguredBuckets: buckets.length,
+        activeBuckets: buckets.filter((b) => b.configured && b.enabled).length,
+        buckets,
+      });
     }
 
-    if (!targetUrl.trim()) {
-      return jsonResponse({ error: 'Missing required "url" parameter.' }, 400);
+    // Auth status / Bootstrap Super Admin check
+    if (path === '/api/auth/bootstrap-status' && request.method === 'GET') {
+      return jsonResponse({
+        superAdminExists: await hasSuperAdmin(pool, env),
+      });
     }
 
-    try {
-      if (request.method === 'GET') {
-        const { data, cached } = await withEdgeCache(request, 300, () =>
-          analyzeMediaUrl(targetUrl, fetchFn)
-        );
-        return jsonResponse({ ...data, cached }, 200, 300);
+    if (path === '/api/auth/bootstrap-admin' && request.method === 'POST') {
+      if (await hasSuperAdmin(pool, env)) {
+        return errorResponse('Super Admin is already configured.', 409);
       }
-      const analysis = await analyzeMediaUrl(targetUrl, fetchFn);
-      return jsonResponse({ ...analysis, cached: false }, 200);
-    } catch (err) {
+      const body = (await request.json()) as { name?: string; email?: string; password?: string };
+      const admin = await registerUser({
+        pool,
+        name: body.name || 'Super Admin',
+        email: body.email || '',
+        password: body.password || '',
+        role: 'super_admin',
+      });
+      const token = await createSessionToken(admin, env);
       return jsonResponse(
-        { error: err instanceof Error ? err.message : 'Unable to analyze URL.' },
-        400
+        { user: admin, token },
+        201,
+        { 'Set-Cookie': buildSessionCookie(token) }
       );
     }
-  }
 
-  if (path === '/api/download' && request.method === 'GET') {
-    const rawTarget = url.searchParams.get('url') ?? '';
-    const safeUrl = isAllowedMediaProxyUrl(rawTarget);
-    if (!safeUrl) {
+    if (path === '/api/auth/register' && request.method === 'POST') {
+      const body = (await request.json()) as { name?: string; email?: string; password?: string };
+      const user = await registerUser({
+        pool,
+        name: body.name || '',
+        email: body.email || '',
+        password: body.password || '',
+        role: 'seller',
+      });
+      const token = await createSessionToken(user, env);
       return jsonResponse(
-        {
-          error:
-            'Download proxy only permits HTTPS URLs from verified open-license hosts (archive.org, upload.wikimedia.org, jamendo.com).',
+        { user, token },
+        201,
+        { 'Set-Cookie': buildSessionCookie(token) }
+      );
+    }
+
+    if (path === '/api/auth/login' && request.method === 'POST') {
+      const body = (await request.json()) as { email?: string; password?: string };
+      const user = await authenticateUser({
+        pool,
+        env,
+        email: body.email || '',
+        password: body.password || '',
+      });
+      const token = await createSessionToken(user, env);
+      return jsonResponse(
+        { user, token },
+        200,
+        { 'Set-Cookie': buildSessionCookie(token) }
+      );
+    }
+
+    if (path === '/api/auth/logout' && request.method === 'POST') {
+      return jsonResponse(
+        { ok: true },
+        200,
+        { 'Set-Cookie': buildSessionCookie('', 0) }
+      );
+    }
+
+    if (path === '/api/auth/me' && request.method === 'GET') {
+      const session = await getSessionUser(request, env);
+      return jsonResponse({ user: session });
+    }
+
+    // Media serving from ANY configured R2 bucket (/api/media/:bucketId/<key>)
+    if (path.startsWith('/api/media/') && request.method === 'GET') {
+      const rest = path.slice('/api/media/'.length);
+      const slashIdx = rest.indexOf('/');
+      if (slashIdx <= 0) return errorResponse('Invalid media path.', 400);
+      const bucketId = decodeURIComponent(rest.slice(0, slashIdx));
+      const key = decodeURIComponent(rest.slice(slashIdx + 1));
+
+      const adapter = pool.getAdapter(bucketId);
+      if (!adapter || !adapter.isAvailable()) {
+        return errorResponse('Media bucket not found.', 404);
+      }
+      const obj = await adapter.get(key);
+      if (!obj) {
+        return errorResponse('Media object not found in R2.', 404);
+      }
+
+      const headers = securityHeaders({
+        'Content-Type': obj.contentType,
+        'Content-Length': String(obj.sizeBytes),
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'X-EdgeKart-Bucket': bucketId,
+      });
+      return new Response(obj.body, { status: 200, headers });
+    }
+
+    // Products Catalog & Search
+    if (path === '/api/products' && request.method === 'GET') {
+      const catalog = await seedInitialCatalogIfEmpty(pool);
+      const minPriceRaw = url.searchParams.get('minPrice');
+      const maxPriceRaw = url.searchParams.get('maxPrice');
+      const minRatingRaw = url.searchParams.get('minRating');
+
+      const items = filterAndSortProducts(catalog, {
+        q: url.searchParams.get('q') ?? undefined,
+        category: url.searchParams.get('category') ?? undefined,
+        minPrice: minPriceRaw ? Number(minPriceRaw) : undefined,
+        maxPrice: maxPriceRaw ? Number(maxPriceRaw) : undefined,
+        minRating: minRatingRaw ? Number(minRatingRaw) : undefined,
+        inStockOnly: url.searchParams.get('inStock') === 'true',
+        sort: url.searchParams.get('sort') ?? undefined,
+        sellerId: url.searchParams.get('sellerId') ?? undefined,
+      });
+
+      const buckets = await pool.getBucketStatuses();
+      return jsonResponse({
+        categories: ALLOWED_CATEGORIES,
+        total: items.length,
+        items,
+        buckets,
+      });
+    }
+
+    // Upload a new Product (stored directly in R2 bucket respecting Super Admin quota)
+    if (path === '/api/products' && request.method === 'POST') {
+      const session = await getSessionUser(request, env);
+      if (!session) {
+        return errorResponse('Please sign in to upload products to Cloudflare R2.', 401);
+      }
+
+      const contentType = request.headers.get('content-type') || '';
+      if (!contentType.includes('multipart/form-data')) {
+        return errorResponse('Product upload must use multipart/form-data with image files.', 400);
+      }
+
+      const form = await request.formData();
+      const fileEntries = form.getAll('images');
+      const files: Array<{ name: string; type: string; bytes: Uint8Array }> = [];
+      for (const entry of fileEntries) {
+        if (entry instanceof File && entry.size > 0) {
+          const buf = await entry.arrayBuffer();
+          files.push({
+            name: entry.name || 'product-image.png',
+            type: entry.type || 'application/octet-stream',
+            bytes: new Uint8Array(buf),
+          });
+        }
+      }
+
+      const rawHighlights = String(form.get('highlights') || '');
+      const highlights = rawHighlights
+        .split(/\r?\n|,/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const product = await createProductInR2({
+        pool,
+        seller: {
+          id: session.sub,
+          name: session.name,
+          email: session.email,
+          role: session.role,
+          createdAt: new Date().toISOString(),
         },
-        403
-      );
+        input: {
+          title: String(form.get('title') || ''),
+          brand: String(form.get('brand') || ''),
+          category: String(form.get('category') || 'Electronics') as ProductCategory,
+          description: String(form.get('description') || ''),
+          highlights,
+          price: Number(form.get('price')),
+          mrp: Number(form.get('mrp')),
+          stock: Number(form.get('stock') ?? 10),
+          preferredBucketId: String(form.get('bucketId') || '').trim() || undefined,
+          files,
+        },
+      });
+
+      return jsonResponse({ product }, 201);
     }
 
-    const upstream = await fetchFn(safeUrl.toString(), {
-      headers: {
-        'User-Agent': 'OpenWaveMediaStudio/1.0',
-      },
-    });
+    // Single product operations
+    const productMatch = path.match(/^\/api\/products\/([^/]+)(?:\/(reviews))?$/);
+    if (productMatch) {
+      const productId = decodeURIComponent(productMatch[1]);
+      const subResource = productMatch[2];
 
-    if (!upstream.ok || !upstream.body) {
-      return jsonResponse({ error: `Upstream download failed (${upstream.status}).` }, 502);
+      if (!subResource && request.method === 'GET') {
+        const catalog = await seedInitialCatalogIfEmpty(pool);
+        const product = catalog.find((p) => p.id === productId);
+        if (!product) return errorResponse('Product not found.', 404);
+        return jsonResponse({ product });
+      }
+
+      if (!subResource && request.method === 'PATCH') {
+        const session = await getSessionUser(request, env);
+        if (!session) return errorResponse('Authentication required.', 401);
+        const catalog = await loadCatalog(pool);
+        const product = catalog.find((p) => p.id === productId);
+        if (!product) return errorResponse('Product not found.', 404);
+        if (session.role !== 'super_admin' && product.sellerId !== session.sub) {
+          return errorResponse('Forbidden.', 403);
+        }
+        const body = (await request.json()) as { price?: number; stock?: number; featured?: boolean };
+        if (typeof body.price === 'number' && body.price > 0) product.price = Number(body.price.toFixed(2));
+        if (typeof body.stock === 'number' && body.stock >= 0) product.stock = Math.floor(body.stock);
+        if (typeof body.featured === 'boolean' && session.role === 'super_admin') {
+          product.featured = body.featured;
+        }
+        product.updatedAt = new Date().toISOString();
+        await saveCatalog(pool, catalog);
+        return jsonResponse({ product });
+      }
+
+      if (!subResource && request.method === 'DELETE') {
+        const session = await getSessionUser(request, env);
+        if (!session) return errorResponse('Authentication required.', 401);
+        const deleted = await deleteProductFromR2({
+          pool,
+          productId,
+          actor: session,
+        });
+        if (!deleted) return errorResponse('Product not found.', 404);
+        return jsonResponse({ deleted: true, productId });
+      }
+
+      if (subResource === 'reviews' && request.method === 'POST') {
+        const session = await getSessionUser(request, env);
+        if (!session) return errorResponse('Please sign in to submit a review.', 401);
+        const body = (await request.json()) as { rating?: number; title?: string; comment?: string };
+        const product = await addProductReview({
+          pool,
+          productId,
+          user: session,
+          rating: Number(body.rating ?? 5),
+          title: body.title || '',
+          comment: body.comment || '',
+        });
+        return jsonResponse({ product }, 201);
+      }
     }
 
-    const ext = safeUrl.pathname.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '') || 'bin';
-    const requestedName = sanitizeFilename(url.searchParams.get('filename') ?? 'openwave-track');
-    const finalName = requestedName.toLowerCase().endsWith(`.${ext.toLowerCase()}`)
-      ? requestedName
-      : `${requestedName}.${ext}`;
+    // Orders
+    if (path === '/api/orders' && request.method === 'GET') {
+      const session = await getSessionUser(request, env);
+      if (!session) return errorResponse('Please sign in to view your orders.', 401);
+      const orders = await listOrders(pool);
+      const mine = orders.filter((o) => o.userId === session.sub);
+      return jsonResponse({ orders: mine });
+    }
 
-    const headers = securityHeaders({
-      'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
-      'Content-Disposition': `attachment; filename="${finalName}"`,
-      'Cache-Control': 'public, max-age=3600',
-    });
-    const len = upstream.headers.get('content-length');
-    if (len) headers.set('Content-Length', len);
+    if (path === '/api/orders' && request.method === 'POST') {
+      const session = await getSessionUser(request, env);
+      if (!session) return errorResponse('Please sign in to place an order.', 401);
+      const body = (await request.json()) as {
+        items: Array<{ productId: string; quantity: number }>;
+        promoCode?: string;
+        paymentMethod?: 'card' | 'upi' | 'cod';
+        shippingAddress: OrderRecord['shippingAddress'];
+      };
+      const order = await placeOrder({
+        pool,
+        user: session,
+        items: body.items,
+        promoCode: body.promoCode,
+        paymentMethod: body.paymentMethod || 'card',
+        shippingAddress: body.shippingAddress,
+      });
+      return jsonResponse({ order }, 201);
+    }
 
-    return new Response(upstream.body, { status: 200, headers });
+    // Super Admin Routes (strictly role === 'super_admin')
+    if (path.startsWith('/api/admin/')) {
+      const session = await getSessionUser(request, env);
+      if (!session) return errorResponse('Super Admin sign-in required.', 401);
+      if (session.role !== 'super_admin') {
+        return errorResponse('Forbidden: Super Admin privileges required.', 403);
+      }
+
+      if (path === '/api/admin/buckets' && request.method === 'GET') {
+        const buckets = await pool.getBucketStatuses();
+        return jsonResponse({
+          strictOneBucketPerAccount: true,
+          buckets,
+        });
+      }
+
+      if (path === '/api/admin/buckets/recalculate' && request.method === 'POST') {
+        const buckets = await pool.recalculateUsageFromR2();
+        return jsonResponse({ buckets });
+      }
+
+      const bucketMatch = path.match(/^\/api\/admin\/buckets\/([^/]+)$/);
+      if (bucketMatch && request.method === 'PATCH') {
+        const bucketId = decodeURIComponent(bucketMatch[1]);
+        const body = (await request.json()) as {
+          maxBytes?: number;
+          sizeValue?: number;
+          unit?: 'MB' | 'GB';
+          enabled?: boolean;
+        };
+        const maxBytes = parseBytesInput(body);
+        const bucket = await pool.setBucketQuota({
+          bucketId,
+          maxBytes,
+          enabled: body.enabled,
+          adminEmail: session.email,
+        });
+        return jsonResponse({ bucket });
+      }
+
+      if (path === '/api/admin/orders' && request.method === 'GET') {
+        const orders = await listOrders(pool);
+        return jsonResponse({ orders });
+      }
+
+      const adminOrderMatch = path.match(/^\/api\/admin\/orders\/([^/]+)$/);
+      if (adminOrderMatch && request.method === 'PATCH') {
+        const orderId = decodeURIComponent(adminOrderMatch[1]);
+        const body = (await request.json()) as { status: OrderRecord['status'] };
+        const order = await updateOrderStatus({
+          pool,
+          orderId,
+          status: body.status,
+        });
+        return jsonResponse({ order });
+      }
+    }
+
+    return errorResponse('API endpoint not found.', 404);
+  } catch (err) {
+    if (err instanceof StorageQuotaError) {
+      return errorResponse(err.message, err.status);
+    }
+    const msg = err instanceof Error ? err.message : 'Internal server error.';
+    const status = msg.startsWith('Forbidden') ? 403 : 400;
+    return errorResponse(msg, status);
   }
-
-  return jsonResponse({ error: 'API route not found.' }, 404);
 }
 
 export default {
@@ -241,6 +414,6 @@ export default {
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }
-    return jsonResponse({ error: 'Static assets binding not configured.' }, 404);
+    return errorResponse('Static assets binding not configured.', 404);
   },
 } satisfies ExportedHandler<Env>;

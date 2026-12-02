@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "openwave-media",
+  "name": "edgekart-r2-ecommerce",
   "main": "src/index.ts",
   "compatibility_date": "2025-05-01",
   "assets": {
@@ -10,10 +10,14 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
   },
-  "observability": {
-    "enabled": true
-  },
+  "r2_buckets": [
+    {
+      "binding": "R2_BUCKET_1",
+      "bucket_name": "edgekart-store-1"
+    }
+  ],
   "vars": {
-    "APP_NAME": "OpenWave Media Studio"
+    "APP_NAME": "EdgeKart Marketplace",
+    "PRIMARY_ACCOUNT_ID": "cf-account-primary"
   }
 }

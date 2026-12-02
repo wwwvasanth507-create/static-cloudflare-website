@@ -3,393 +3,368 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpenWave Studio — Open-Source Audio, Video &amp; MP3 Platform</title>
-  <meta name="description" content="Legal open-source and Creative Commons song, MP3, and video discovery, license analyzer, and studio player running on Cloudflare Workers." />
+  <title>EdgeKart — Serverless E-Commerce Powered by Cloudflare R2</title>
+  <meta name="description" content="Full-featured Amazon &amp; Flipkart style e-commerce storefront on Cloudflare Workers with R2 multi-bucket product storage and Super Admin quota controls." />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <aside class="sidebar" aria-label="Primary navigation">
-      <div class="brand">
-        <div class="brand-logo" aria-hidden="true">◈</div>
-        <div>
-          <div class="brand-title">OpenWave</div>
-          <div class="brand-sub">Cloudflare Edge Studio</div>
-        </div>
+  <!-- TOP AMAZON/FLIPKART STYLE NAVBAR -->
+  <header class="site-header">
+    <div class="header-main">
+      <button id="brand-home-btn" class="brand-btn" title="Back to Storefront">
+        <span class="brand-mark">EK</span>
+        <span class="brand-copy">
+          <strong>EdgeKart</strong>
+          <small>Cloudflare R2 Store</small>
+        </span>
+      </button>
+
+      <form id="header-search-form" class="header-search" role="search">
+        <select id="header-category-select" aria-label="Category">
+          <option value="All">All</option>
+        </select>
+        <input
+          id="header-search-input"
+          type="search"
+          placeholder="Search EdgeKart for laptops, sneakers, espresso makers, books..."
+          aria-label="Search products"
+        />
+        <button type="submit" class="search-submit-btn">Search</button>
+      </form>
+
+      <div class="header-actions">
+        <button id="nav-auth-btn" class="header-action-btn">
+          <small>Hello, <span id="auth-greeting">Sign in</span></small>
+          <strong id="auth-role-label">Account &amp; Lists</strong>
+        </button>
+
+        <button id="nav-seller-btn" class="header-action-btn">
+          <small>Seller Portal</small>
+          <strong>+ Upload Product</strong>
+        </button>
+
+        <button id="nav-admin-btn" class="header-action-btn">
+          <small>Super Admin</small>
+          <strong>R2 Buckets</strong>
+        </button>
+
+        <button id="nav-orders-btn" class="header-action-btn">
+          <small>Returns &amp;</small>
+          <strong>Orders</strong>
+        </button>
+
+        <button id="nav-wishlist-btn" class="header-action-btn">
+          <small>Saved</small>
+          <strong>♡ (<span id="wishlist-count">0</span>)</strong>
+        </button>
+
+        <button id="nav-cart-btn" class="cart-btn">
+          <span class="cart-icon">🛒</span>
+          <span class="cart-badge" id="cart-count">0</span>
+          <span>Cart</span>
+        </button>
       </div>
-
-      <nav class="nav-list">
-        <button class="nav-btn active" data-view="discover">
-          <span>✦</span> Discover Open Media
-        </button>
-        <button class="nav-btn" data-view="search">
-          <span>⌕</span> Search &amp; URL Analyzer
-        </button>
-        <button class="nav-btn" data-view="studio">
-          <span>♫</span> Audio Studio &amp; EQ
-        </button>
-        <button class="nav-btn" data-view="theater">
-          <span>▶</span> Video &amp; Embed Theater
-        </button>
-        <button class="nav-btn" data-view="library">
-          <span>☰</span> Playlists &amp; Favorites
-        </button>
-        <button class="nav-btn" data-view="legal">
-          <span>⚖</span> Licenses &amp; Policy
-        </button>
-      </nav>
-
-      <div class="sidebar-card">
-        <div class="sidebar-card-title">Edge Worker Status</div>
-        <div id="worker-status" class="status-pill">Checking edge API...</div>
-        <p class="sidebar-card-note">
-          100% serverless on Cloudflare Workers. Direct MP3/video downloads are enabled strictly for verified Public Domain &amp; Creative Commons items.
-        </p>
-      </div>
-    </aside>
-
-    <div class="main-column">
-      <header class="topbar">
-        <form id="global-search-form" class="search-bar" role="search">
-          <input
-            id="global-search-input"
-            type="search"
-            placeholder="Search open-license songs, MP3s, videos or paste an Archive / Wikimedia / YouTube / Spotify URL..."
-            aria-label="Search open-license media or paste URL"
-          />
-          <select id="global-kind-select" aria-label="Media type">
-            <option value="all">All Media</option>
-            <option value="audio">Audio / MP3</option>
-            <option value="video">Video</option>
-          </select>
-          <button type="submit" class="btn btn-primary">Search / Analyze</button>
-        </form>
-        <div class="topbar-actions">
-          <button id="toggle-queue-btn" class="btn btn-ghost" title="Toggle Up Next Queue">
-            Queue (<span id="queue-count">0</span>)
-          </button>
-        </div>
-      </header>
-
-      <main class="content-area">
-        <!-- DISCOVER VIEW -->
-        <section id="view-discover" class="view active">
-          <div class="hero-banner">
-            <div>
-              <span class="badge badge-open">100% Legal • Open-License &amp; Official Embeds</span>
-              <h1>Ad-Free Open-Source Audio, Video &amp; MP3 Studio</h1>
-              <p>
-                Discover, analyze licenses, stream with background Media Session controls, and download verified Creative Commons &amp; Public Domain tracks directly from Internet Archive and Wikimedia Commons.
-              </p>
-              <div class="hero-chips" id="topic-chips">
-                <button class="chip" data-query="ambient electronic" data-kind="audio">Ambient &amp; Electronic</button>
-                <button class="chip" data-query="classical piano" data-kind="audio">Classical Piano</button>
-                <button class="chip" data-query="jazz" data-kind="audio">Public Domain Jazz</button>
-                <button class="chip" data-query="synthwave" data-kind="audio">Netlabel Synthwave</button>
-                <button class="chip" data-query="nasa apollo" data-kind="video">NASA Space Video</button>
-                <button class="chip" data-query="nature documentary" data-kind="video">Open Nature Films</button>
-              </div>
-            </div>
-            <div class="hero-stats">
-              <div class="stat-box">
-                <span class="stat-label">Audio Features</span>
-                <strong>Visualizer + 5-Band EQ</strong>
-              </div>
-              <div class="stat-box">
-                <span class="stat-label">Video Features</span>
-                <strong>PiP + Speed + MP4/WebM</strong>
-              </div>
-              <div class="stat-box">
-                <span class="stat-label">Proprietary Links</span>
-                <strong>Official Embed Only</strong>
-              </div>
-            </div>
-          </div>
-
-          <div class="section-header">
-            <h2>Featured Open-License Audio &amp; MP3s</h2>
-            <button id="refresh-discover-btn" class="btn btn-ghost btn-sm">Refresh Edge Feed</button>
-          </div>
-          <div id="discover-audio-grid" class="media-grid"></div>
-
-          <div class="section-header">
-            <h2>Featured Open-License Videos</h2>
-          </div>
-          <div id="discover-video-grid" class="media-grid"></div>
-        </section>
-
-        <!-- SEARCH & ANALYZE VIEW -->
-        <section id="view-search" class="view">
-          <div class="panel">
-            <div class="section-header">
-              <h2>Media URL &amp; License Analyzer</h2>
-              <span class="muted">Inspect formats, bitrates, license terms &amp; download eligibility</span>
-            </div>
-            <form id="analyze-form" class="analyze-form">
-              <input
-                id="analyze-url-input"
-                type="url"
-                placeholder="Paste URL (e.g. https://archive.org/details/... or https://commons.wikimedia.org/wiki/File:... or YouTube/Spotify link)"
-                required
-              />
-              <button type="submit" class="btn btn-primary">Analyze URL</button>
-            </form>
-            <div class="sample-links">
-              <span class="muted">Try sample:</span>
-              <button type="button" class="link-btn" data-sample="https://archive.org/details/gd1977-05-08.sbd.hicks.4982.sbeok.shnf">Archive.org Live Audio</button>
-              <button type="button" class="link-btn" data-sample="https://archive.org/details/Popeye_for_President">Public Domain Cartoon</button>
-              <button type="button" class="link-btn" data-sample="https://www.youtube.com/watch?v=aqz-KE-bpKQ">YouTube Official Embed (Blender Open Movie)</button>
-            </div>
-            <div id="analyze-result" class="analyze-result hidden"></div>
-          </div>
-
-          <div class="panel">
-            <div class="section-header">
-              <h2>Search Results</h2>
-              <div class="filter-row">
-                <select id="search-source-filter" aria-label="Filter by source">
-                  <option value="all">All Sources</option>
-                  <option value="internet-archive">Internet Archive</option>
-                  <option value="wikimedia-commons">Wikimedia Commons</option>
-                  <option value="jamendo">Jamendo (if configured)</option>
-                </select>
-              </div>
-            </div>
-            <div id="source-status-bar" class="source-status-bar"></div>
-            <div id="search-results-grid" class="media-grid">
-              <div class="empty-state">Search above or click any topic chip on Discover to explore open-source songs and videos.</div>
-            </div>
-          </div>
-        </section>
-
-        <!-- AUDIO STUDIO VIEW -->
-        <section id="view-studio" class="view">
-          <div class="panel studio-panel">
-            <div class="section-header">
-              <h2>Audio Studio, Spectrum &amp; 5-Band Equalizer</h2>
-              <div class="eq-presets">
-                <button class="chip eq-preset" data-preset="flat">Flat</button>
-                <button class="chip eq-preset" data-preset="bass">Bass Boost</button>
-                <button class="chip eq-preset" data-preset="clarity">Studio Clarity</button>
-                <button class="chip eq-preset" data-preset="warm">Warm Vinyl</button>
-              </div>
-            </div>
-
-            <div class="studio-layout">
-              <div class="studio-now-playing">
-                <div id="studio-art" class="studio-art">♫</div>
-                <div>
-                  <div id="studio-title" class="studio-title">No audio track loaded</div>
-                  <div id="studio-creator" class="muted">Select any open-license MP3/audio item to start</div>
-                  <div id="studio-license" class="badge badge-open" style="margin-top:8px;">Ready</div>
-                  <div class="studio-controls-row">
-                    <label>
-                      Speed
-                      <select id="audio-speed-select">
-                        <option value="0.75">0.75x</option>
-                        <option value="1" selected>1.0x</option>
-                        <option value="1.25">1.25x</option>
-                        <option value="1.5">1.5x</option>
-                        <option value="2">2.0x</option>
-                      </select>
-                    </label>
-                    <button id="studio-copy-attr-btn" class="btn btn-ghost btn-sm" disabled>Copy Attribution</button>
-                    <button id="studio-download-btn" class="btn btn-primary btn-sm" disabled>Download MP3 / Audio</button>
-                  </div>
-                </div>
-              </div>
-
-              <canvas id="visualizer-canvas" width="760" height="160" aria-label="Audio frequency visualizer"></canvas>
-
-              <div class="eq-grid" id="eq-sliders">
-                <div class="eq-band">
-                  <span id="eq-val-0">0 dB</span>
-                  <input type="range" min="-12" max="12" step="1" value="0" data-band="0" />
-                  <label>60 Hz</label>
-                </div>
-                <div class="eq-band">
-                  <span id="eq-val-1">0 dB</span>
-                  <input type="range" min="-12" max="12" step="1" value="0" data-band="1" />
-                  <label>230 Hz</label>
-                </div>
-                <div class="eq-band">
-                  <span id="eq-val-2">0 dB</span>
-                  <input type="range" min="-12" max="12" step="1" value="0" data-band="2" />
-                  <label>910 Hz</label>
-                </div>
-                <div class="eq-band">
-                  <span id="eq-val-3">0 dB</span>
-                  <input type="range" min="-12" max="12" step="1" value="0" data-band="3" />
-                  <label>3.6 kHz</label>
-                </div>
-                <div class="eq-band">
-                  <span id="eq-val-4">0 dB</span>
-                  <input type="range" min="-12" max="12" step="1" value="0" data-band="4" />
-                  <label>14 kHz</label>
-                </div>
-              </div>
-              <p id="visualizer-note" class="muted small-note">
-                Tip: Real-time Web Audio EQ &amp; spectrum analysis run locally in your browser; if an external CDN omits CORS headers, OpenWave gracefully switches to native playback with an animated spectrum display.
-              </p>
-            </div>
-          </div>
-        </section>
-
-        <!-- VIDEO & EMBED THEATER VIEW -->
-        <section id="view-theater" class="view">
-          <div class="panel">
-            <div class="section-header">
-              <div>
-                <h2 id="theater-title">Video &amp; Official Embed Theater</h2>
-                <div id="theater-subtitle" class="muted">Play open-license MP4/WebM videos natively or preview YouTube/Spotify via official embeds.</div>
-              </div>
-              <div class="theater-actions">
-                <button id="pip-btn" class="btn btn-ghost btn-sm" disabled>Picture-in-Picture</button>
-                <select id="video-speed-select" aria-label="Video speed">
-                  <option value="0.75">0.75x</option>
-                  <option value="1" selected>1.0x</option>
-                  <option value="1.25">1.25x</option>
-                  <option value="1.5">1.5x</option>
-                  <option value="2">2.0x</option>
-                </select>
-                <button id="theater-download-btn" class="btn btn-primary btn-sm" disabled>Download Video</button>
-              </div>
-            </div>
-
-            <div class="theater-stage">
-              <video id="video-player" controls playsinline class="hidden"></video>
-              <iframe
-                id="embed-iframe"
-                class="hidden"
-                title="Official media embed player"
-                allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
-                allowfullscreen
-              ></iframe>
-              <div id="theater-placeholder" class="theater-placeholder">
-                Select any open-license video from Discover/Search, or analyze an official YouTube/Spotify URL to launch it here.
-              </div>
-            </div>
-
-            <div id="theater-formats" class="format-pills"></div>
-          </div>
-        </section>
-
-        <!-- LIBRARY & PLAYLISTS VIEW -->
-        <section id="view-library" class="view">
-          <div class="panel">
-            <div class="section-header">
-              <h2>Saved Favorites &amp; Playlists</h2>
-              <div class="library-actions">
-                <button id="export-library-btn" class="btn btn-ghost btn-sm">Export JSON</button>
-                <label class="btn btn-ghost btn-sm import-label">
-                  Import JSON
-                  <input id="import-library-input" type="file" accept="application/json" hidden />
-                </label>
-              </div>
-            </div>
-
-            <form id="create-playlist-form" class="analyze-form" style="margin-bottom:16px;">
-              <input id="new-playlist-name" type="text" placeholder="Create a new playlist (e.g. Focus Ambient, Space Documentaries)..." required />
-              <button type="submit" class="btn btn-primary">Create Playlist</button>
-            </form>
-
-            <div id="playlists-container" class="playlists-container"></div>
-
-            <div class="section-header" style="margin-top:24px;">
-              <h3>Favorites (<span id="favorites-count">0</span>)</h3>
-            </div>
-            <div id="favorites-grid" class="media-grid"></div>
-
-            <div class="section-header" style="margin-top:24px;">
-              <h3>Recently Played</h3>
-              <button id="clear-history-btn" class="btn btn-ghost btn-sm">Clear History</button>
-            </div>
-            <div id="history-grid" class="media-grid"></div>
-          </div>
-        </section>
-
-        <!-- LEGAL & POLICY VIEW -->
-        <section id="view-legal" class="view">
-          <div class="panel legal-panel">
-            <h2>Legal Architecture &amp; Open-License Policy</h2>
-            <p>
-              OpenWave Media Studio runs 100% on Cloudflare Workers + Static Assets and is designed strictly around lawful, creator-respecting media access:
-            </p>
-            <div class="legal-grid">
-              <div class="legal-card">
-                <h3>1. Verified Open-License Downloads</h3>
-                <p>
-                  Audio, MP3, and video files from <strong>Internet Archive</strong> and <strong>Wikimedia Commons</strong> (and optionally <strong>Jamendo</strong> when configured with a free client ID) are checked for Creative Commons or Public Domain metadata before offering direct streaming and downloads.
-                </p>
-              </div>
-              <div class="legal-card">
-                <h3>2. Official Embed-Only for Proprietary Platforms</h3>
-                <p>
-                  YouTube and Spotify links are recognized strictly to render their <strong>official IFrame / oEmbed players</strong> (`youtube-nocookie.com/embed` and `open.spotify.com/embed`). OpenWave never extracts, decrypts, or converts proprietary streams to MP3.
-                </p>
-              </div>
-              <div class="legal-card">
-                <h3>3. Attribution &amp; SSRF Protection</h3>
-                <p>
-                  Every item includes a one-click attribution credit string. The Worker's `/api/download` endpoint enforces an HTTPS allowlist (`archive.org`, `upload.wikimedia.org`, `jamendo.com`) to prevent misuse as an open proxy.
-                </p>
-              </div>
-            </div>
-          </div>
-        </section>
-      </main>
     </div>
 
-    <!-- QUEUE DRAWER -->
-    <aside id="queue-drawer" class="queue-drawer hidden" aria-label="Up Next Queue">
-      <div class="queue-header">
-        <h3>Up Next Queue</h3>
-        <div style="display:flex;gap:8px;">
-          <button id="clear-queue-btn" class="btn btn-ghost btn-sm">Clear</button>
-          <button id="close-queue-btn" class="btn btn-ghost btn-sm">✕</button>
+    <nav class="category-strip" id="category-strip" aria-label="Product Categories"></nav>
+  </header>
+
+  <main class="page-wrap">
+    <!-- STOREFRONT VIEW -->
+    <section id="view-store" class="view active">
+      <div class="hero-banner">
+        <div class="hero-left">
+          <span class="hero-pill">⚡ Serverless Edge Commerce • Multi-Account R2 Pool</span>
+          <h1>Shop Everything. Sell Anything. Stored Directly on Cloudflare R2.</h1>
+          <p>
+            Browse curated deals, upload products with multi-image R2 storage, and enforce strict 1-bucket-per-Cloudflare-account storage quotas from the Super Admin console.
+          </p>
+          <div class="hero-cta-row">
+            <button id="hero-upload-btn" class="btn btn-accent">Start Selling on R2</button>
+            <button id="hero-admin-btn" class="btn btn-outline-light">Super Admin Console</button>
+          </div>
+        </div>
+        <div class="hero-right">
+          <div class="hero-stat-card">
+            <span class="muted-light">Active R2 Storage Pool</span>
+            <strong id="hero-pool-summary">Loading buckets...</strong>
+            <small id="hero-pool-rule">Policy: Strictly 1 R2 Bucket per Cloudflare Account</small>
+          </div>
+          <div class="hero-stat-card">
+            <span class="muted-light">Promo Offer</span>
+            <strong>Use Code <code>EDGE10</code></strong>
+            <small>Get 10% off + Free Delivery over $49</small>
+          </div>
         </div>
       </div>
-      <div id="queue-list" class="queue-list"></div>
-    </aside>
+
+      <div class="store-layout">
+        <aside class="filter-rail" aria-label="Product filters">
+          <div class="filter-card">
+            <h3>Filters</h3>
+
+            <label class="field">
+              <span>Sort By</span>
+              <select id="filter-sort">
+                <option value="featured">Featured</option>
+                <option value="price-asc">Price: Low to High</option>
+                <option value="price-desc">Price: High to Low</option>
+                <option value="rating">Avg. Customer Review</option>
+                <option value="newest">Newest Arrivals</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Max Price ($<span id="filter-max-price-val">1000</span>)</span>
+              <input id="filter-max-price" type="range" min="20" max="1000" step="10" value="1000" />
+            </label>
+
+            <label class="field">
+              <span>Minimum Rating</span>
+              <select id="filter-min-rating">
+                <option value="">All Ratings</option>
+                <option value="4">4★ &amp; Up</option>
+                <option value="3">3★ &amp; Up</option>
+              </select>
+            </label>
+
+            <label class="check-field">
+              <input id="filter-instock" type="checkbox" />
+              <span>In Stock Only</span>
+            </label>
+
+            <button id="reset-filters-btn" class="btn btn-ghost btn-sm" style="width:100%;">Reset Filters</button>
+          </div>
+        </aside>
+
+        <div class="catalog-main">
+          <div class="results-bar">
+            <span id="results-summary">Loading marketplace catalog...</span>
+            <span id="active-filter-pill" class="muted"></span>
+          </div>
+          <div id="product-grid" class="product-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SELLER UPLOAD PORTAL VIEW -->
+    <section id="view-seller" class="view">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Seller Portal — Upload Product to Cloudflare R2</h2>
+            <p class="muted">Product images and metadata are stored in your active R2 bucket pool respecting Super Admin size limits.</p>
+          </div>
+          <button class="btn btn-ghost btn-sm back-store-btn">← Back to Storefront</button>
+        </div>
+
+        <div id="seller-auth-warning" class="notice-banner hidden">
+          Please <strong>Sign In</strong> or create a Seller account to upload products to Cloudflare R2.
+          <button id="seller-open-auth-btn" class="btn btn-accent btn-sm">Sign In / Register</button>
+        </div>
+
+        <div id="seller-quota-banner" class="quota-strip"></div>
+
+        <form id="upload-product-form" class="upload-form">
+          <div class="form-grid">
+            <label class="field">
+              <span>Product Title *</span>
+              <input id="up-title" type="text" required placeholder="e.g. StudioMax 4K Webcam Pro" />
+            </label>
+            <label class="field">
+              <span>Brand *</span>
+              <input id="up-brand" type="text" required placeholder="e.g. OpticCore" />
+            </label>
+            <label class="field">
+              <span>Category *</span>
+              <select id="up-category"></select>
+            </label>
+            <label class="field">
+              <span>Target R2 Bucket</span>
+              <select id="up-bucket">
+                <option value="">Auto-Select Bucket with Most Free Space</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Selling Price ($) *</span>
+              <input id="up-price" type="number" step="0.01" min="0.5" required placeholder="79.99" />
+            </label>
+            <label class="field">
+              <span>MRP / List Price ($)</span>
+              <input id="up-mrp" type="number" step="0.01" min="0.5" placeholder="119.99" />
+            </label>
+            <label class="field">
+              <span>Available Stock *</span>
+              <input id="up-stock" type="number" min="0" value="25" required />
+            </label>
+          </div>
+
+          <label class="field">
+            <span>Product Highlights (one per line)</span>
+            <textarea id="up-highlights" rows="3" placeholder="4K HDR Sony Sensor&#10;Dual Stereo Mics&#10;USB-C Plug &amp; Play"></textarea>
+          </label>
+
+          <label class="field">
+            <span>Full Description *</span>
+            <textarea id="up-description" rows="3" required placeholder="Describe key features, dimensions, and what's in the box..."></textarea>
+          </label>
+
+          <div class="dropzone" id="image-dropzone">
+            <input id="up-images" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/svg+xml" multiple required />
+            <div class="dropzone-copy">
+              <strong>Upload Product Images to R2 (1–6 images)</strong>
+              <span>JPEG, PNG, WebP, GIF, or SVG • Max 10 MB per image</span>
+            </div>
+            <div id="upload-preview-grid" class="upload-preview-grid"></div>
+            <div id="upload-size-estimate" class="muted"></div>
+          </div>
+
+          <div class="form-footer">
+            <span id="upload-status-msg" class="muted"></span>
+            <button type="submit" id="upload-submit-btn" class="btn btn-accent">Publish Product to R2</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h3>My Uploaded Products</h3>
+        </div>
+        <div id="my-products-grid" class="product-grid"></div>
+      </div>
+    </section>
+
+    <!-- SUPER ADMIN BUCKET CONSOLE VIEW -->
+    <section id="view-admin" class="view">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Super Admin — R2 Bucket &amp; Quota Control Center</h2>
+            <p class="muted">
+              Enforces <strong>strictly 1 R2 bucket per Cloudflare account</strong>. Super Admin can configure storage limits per bucket; Admins can add <em>N</em> buckets via code in <code>src/config/buckets.ts</code>.
+            </p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="admin-recalc-btn" class="btn btn-ghost btn-sm">Recalculate Live R2 Usage</button>
+            <button class="btn btn-ghost btn-sm back-store-btn">← Storefront</button>
+          </div>
+        </div>
+
+        <div id="admin-auth-gate" class="notice-banner hidden"></div>
+
+        <div id="admin-buckets-list" class="buckets-grid"></div>
+
+        <div class="code-guide-box">
+          <h3>How Admin Adds <em>N</em> Buckets via Coding (1 Bucket per Cloudflare Account)</h3>
+          <p class="muted">
+            Add new entries to <code>CONFIGURED_BUCKETS</code> in <code>src/config/buckets.ts</code> (plus secrets/bindings in <code>wrangler.jsonc</code>). <code>validateBucketRegistry()</code> automatically blocks duplicate Cloudflare Account IDs so every Cloudflare account strictly owns at most one R2 bucket.
+          </p>
+          <pre><code>{
+  id: 'bucket-2',
+  label: 'Account 2 R2 Store',
+  accountId: 'second-cloudflare-account-id', // Must be unique!
+  bucketName: 'edgekart-store-2',
+  driver: 's3',                              // Uses WebCrypto SigV4
+  s3SecretPrefix: 'R2_ACC2',                 // Secrets: R2_ACC2_ACCESS_KEY_ID / SECRET
+  defaultMaxBytes: 5 * 1024 * 1024 * 1024,   // Overridable by Super Admin
+}</code></pre>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h3>All Marketplace Orders</h3>
+        </div>
+        <div id="admin-orders-list" class="orders-list"></div>
+      </div>
+    </section>
+
+    <!-- ORDERS & WISHLIST VIEW -->
+    <section id="view-orders" class="view">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>My Orders &amp; Delivery Tracking</h2>
+          <button class="btn btn-ghost btn-sm back-store-btn">← Continue Shopping</button>
+        </div>
+        <div id="my-orders-list" class="orders-list"></div>
+      </div>
+    </section>
+
+    <section id="view-wishlist" class="view">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Saved Wishlist</h2>
+          <button class="btn btn-ghost btn-sm back-store-btn">← Back to Storefront</button>
+        </div>
+        <div id="wishlist-grid" class="product-grid"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- CART DRAWER -->
+  <aside id="cart-drawer" class="drawer hidden" aria-label="Shopping Cart">
+    <div class="drawer-head">
+      <h3>Shopping Cart</h3>
+      <button id="close-cart-btn" class="icon-close">✕</button>
+    </div>
+    <div id="cart-items-list" class="drawer-body"></div>
+    <div class="drawer-foot">
+      <div class="promo-row">
+        <input id="promo-input" type="text" placeholder="Promo code (try EDGE10)" />
+        <button id="apply-promo-btn" class="btn btn-ghost btn-sm">Apply</button>
+      </div>
+      <div class="totals-box">
+        <div><span>Subtotal</span><strong id="cart-subtotal">$0.00</strong></div>
+        <div><span>Discount</span><strong id="cart-discount">-$0.00</strong></div>
+        <div><span>Shipping</span><strong id="cart-shipping">$0.00</strong></div>
+        <div class="grand-total"><span>Total</span><strong id="cart-total">$0.00</strong></div>
+      </div>
+      <button id="proceed-checkout-btn" class="btn btn-accent" style="width:100%;">Proceed to Checkout</button>
+    </div>
+  </aside>
+
+  <!-- PRODUCT DETAIL MODAL -->
+  <div id="product-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-lg">
+      <button class="modal-close" id="close-product-modal">✕</button>
+      <div id="product-modal-body"></div>
+    </div>
   </div>
 
-  <!-- PERSISTENT BOTTOM AUDIO PLAYER -->
-  <footer class="player-bar" aria-label="Audio player controls">
-    <div class="player-track-info">
-      <div id="player-thumb" class="player-thumb">♫</div>
-      <div class="player-meta">
-        <div id="player-title" class="player-title">Ready to play open-source media</div>
-        <div id="player-creator" class="player-creator">Pick a track or analyze a URL</div>
-      </div>
-      <button id="player-fav-btn" class="icon-btn" title="Save to Favorites" disabled>♡</button>
+  <!-- CHECKOUT MODAL -->
+  <div id="checkout-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <button class="modal-close" id="close-checkout-modal">✕</button>
+      <h2>Checkout &amp; Delivery Address</h2>
+      <form id="checkout-form" class="upload-form">
+        <div class="form-grid">
+          <label class="field"><span>Full Name *</span><input id="co-name" required /></label>
+          <label class="field"><span>Phone *</span><input id="co-phone" required /></label>
+          <label class="field" style="grid-column:1 / -1;"><span>Street Address *</span><input id="co-line1" required /></label>
+          <label class="field"><span>City *</span><input id="co-city" required /></label>
+          <label class="field"><span>State *</span><input id="co-state" required /></label>
+          <label class="field"><span>Postal Code *</span><input id="co-zip" required /></label>
+          <label class="field">
+            <span>Payment Method</span>
+            <select id="co-pay">
+              <option value="card">Credit / Debit Card</option>
+              <option value="upi">UPI / Instant Pay</option>
+              <option value="cod">Cash on Delivery</option>
+            </select>
+          </label>
+        </div>
+        <button type="submit" class="btn btn-accent" style="width:100%;">Place Order</button>
+      </form>
     </div>
+  </div>
 
-    <div class="player-center">
-      <div class="player-buttons">
-        <button id="shuffle-btn" class="icon-btn" title="Shuffle">⇄</button>
-        <button id="prev-btn" class="icon-btn" title="Previous">⏮</button>
-        <button id="play-pause-btn" class="play-btn" title="Play / Pause (Space)" disabled>▶</button>
-        <button id="next-btn" class="icon-btn" title="Next">⏭</button>
-        <button id="loop-btn" class="icon-btn" title="Repeat">↻</button>
-      </div>
-      <div class="progress-row">
-        <span id="time-current">0:00</span>
-        <input id="seek-bar" type="range" min="0" max="100" value="0" disabled aria-label="Seek progress" />
-        <span id="time-total">0:00</span>
-      </div>
+  <!-- AUTH / BOOTSTRAP ADMIN MODAL -->
+  <div id="auth-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <button class="modal-close" id="close-auth-modal">✕</button>
+      <div id="auth-modal-content"></div>
     </div>
-
-    <div class="player-right">
-      <button id="player-attr-btn" class="btn btn-ghost btn-sm" disabled>Credit</button>
-      <button id="player-download-btn" class="btn btn-primary btn-sm" disabled>Download</button>
-      <div class="volume-wrap">
-        <button id="mute-btn" class="icon-btn" title="Mute (M)">🔊</button>
-        <input id="volume-bar" type="range" min="0" max="1" step="0.02" value="0.85" aria-label="Volume" />
-      </div>
-    </div>
-
-    <audio id="audio-player" preload="metadata"></audio>
-  </footer>
+  </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 

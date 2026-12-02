@@ -1,11 +1,12 @@
 {
-  "name": "openwave-cloudflare-media",
+  "name": "edgekart-r2-ecommerce",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Legal open-source and Creative Commons audio, video, and MP3 discovery, analysis, and streaming platform running on Cloudflare Workers.",
+  "description": "Full-featured Amazon/Flipkart-style e-commerce marketplace on Cloudflare Workers with strict 1-bucket-per-Cloudflare-account R2 storage, N-bucket code registry, and Super Admin bucket quota controls.",
   "scripts": {
     "dev": "wrangler dev",
+    "preview:node": "node scripts/dev-node.ts",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",

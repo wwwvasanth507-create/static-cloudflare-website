@@ -1,54 +1,60 @@
-# OpenWave Media Studio (Cloudflare Workers)
+# EdgeKart — Serverless E-Commerce on Cloudflare Workers + R2
 
-A full-stack, serverless **Open-Source & Creative Commons Audio, Video, and MP3 Discovery & Studio Platform** running completely on **Cloudflare Workers + Workers Static Assets**.
+A full-featured Amazon / Flipkart style e-commerce marketplace running completely on **Cloudflare Workers + Static Assets + Cloudflare R2**.
 
-## Legal & Licensing Architecture
+## Key Architecture & Bucket Policy
 
-- **Verified Open-License Audio, MP3 & Video**: Aggregates and inspects public-domain and Creative Commons media from **Internet Archive** and **Wikimedia Commons** (plus **Jamendo** when an optional `JAMENDO_CLIENT_ID` secret is configured).
-- **Automatic License & Format Analyzer**: Inspects bitrates, formats (`MP3`, `OGG`, `FLAC`, `MP4`, `WebM`), durations, and license metadata (`CC0`, `CC BY`, `CC BY-SA`, `Public Domain`), generating one-click attribution text and legal download links.
-- **Official Embed-Only Mode for Proprietary Links**: YouTube and Spotify URLs are resolved strictly via official oEmbed metadata and rendered in `youtube-nocookie.com/embed` / `open.spotify.com/embed` IFrame players. No proprietary streams are scraped, decrypted, or converted to MP3.
-- **SSRF-Protected Download Helper**: `/api/download` strictly enforces HTTPS and an explicit allowlist of open-archive hosts (`archive.org`, `upload.wikimedia.org`, `jamendo.com`).
+- **Strictly 1 R2 Bucket per Cloudflare Account**: `validateBucketRegistry()` in [src/config/buckets.ts](src/config/buckets.ts) enforces that no two configured buckets can share the same Cloudflare `accountId`.
+- **Admin Adds *N* Buckets via Coding**: Add additional entries to `CONFIGURED_BUCKETS` in [src/config/buckets.ts](src/config/buckets.ts) (using either Wrangler `r2_buckets` bindings or `driver: 's3'` with Cloudflare R2 S3 API + WebCrypto AWS SigV4 signing in [src/storage/s3-sigv4.ts](src/storage/s3-sigv4.ts)).
+- **Super Admin Bucket Size Controls**: Super Admin can set per-bucket max storage size (MB/GB) and enable/disable buckets from the Super Admin console (`PATCH /api/admin/buckets/:id`). Uploads exceeding available quota are rejected (`507 Insufficient Storage`), and deleting products reclaims R2 storage quota.
 
 ## Features
 
-- **Cloudflare Edge Caching**: `/api/discover`, `/api/search`, and `GET /api/analyze` leverage Cloudflare Cache API (`caches.default`).
-- **Audio Studio**: Native ad-free HTML5 audio playback, Media Session API lock-screen controls, playback speed (`0.75x–2x`), 5-band Web Audio Equalizer (`Flat`, `Bass Boost`, `Studio Clarity`, `Warm Vinyl`), and real-time frequency visualizer.
-- **Video & Embed Theater**: Native HTML5 video player with Picture-in-Picture (PiP), format/quality switcher, playback speed, and official embed theater.
-- **Playlists, Favorites & History**: Saved locally in `localStorage` with JSON export/import backup.
+- **Amazon / Flipkart-Style Storefront**: Category strip, keyword search, price/rating/stock filters, sorting, product detail gallery, ratings & reviews, wishlist, slide-over cart drawer (`EDGE10` 10% promo code), and checkout + order tracking.
+- **Seller Product Upload Portal**: Signed-in users upload multi-image products stored directly in Cloudflare R2 (`products/<productId>/...`) and served via `/api/media/:bucketId/...`.
+- **Super Admin Console**: One-time Super Admin bootstrap (or `SUPER_ADMIN_EMAIL` / `SUPER_ADMIN_PASSWORD` secrets), live R2 usage progress bars, dynamic quota resizing, usage recalculation, and order status management.
 
-## Project Structure
+## Adding *N* Buckets via Code
 
-- `wrangler.jsonc` — Cloudflare Workers + Static Assets configuration
-- `src/index.ts` — Edge API router (`/api/health`, `/api/discover`, `/api/search`, `/api/analyze`, `/api/download`)
-- `src/analyzer.ts` — Unified URL & license analyzer
-- `src/sources/` — Internet Archive, Wikimedia Commons, Jamendo, and official YouTube/Spotify embed adapters
-- `src/license.ts` — Creative Commons & Public Domain classification helper
-- `src/cache.ts` — Edge caching, security headers, and SSRF URL allowlist
-- `public/` — Static SPA frontend (`index.html`, `styles.css`, `app.js`)
-- `test/` — Automated unit and API router tests (`node --test`)
+Edit `CONFIGURED_BUCKETS` in `src/config/buckets.ts`:
 
-## Local Development & Verification
-
-```bash
-npm install
-npm run typecheck
-npm test
-npm run dev
+```ts
+{
+  id: 'bucket-2',
+  label: 'Account 2 R2 Store',
+  accountId: 'your-second-cloudflare-account-id', // Strictly unique per bucket
+  bucketName: 'edgekart-store-2',
+  driver: 's3',
+  s3SecretPrefix: 'R2_ACC2',
+  defaultMaxBytes: 5 * 1024 * 1024 * 1024,
+}
 ```
 
-On Windows PowerShell if `npm.ps1` execution policy is restricted, use `npm.cmd` (e.g., `npm.cmd test`, `npm.cmd run dev`).
-
-### Optional: Enable Jamendo Indie Music Catalog
-
-Create a free Jamendo developer app client ID and set it as a Worker secret:
+Then configure the R2 API token secrets for Account 2:
 
 ```bash
-npx wrangler secret put JAMENDO_CLIENT_ID
+npx wrangler secret put R2_ACC2_ACCESS_KEY_ID
+npx wrangler secret put R2_ACC2_SECRET_ACCESS_KEY
 ```
 
-## Deploy to Cloudflare Workers
+## Setup & Deployment
 
-```bash
-npx wrangler login
-npm run deploy
-```
+1. Create your primary R2 bucket in Cloudflare:
+   ```bash
+   npx wrangler r2 bucket create edgekart-store-1
+   ```
+2. Set production auth secrets:
+   ```bash
+   npx wrangler secret put AUTH_SECRET
+   npx wrangler secret put SUPER_ADMIN_EMAIL
+   npx wrangler secret put SUPER_ADMIN_PASSWORD
+   ```
+3. Verify, test, and deploy:
+   ```bash
+   npm install
+   npm run typecheck
+   npm test
+   npm run dev          # Cloudflare Wrangler dev server
+   npm run preview:node # Optional Node.js local preview with in-memory R2
+   npm run deploy       # Deploy to Cloudflare Workers
+   ```
