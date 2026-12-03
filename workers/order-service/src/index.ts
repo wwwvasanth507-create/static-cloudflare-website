@@ -322,6 +322,14 @@ export function createOrderRoutes() {
           city: string;
           state: string;
           postal_code: string;
+          door_no?: string;
+          street?: string;
+          village_city?: string;
+          post_name?: string;
+          taluk_name?: string;
+          district?: string;
+          landmark?: string;
+          contact_number?: string;
         }>();
       if (!addr) throw new AppError('Shipping address not found.', 404, 'ADDRESS_NOT_FOUND');
       shippingAddress = {
@@ -333,8 +341,57 @@ export function createOrderRoutes() {
         city: addr.city,
         state: addr.state,
         postalCode: addr.postal_code,
+        doorNo: addr.door_no ?? undefined,
+        street: addr.street ?? undefined,
+        villageCity: addr.village_city || addr.city,
+        postName: addr.post_name ?? undefined,
+        talukName: addr.taluk_name ?? undefined,
+        district: addr.district || addr.city,
+        landmark: addr.landmark ?? addr.line2 ?? undefined,
+        contactNumber: addr.contact_number || addr.phone,
         isDefault: false,
       };
+    } else if (shippingAddress && body.saveAddress && !body.addressId) {
+      // Save new address entered at checkout into customer_addresses for future orders & devices
+      const countRow = await c.env.DB_CUSTOMERS.prepare(
+        'SELECT COUNT(*) AS cnt FROM customer_addresses WHERE customer_id = ?'
+      )
+        .bind(session.sub)
+        .first<{ cnt: number }>();
+      const makeDefault = Boolean(shippingAddress.isDefault) || (countRow?.cnt ?? 0) === 0;
+      if (makeDefault) {
+        await c.env.DB_CUSTOMERS.prepare('UPDATE customer_addresses SET is_default = 0 WHERE customer_id = ?')
+          .bind(session.sub)
+          .run();
+      }
+      await c.env.DB_CUSTOMERS.prepare(
+        `INSERT INTO customer_addresses
+         (id, customer_id, label, recipient_name, phone, line1, line2, city, state, postal_code, is_default,
+          door_no, street, village_city, post_name, taluk_name, district, landmark, contact_number)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          `addr_${crypto.randomUUID()}`,
+          session.sub,
+          shippingAddress.label || 'Home',
+          shippingAddress.recipientName,
+          shippingAddress.phone,
+          shippingAddress.line1,
+          shippingAddress.line2 ?? null,
+          shippingAddress.city,
+          shippingAddress.state,
+          shippingAddress.postalCode,
+          makeDefault ? 1 : 0,
+          shippingAddress.doorNo ?? '',
+          shippingAddress.street ?? '',
+          shippingAddress.villageCity ?? shippingAddress.city,
+          shippingAddress.postName ?? '',
+          shippingAddress.talukName ?? '',
+          shippingAddress.district ?? shippingAddress.city,
+          shippingAddress.landmark ?? shippingAddress.line2 ?? '',
+          shippingAddress.contactNumber ?? shippingAddress.phone
+        )
+        .run();
     }
     if (!shippingAddress) {
       throw new AppError('Shipping address is required.', 400, 'MISSING_ADDRESS');

@@ -320,4 +320,151 @@ describe('VKSHOP Storefront Live Features — Stores, Multi-Device DB Cart, Admi
       .first();
     expect(invRowCheck).toBeNull();
   });
+
+  it('supports adding many saved CID addresses, modifying/defaulting/deleting them, and picking or auto-saving addresses at checkout', async () => {
+    const { request } = await createVkshopTestHarness();
+
+    const boot = await request('/api/v1/storefront/bootstrap');
+    const bootJson = (await boot.json()) as { data: { products: Array<{ id: string }> } };
+    const productId = bootJson.data.products[0].id;
+
+    const reg = await request('/api/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Karthik Raja',
+        email: 'karthik@vkshop.test',
+        phone: '9876543219',
+        password: 'Password1234',
+      }),
+    });
+    expect(reg.status).toBe(201);
+    const { data: auth } = (await reg.json()) as { data: { token: string } };
+    const hdr = { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}` };
+
+    // Add 2 saved addresses: Home & Work
+    const a1Res = await request('/api/v1/customers/addresses', {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        label: 'Home',
+        recipientName: 'Karthik Raja',
+        phone: '9876543219',
+        doorNo: '12A',
+        street: 'Anna Nagar West',
+        line1: '12A Anna Nagar West',
+        city: 'Chennai',
+        district: 'Chennai',
+        state: 'Tamil Nadu',
+        postalCode: '600040',
+        landmark: 'Near Tower Park',
+      }),
+    });
+    expect(a1Res.status).toBe(201);
+    const { data: addr1 } = (await a1Res.json()) as { data: { id: string } };
+
+    const a2Res = await request('/api/v1/customers/addresses', {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        label: 'Work',
+        recipientName: 'Karthik Tech',
+        phone: '9876500001',
+        doorNo: 'Floor 4',
+        street: 'OMR IT Corridor',
+        line1: 'TIDEL Park, Taramani',
+        city: 'Chennai',
+        district: 'Chennai',
+        state: 'Tamil Nadu',
+        postalCode: '600113',
+      }),
+    });
+    expect(a2Res.status).toBe(201);
+    const { data: addr2 } = (await a2Res.json()) as { data: { id: string } };
+
+    // Modify Work address -> updates doorNo, line1 & landmark
+    const modRes = await request(`/api/v1/customers/addresses/${addr2.id}`, {
+      method: 'PUT',
+      headers: hdr,
+      body: JSON.stringify({
+        label: 'Office HQ',
+        recipientName: 'Karthik Tech Lead',
+        phone: '9876500001',
+        doorNo: 'Suite 9',
+        street: 'OMR Expressway',
+        line1: 'Suite 9, TIDEL Park',
+        city: 'Chennai',
+        district: 'Chennai',
+        state: 'Tamil Nadu',
+        postalCode: '600113',
+        landmark: 'Opp Taramani MRTS',
+      }),
+    });
+    expect(modRes.status).toBe(200);
+
+    // Promote modified address to Default
+    const defRes = await request(`/api/v1/customers/addresses/${addr2.id}/default`, {
+      method: 'POST',
+      headers: hdr,
+    });
+    expect(defRes.status).toBe(200);
+
+    // Checkout using saved addressId -> full modified CID fields are embedded on the order!
+    const coRes = await request('/api/v1/checkout', {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        addressId: addr2.id,
+        paymentMethod: 'cod',
+        items: [{ productId, quantity: 1 }],
+      }),
+    });
+    expect(coRes.status).toBe(201);
+    const { data: coData } = (await coRes.json()) as { data: { orderId: string } };
+
+    const ordRes = await request(`/api/v1/orders/${coData.orderId}`, { headers: hdr });
+    const ordJson = (await ordRes.json()) as { data: { order: { shipping_address_json: string } } };
+    const ship = JSON.parse(ordJson.data.order.shipping_address_json) as Record<string, string>;
+    expect(ship.label).toBe('Office HQ');
+    expect(ship.doorNo).toBe('Suite 9');
+    expect(ship.landmark).toBe('Opp Taramani MRTS');
+    expect(ship.postalCode).toBe('600113');
+
+    // Checkout with a brand-new address and saveAddress: true -> auto-saved to customer address book!
+    const co2Res = await request('/api/v1/checkout', {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        shippingAddress: {
+          label: 'Parents',
+          recipientName: 'Sivagami',
+          phone: '9876512345',
+          line1: '55 Temple Street',
+          city: 'Madurai',
+          district: 'Madurai',
+          state: 'Tamil Nadu',
+          postalCode: '625001',
+        },
+        saveAddress: true,
+        paymentMethod: 'cod',
+        items: [{ productId, quantity: 1 }],
+      }),
+    });
+    expect(co2Res.status).toBe(201);
+
+    const listRes = await request('/api/v1/customers/addresses', { headers: hdr });
+    const listJson = (await listRes.json()) as { data: { addresses: Array<{ id: string; label: string; postal_code: string }> } };
+    expect(listJson.data.addresses.length).toBe(3);
+    expect(listJson.data.addresses.some((a) => a.label === 'Parents' && a.postal_code === '625001')).toBe(true);
+
+    // Delete first address -> remaining 2 stay intact
+    const delRes = await request(`/api/v1/customers/addresses/${addr1.id}`, {
+      method: 'DELETE',
+      headers: hdr,
+    });
+    expect(delRes.status).toBe(200);
+    const listAfter = await request('/api/v1/customers/addresses', { headers: hdr });
+    const listAfterJson = (await listAfter.json()) as { data: { addresses: Array<{ id: string }> } };
+    expect(listAfterJson.data.addresses.length).toBe(2);
+  });
 });

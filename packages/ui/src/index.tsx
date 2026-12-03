@@ -540,6 +540,8 @@ export function UnifiedAuthPage({
     !superAdminExists && portalContext === 'admin' ? 'bootstrap' : 'login'
   );
   const [regRole, setRegRole] = useState<'customer' | 'seller'>('customer');
+  const [showPass, setShowPass] = useState(false);
+  const [showRegAddress, setShowRegAddress] = useState(true);
   const [needMfa, setNeedMfa] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -741,44 +743,77 @@ export function UnifiedAuthPage({
     }
   };
 
+  const showcaseTitle =
+    mode === 'register'
+      ? regRole === 'seller'
+        ? 'Open your Seller Store'
+        : 'Create your VKSHOP Account'
+      : mode === 'reset'
+        ? 'Account recovery'
+        : mode === 'bootstrap'
+          ? 'Initialize Super Admin'
+          : 'Sign in';
+
+  const showcaseSubtitle =
+    mode === 'register'
+      ? regRole === 'seller'
+        ? 'Complete Seller KYC once to launch products, accept UPI/COD orders, and manage payouts.'
+        : 'Save multiple delivery addresses, sync your live cart across every device, and track orders in real time.'
+      : mode === 'reset'
+        ? 'Enter your registered email address to issue a secure VKSHOP password recovery token.'
+        : 'Use your Username or Email and Password. Edge identity automatically routes Customers, Sellers, Verifiers, Sub-Admins, and Super Admin.';
+
   return (
     <div className="vk-auth-shell">
       <div className="vk-auth-grid">
         <div className="vk-auth-showcase">
           <div>
-            <VkLogo size={54} lightText subtitle="Unified Cloudflare Edge Identity" />
-            <h1>Sign In to VKSHOP</h1>
-            <p>
-              Enter your Username or Email and Password. Our edge gateway automatically routes Customers, Sellers, Verifiers, Sub-Admins, and Super Admin to their exact dashboard.
-            </p>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+              <VkLogo size={46} subtitle="VKSHOP Account" />
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 700,
+                  padding: '4px 10px',
+                  borderRadius: 999,
+                  background: 'rgba(26, 115, 232, 0.1)',
+                  color: '#0b57d0',
+                  border: '1px solid rgba(26, 115, 232, 0.22)',
+                }}
+              >
+                Cloudflare Edge Identity
+              </span>
+            </div>
+            <h1>{showcaseTitle}</h1>
+            <p>{showcaseSubtitle}</p>
           </div>
 
           <div className="vk-role-cards">
             <div className="vk-role-chip">
-              <span><span className="vk-role-dot" style={{ background: '#06b6d4' }} /><strong>Customers</strong></span>
-              <span style={{ color: '#93c5fd' }}>Storefront, Wallet &amp; Orders → /</span>
+              <span><span className="vk-role-dot" style={{ background: '#4285F4' }} /><strong>Customers</strong></span>
+              <span style={{ color: '#0b57d0', fontWeight: 600 }}>Storefront, Addresses &amp; Cart → /</span>
             </div>
             <div className="vk-role-chip">
-              <span><span className="vk-role-dot" style={{ background: '#10b981' }} /><strong>Sellers (KYC Verified)</strong></span>
-              <span style={{ color: '#6ee7b7' }}>Seller Portal &amp; Catalog → /?view=seller</span>
+              <span><span className="vk-role-dot" style={{ background: '#34A853' }} /><strong>Sellers (KYC Verified)</strong></span>
+              <span style={{ color: '#0f766e', fontWeight: 600 }}>Seller Portal &amp; Catalog → /?view=seller</span>
             </div>
             <div className="vk-role-chip">
-              <span><span className="vk-role-dot" style={{ background: '#ec4899' }} /><strong>Payment Verifiers</strong></span>
-              <span style={{ color: '#f9a8d4' }}>Live UPI Queue → /verifier/</span>
+              <span><span className="vk-role-dot" style={{ background: '#EA4335' }} /><strong>Payment Verifiers</strong></span>
+              <span style={{ color: '#b91c1c', fontWeight: 600 }}>Live UPI Queue → /verifier/</span>
             </div>
             <div className="vk-role-chip">
-              <span><span className="vk-role-dot" style={{ background: '#f59e0b' }} /><strong>Super Admin &amp; Sub-Admins</strong></span>
-              <span style={{ color: '#fcd34d' }}>Admin Control Center → /admin/</span>
+              <span><span className="vk-role-dot" style={{ background: '#FBBC04' }} /><strong>Super Admin &amp; Sub-Admins</strong></span>
+              <span style={{ color: '#b45309', fontWeight: 600 }}>Admin Control Center → /admin/</span>
             </div>
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5, color: '#94a3b8' }}>
-            <span>🇮🇳 INR (₹) • Asia/Kolkata • English &amp; Tamil</span>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5, color: 'var(--text-secondary)', borderTop: '1px solid var(--border-color)', paddingTop: 14 }}>
+            <span>🇮🇳 INR (₹) • Asia/Kolkata • English &amp; தமிழ்</span>
             {onCancel && (
               <button
                 type="button"
                 onClick={onCancel}
-                style={{ background: 'none', border: 'none', color: '#38bdf8', cursor: 'pointer', fontWeight: 700 }}
+                style={{ background: 'none', border: 'none', color: '#0b57d0', cursor: 'pointer', fontWeight: 700, padding: 0 }}
               >
                 ← Back to VKSHOP
               </button>
@@ -787,64 +822,68 @@ export function UnifiedAuthPage({
         </div>
 
         <div className="vk-auth-card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <VkLogo size={36} subtitle="Single Sign-On" />
-            <span
-              style={{
-                fontSize: 11,
-                fontWeight: 700,
-                padding: '4px 10px',
-                borderRadius: 999,
-                background: 'var(--primary-light)',
-                color: 'var(--primary)',
-              }}
-            >
-              Serverless Edge Auth
-            </span>
-          </div>
-
-          <div className="vk-auth-tabs" role="tablist">
-            <button
-              type="button"
-              className={`vk-auth-tab ${mode === 'login' ? 'active' : ''}`}
-              onClick={() => { setMode('login'); setError(null); }}
-            >
-              Sign In
-            </button>
-            <button
-              type="button"
-              className={`vk-auth-tab ${mode === 'register' ? 'active' : ''}`}
-              onClick={() => { setMode('register'); setError(null); }}
-            >
-              Create Account
-            </button>
-            {!superAdminExists && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+            <div className="vk-auth-tabs" role="tablist">
               <button
                 type="button"
-                className={`vk-auth-tab ${mode === 'bootstrap' ? 'active' : ''}`}
-                onClick={() => { setMode('bootstrap'); setError(null); }}
+                className={`vk-auth-tab ${mode === 'login' ? 'active' : ''}`}
+                onClick={() => { setMode('login'); setError(null); setInfo(null); }}
               >
-                Setup Admin
+                Sign in
               </button>
-            )}
+              <button
+                type="button"
+                className={`vk-auth-tab ${mode === 'register' ? 'active' : ''}`}
+                onClick={() => { setMode('register'); setError(null); setInfo(null); }}
+              >
+                Create account
+              </button>
+              {!superAdminExists && (
+                <button
+                  type="button"
+                  className={`vk-auth-tab ${mode === 'bootstrap' ? 'active' : ''}`}
+                  onClick={() => { setMode('bootstrap'); setError(null); }}
+                >
+                  Setup Admin
+                </button>
+              )}
+            </div>
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>🔒 0$ Edge SSO</span>
           </div>
 
           {error && <ErrorPanel message={error} />}
           {info && (
-            <div style={{ padding: 12, borderRadius: 10, background: '#ecfdf5', color: '#065f46', fontSize: 13.5, fontWeight: 600 }}>
+            <div style={{ padding: 12, borderRadius: 12, background: '#ecfdf5', color: '#065f46', fontSize: 13.5, fontWeight: 600, border: '1px solid #a7f3d0' }}>
               {info}
             </div>
           )}
 
           {mode === 'login' && (
-            <form onSubmit={handleLoginSubmit}>
+            <form onSubmit={handleLoginSubmit} style={{ marginTop: 6 }}>
               <div className="vk-input-group">
                 <label>Username or Email</label>
                 <input name="email" type="text" required placeholder="Enter your username or email" autoComplete="username" />
               </div>
               <div className="vk-input-group">
                 <label>Password</label>
-                <input name="password" type="password" required placeholder="••••••••" autoComplete="current-password" />
+                <div className="vk-input-pass-wrap">
+                  <input
+                    name="password"
+                    type={showPass ? 'text' : 'password'}
+                    required
+                    placeholder="Enter your password"
+                    autoComplete="current-password"
+                  />
+                  <button
+                    type="button"
+                    className="vk-pass-eye"
+                    onClick={() => setShowPass((v) => !v)}
+                    aria-label={showPass ? 'Hide password' : 'Show password'}
+                    title={showPass ? 'Hide password' : 'Show password'}
+                  >
+                    {showPass ? '🙈' : '👁️'}
+                  </button>
+                </div>
               </div>
               {needMfa && (
                 <div className="vk-input-group">
@@ -852,23 +891,34 @@ export function UnifiedAuthPage({
                   <input name="totpCode" pattern="[0-9]{6}" maxLength={6} required placeholder="123456" />
                 </div>
               )}
-              <button type="submit" className="vk-btn-grad" style={{ width: '100%' }} disabled={busy}>
-                {busy ? 'Signing In...' : 'Sign In'}
-              </button>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 12, fontSize: 12.5 }}>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18, fontSize: 13 }}>
                 <button
                   type="button"
                   onClick={() => setMode('reset')}
-                  style={{ background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', padding: 0, fontWeight: 600 }}
+                  style={{ background: 'none', border: 'none', color: '#0b57d0', cursor: 'pointer', padding: 0, fontWeight: 600 }}
                 >
                   Forgot password?
                 </button>
                 <button
                   type="button"
                   onClick={() => setNeedMfa((v) => !v)}
-                  style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: 0 }}
+                  style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', padding: 0, fontWeight: 500 }}
                 >
-                  {needMfa ? 'Hide MFA code' : 'Have an MFA code?'}
+                  {needMfa ? 'Hide MFA code' : 'Use 6-digit MFA code'}
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                <button
+                  type="button"
+                  onClick={() => { setMode('register'); setError(null); }}
+                  style={{ background: 'none', border: 'none', color: '#0b57d0', cursor: 'pointer', fontWeight: 600, fontSize: 13.5, padding: 0 }}
+                >
+                  Create account
+                </button>
+                <button type="submit" className="vk-btn-google" disabled={busy}>
+                  {busy ? 'Signing in...' : 'Sign in'}
                 </button>
               </div>
             </form>
@@ -876,6 +926,25 @@ export function UnifiedAuthPage({
 
           {mode === 'register' && (
             <form onSubmit={handleRegisterSubmit}>
+              <div className="vk-g-role-picker">
+                <button
+                  type="button"
+                  className={`vk-g-role-btn ${regRole === 'customer' ? 'active' : ''}`}
+                  onClick={() => setRegRole('customer')}
+                >
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>🛍️ Shopper Account</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>Buy products, save addresses &amp; track orders</div>
+                </button>
+                <button
+                  type="button"
+                  className={`vk-g-role-btn ${regRole === 'seller' ? 'active' : ''}`}
+                  onClick={() => setRegRole('seller')}
+                >
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>🏪 Seller Store (KYC)</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>List catalog, UPI payouts &amp; dispatch orders</div>
+                </button>
+              </div>
+
               <div className="vk-grid-2">
                 <div className="vk-input-group">
                   <label>Username *</label>
@@ -888,43 +957,56 @@ export function UnifiedAuthPage({
               </div>
               <div className="vk-input-group">
                 <label>Email Address *</label>
-                <input name="email" type="email" required placeholder="Enter your email" />
+                <input name="email" type="email" required placeholder="you@gmail.com" />
               </div>
               <div className="vk-grid-2">
                 <div className="vk-input-group">
                   <label>Password (min 8 chars) *</label>
-                  <input name="password" type="password" minLength={8} required placeholder="At least 8 characters" />
+                  <div className="vk-input-pass-wrap">
+                    <input name="password" type={showPass ? 'text' : 'password'} minLength={8} required placeholder="At least 8 chars" />
+                    <button
+                      type="button"
+                      className="vk-pass-eye"
+                      onClick={() => setShowPass((v) => !v)}
+                      aria-label="Toggle password visibility"
+                    >
+                      {showPass ? '🙈' : '👁️'}
+                    </button>
+                  </div>
                 </div>
                 <div className="vk-input-group">
                   <label>Confirm Password *</label>
-                  <input name="confirm_password" type="password" minLength={8} required placeholder="Re-enter password" />
+                  <input name="confirm_password" type={showPass ? 'text' : 'password'} minLength={8} required placeholder="Re-enter password" />
                 </div>
               </div>
 
-              <div className="vk-input-group">
-                <label>Select Account Type</label>
-                <select name="role" value={regRole} onChange={(e) => setRegRole(e.target.value as 'customer' | 'seller')}>
-                  <option value="customer">Customer (Buy products)</option>
-                  <option value="seller">Seller (Sell products &amp; manage inventory)</option>
-                </select>
-              </div>
-
               {regRole === 'customer' ? (
-                <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 12, marginTop: 8 }}>
-                  <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Optional Delivery Address (CID)</div>
-                  <div className="vk-grid-2">
-                    <div className="vk-input-group"><label>Door No</label><input name="door_no" placeholder="e.g. 4B" /></div>
-                    <div className="vk-input-group"><label>Street</label><input name="street" placeholder="e.g. MG Road" /></div>
-                    <div className="vk-input-group"><label>Village/City name</label><input name="village_city" placeholder="e.g. Chennai" /></div>
-                    <div className="vk-input-group"><label>Post name</label><input name="post_name" placeholder="e.g. Anna Salai PO" /></div>
-                    <div className="vk-input-group"><label>Taluk name</label><input name="taluk_name" placeholder="e.g. Egmore" /></div>
-                    <div className="vk-input-group"><label>District</label><input name="district" placeholder="e.g. Chennai" /></div>
-                    <div className="vk-input-group"><label>State</label><input name="state" placeholder="e.g. Tamil Nadu" /></div>
-                    <div className="vk-input-group"><label>Country</label><input name="country" defaultValue="India" /></div>
-                    <div className="vk-input-group"><label>Pin code</label><input name="pin_code" placeholder="e.g. 600001" /></div>
-                    <div className="vk-input-group"><label>Nearby Landmark</label><input name="landmark" placeholder="Near Metro Station" /></div>
+                <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 10, marginTop: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <span style={{ fontWeight: 700, fontSize: 13 }}>📍 Delivery Address (CID)</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowRegAddress((v) => !v)}
+                      style={{ background: 'none', border: 'none', color: '#0b57d0', fontWeight: 600, fontSize: 12.5, cursor: 'pointer', padding: 0 }}
+                    >
+                      {showRegAddress ? 'Collapse ▲' : '+ Add Address Now ▼'}
+                    </button>
                   </div>
-                  <div className="vk-input-group"><label>Contact Number</label><input name="contact_number" placeholder="9876543210" /></div>
+                  {showRegAddress && (
+                    <div className="vk-grid-2">
+                      <div className="vk-input-group"><label>Door No</label><input name="door_no" placeholder="e.g. 4B" /></div>
+                      <div className="vk-input-group"><label>Street</label><input name="street" placeholder="e.g. MG Road" /></div>
+                      <div className="vk-input-group"><label>Village/City name</label><input name="village_city" placeholder="e.g. Chennai" /></div>
+                      <div className="vk-input-group"><label>Post name</label><input name="post_name" placeholder="e.g. Anna Salai PO" /></div>
+                      <div className="vk-input-group"><label>Taluk name</label><input name="taluk_name" placeholder="e.g. Egmore" /></div>
+                      <div className="vk-input-group"><label>District</label><input name="district" placeholder="e.g. Chennai" /></div>
+                      <div className="vk-input-group"><label>State</label><input name="state" placeholder="e.g. Tamil Nadu" /></div>
+                      <div className="vk-input-group"><label>Country</label><input name="country" defaultValue="India" /></div>
+                      <div className="vk-input-group"><label>Pin code</label><input name="pin_code" placeholder="e.g. 600001" /></div>
+                      <div className="vk-input-group"><label>Nearby Landmark</label><input name="landmark" placeholder="Near Metro Station" /></div>
+                      <div className="vk-input-group"><label>Contact Number</label><input name="contact_number" placeholder="9876543210" /></div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 12, marginTop: 8 }}>
@@ -968,7 +1050,7 @@ export function UnifiedAuthPage({
                   <div
                     style={{
                       border: '1px solid #fecaca',
-                      borderRadius: 10,
+                      borderRadius: 12,
                       padding: 10,
                       background: 'var(--bg-tertiary)',
                       marginBottom: 10,
@@ -987,9 +1069,18 @@ export function UnifiedAuthPage({
                 </div>
               )}
 
-              <button type="submit" className="vk-btn-solar" style={{ width: '100%' }} disabled={busy}>
-                {busy ? 'Creating Account...' : 'Sign Up'}
-              </button>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, flexWrap: 'wrap', gap: 10 }}>
+                <button
+                  type="button"
+                  onClick={() => { setMode('login'); setError(null); }}
+                  style={{ background: 'none', border: 'none', color: '#0b57d0', cursor: 'pointer', fontWeight: 600, fontSize: 13.5, padding: 0 }}
+                >
+                  Sign in instead
+                </button>
+                <button type="submit" className="vk-btn-google" disabled={busy}>
+                  {busy ? 'Creating Account...' : 'Create account'}
+                </button>
+              </div>
             </form>
           )}
 
@@ -1007,7 +1098,7 @@ export function UnifiedAuthPage({
                 <label>Password (min 10 characters) *</label>
                 <input name="password" type="password" minLength={10} required />
               </div>
-              <button type="submit" className="vk-btn-grad" style={{ width: '100%' }} disabled={busy}>
+              <button type="submit" className="vk-btn-google" style={{ width: '100%' }} disabled={busy}>
                 {busy ? 'Initializing...' : 'Create Initial Super Admin'}
               </button>
             </form>
@@ -1019,18 +1110,29 @@ export function UnifiedAuthPage({
                 <label>Registered Email Address</label>
                 <input name="email" type="email" required placeholder="you@example.com" />
               </div>
-              <button type="submit" className="vk-btn-grad" style={{ width: '100%' }} disabled={busy}>
-                Send Reset Link
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('login')}
-                style={{ marginTop: 10, background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', fontWeight: 600 }}
-              >
-                ← Back to Sign In
-              </button>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14 }}>
+                <button
+                  type="button"
+                  onClick={() => setMode('login')}
+                  style={{ background: 'none', border: 'none', color: '#0b57d0', cursor: 'pointer', fontWeight: 600, padding: 0 }}
+                >
+                  ← Back to Sign in
+                </button>
+                <button type="submit" className="vk-btn-google" disabled={busy}>
+                  Send reset link
+                </button>
+              </div>
             </form>
           )}
+        </div>
+      </div>
+
+      <div className="vk-auth-footer">
+        <span>VKSHOP Edge Identity • Unified SSO</span>
+        <div style={{ display: 'flex', gap: 18 }}>
+          <span>Help</span>
+          <span>Privacy</span>
+          <span>Terms</span>
         </div>
       </div>
     </div>

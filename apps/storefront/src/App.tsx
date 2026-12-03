@@ -202,6 +202,11 @@ export function App() {
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [utrBusy, setUtrBusy] = useState(false);
   const [custLoading, setCustLoading] = useState(false);
+  const [selectedCheckoutAddrId, setSelectedCheckoutAddrId] = useState<string>('new');
+  const [saveNewAddressOnCheckout, setSaveNewAddressOnCheckout] = useState(true);
+  const [showAddrForm, setShowAddrForm] = useState(false);
+  const [editingAddr, setEditingAddr] = useState<Record<string, unknown> | null>(null);
+  const [addrBusy, setAddrBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -331,6 +336,11 @@ export function App() {
       setCustDash(cd);
       setOrders(cd.orders ?? []);
       setWishlistIds(wl.items.map((x) => x.product_id));
+      const addrs = cd.addresses ?? [];
+      setSelectedCheckoutAddrId((cur) => {
+        if (cur && cur !== 'new' && addrs.some((a) => String(a.id) === cur)) return cur;
+        return addrs.length > 0 ? String(addrs[0].id) : 'new';
+      });
     } catch {
       // ignore if guest
     } finally {
@@ -715,6 +725,86 @@ export function App() {
     setPage('upi');
   };
 
+  const saveAddressForm = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    setAddrBusy(true);
+    const fd = new FormData(e.currentTarget);
+    const cityVal = String(fd.get('city') || '').trim();
+    const doorNo = String(fd.get('doorNo') || '').trim();
+    const street = String(fd.get('street') || '').trim();
+    const payload = {
+      label: String(fd.get('label') || 'Home').trim() || 'Home',
+      recipientName: String(fd.get('recipientName') || user?.name || '').trim(),
+      phone: String(fd.get('phone') || '').trim(),
+      line1: String(fd.get('line1') || '').trim() || `${doorNo} ${street}`.trim() || cityVal,
+      line2: String(fd.get('landmark') || '').trim() || undefined,
+      city: cityVal,
+      state: String(fd.get('state') || '').trim(),
+      postalCode: String(fd.get('postalCode') || '').trim(),
+      isDefault: fd.get('isDefault') === 'on',
+      doorNo,
+      street,
+      villageCity: cityVal,
+      postName: String(fd.get('postName') || '').trim(),
+      talukName: String(fd.get('talukName') || '').trim(),
+      district: String(fd.get('district') || cityVal).trim(),
+      landmark: String(fd.get('landmark') || '').trim(),
+      contactNumber: String(fd.get('phone') || '').trim(),
+    };
+    try {
+      const saved = editingAddr?.id
+        ? await apiFetch<{ id: string }>(`/api/v1/customers/addresses/${encodeURIComponent(String(editingAddr.id))}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+        : await apiFetch<{ id: string }>('/api/v1/customers/addresses', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+      await loadCustomerDashboard();
+      setSelectedCheckoutAddrId(saved.id);
+      setShowAddrForm(false);
+      setEditingAddr(null);
+      flashNotice(editingAddr?.id ? 'Delivery address updated!' : 'New delivery address saved!');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save address');
+    } finally {
+      setAddrBusy(false);
+    }
+  };
+
+  const deleteSavedAddress = async (addrId: string) => {
+    setError(null);
+    setAddrBusy(true);
+    try {
+      await apiFetch(`/api/v1/customers/addresses/${encodeURIComponent(addrId)}`, { method: 'DELETE' });
+      await loadCustomerDashboard();
+      flashNotice('Saved address deleted.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete address');
+    } finally {
+      setAddrBusy(false);
+    }
+  };
+
+  const makeDefaultAddress = async (addrId: string) => {
+    setError(null);
+    setAddrBusy(true);
+    try {
+      await apiFetch(`/api/v1/customers/addresses/${encodeURIComponent(addrId)}/default`, { method: 'POST' });
+      await loadCustomerDashboard();
+      setSelectedCheckoutAddrId(addrId);
+      flashNotice('Default delivery address updated.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update default address');
+    } finally {
+      setAddrBusy(false);
+    }
+  };
+
   const handleCheckoutSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!user) {
@@ -723,22 +813,31 @@ export function App() {
     }
     setError(null);
     setCheckoutBusy(true);
+    const savedAddrs = custDash?.addresses ?? [];
+    const usingSavedId = selectedCheckoutAddrId !== 'new' && savedAddrs.some((a) => String(a.id) === selectedCheckoutAddrId);
+
     const fd = new FormData(e.currentTarget);
-    const shippingAddress = {
-      label: 'Delivery',
-      recipientName: String(fd.get('recipientName') || user.name),
-      phone: String(fd.get('phone') || ''),
-      line1: String(fd.get('line1') || ''),
-      line2: String(fd.get('landmark') || ''),
-      city: String(fd.get('city') || ''),
-      district: String(fd.get('district') || fd.get('city') || ''),
-      state: String(fd.get('state') || ''),
-      postalCode: String(fd.get('postalCode') || ''),
-      doorNo: String(fd.get('doorNo') || ''),
-      street: String(fd.get('street') || ''),
-      villageCity: String(fd.get('city') || ''),
-      isDefault: true,
-    };
+    const shippingAddress = usingSavedId
+      ? undefined
+      : {
+          label: String(fd.get('label') || 'Home').trim() || 'Home',
+          recipientName: String(fd.get('recipientName') || user.name),
+          phone: String(fd.get('phone') || ''),
+          line1: String(fd.get('line1') || ''),
+          line2: String(fd.get('landmark') || ''),
+          city: String(fd.get('city') || ''),
+          district: String(fd.get('district') || fd.get('city') || ''),
+          state: String(fd.get('state') || ''),
+          postalCode: String(fd.get('postalCode') || ''),
+          doorNo: String(fd.get('doorNo') || ''),
+          street: String(fd.get('street') || ''),
+          villageCity: String(fd.get('city') || ''),
+          postName: String(fd.get('postName') || ''),
+          talukName: String(fd.get('talukName') || ''),
+          landmark: String(fd.get('landmark') || ''),
+          contactNumber: String(fd.get('phone') || ''),
+          isDefault: savedAddrs.length === 0,
+        };
 
     try {
       const created = await apiFetch<{
@@ -750,7 +849,9 @@ export function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          shippingAddress,
+          ...(usingSavedId
+            ? { addressId: selectedCheckoutAddrId }
+            : { shippingAddress, saveAddress: saveNewAddressOnCheckout }),
           couponCode: couponCode.trim() || undefined,
           paymentMethod,
           useWallet,
@@ -1442,27 +1543,143 @@ export function App() {
           </div>
         )}
 
-        {/* CHECKOUT PAGE (Indian CID Address + Wallet + Reward Points + UPI / COD / Razorpay / Cashfree) */}
+        {/* CHECKOUT PAGE (Saved Multi-Address Picker + Indian CID Address + Wallet + Reward Points + UPI / COD / Razorpay / Cashfree) */}
         {!loading && page === 'checkout' && (() => {
-          const defAddr = (custDash?.addresses?.[0] ?? {}) as Record<string, string>;
+          const savedAddrs = custDash?.addresses ?? [];
+          const hasSaved = savedAddrs.length > 0;
+          const isNewAddr = !hasSaved || selectedCheckoutAddrId === 'new';
           return (
           <form onSubmit={handleCheckoutSubmit} className="vk-grid-auto-lg">
             <div className="vk-panel">
-              <h3 style={{ marginTop: 0 }}>Delivery Address (CID)</h3>
-              <div className="vk-grid-2">
-                <div className="vk-input-group"><label>Recipient Name *</label><input name="recipientName" required defaultValue={defAddr.recipient_name || user?.name || ''} /></div>
-                <div className="vk-input-group"><label>10-Digit Mobile *</label><input name="phone" required pattern="[6-9][0-9]{9}" defaultValue={defAddr.contact_number || defAddr.phone || ''} placeholder="9876543210" /></div>
-                <div className="vk-input-group"><label>Door No</label><input name="doorNo" defaultValue={defAddr.door_no || ''} placeholder="4B" /></div>
-                <div className="vk-input-group"><label>Street</label><input name="street" defaultValue={defAddr.street || ''} placeholder="MG Road" /></div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+                <h3 style={{ margin: 0 }}>Delivery Address (CID)</h3>
+                <button
+                  type="button"
+                  className="vk-btn-secondary"
+                  onClick={() => { setCustTab('addresses'); setShowAddrForm(true); setEditingAddr(null); setPage('profile'); }}
+                >
+                  ⚙️ Manage Address Book ({savedAddrs.length})
+                </button>
               </div>
-              <div className="vk-input-group"><label>Full Address Line 1 *</label><input name="line1" required defaultValue={defAddr.line1 || ''} placeholder="House/Flat No, Street Name" /></div>
-              <div className="vk-grid-2">
-                <div className="vk-input-group"><label>City / Village *</label><input name="city" required defaultValue={defAddr.village_city || defAddr.city || 'Chennai'} /></div>
-                <div className="vk-input-group"><label>District</label><input name="district" defaultValue={defAddr.district || 'Chennai'} /></div>
-                <div className="vk-input-group"><label>State *</label><input name="state" required defaultValue={defAddr.state || 'Tamil Nadu'} /></div>
-                <div className="vk-input-group"><label>6-Digit PIN Code *</label><input name="postalCode" required pattern="[0-9]{6}" defaultValue={defAddr.postal_code || '600001'} /></div>
-              </div>
-              <div className="vk-input-group"><label>Nearby Landmark</label><input name="landmark" defaultValue={defAddr.landmark || ''} placeholder="Opposite Metro Station" /></div>
+
+              {hasSaved && (
+                <div style={{ display: 'grid', gap: 10, marginBottom: 14 }}>
+                  {savedAddrs.map((a) => {
+                    const idStr = String(a.id);
+                    const picked = selectedCheckoutAddrId === idStr;
+                    return (
+                      <div
+                        key={idStr}
+                        onClick={() => setSelectedCheckoutAddrId(idStr)}
+                        style={{
+                          padding: 12,
+                          borderRadius: 12,
+                          border: picked ? '2px solid var(--primary)' : '1px solid var(--border-color)',
+                          background: picked ? 'var(--primary-light)' : 'var(--bg-primary)',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'flex-start',
+                          gap: 10,
+                        }}
+                      >
+                        <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+                          <input
+                            type="radio"
+                            name="checkoutSavedAddr"
+                            checked={picked}
+                            onChange={() => setSelectedCheckoutAddrId(idStr)}
+                            style={{ marginTop: 4 }}
+                          />
+                          <div>
+                            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                              <span style={{ padding: '2px 8px', borderRadius: 999, background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', fontSize: 11, fontWeight: 700 }}>
+                                {String(a.label || 'Home')}
+                              </span>
+                              <strong>{String(a.recipient_name)}</strong>
+                              {Boolean(a.is_default) && (
+                                <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--success)' }}>★ Default</span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 4 }}>
+                              {[a.door_no, a.street, a.line1, a.village_city || a.city, a.district, a.state].filter(Boolean).map(String).join(', ')} — <strong>PIN: {String(a.postal_code)}</strong>
+                            </div>
+                            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                              📞 {String(a.contact_number || a.phone)} {a.landmark ? `• Landmark: ${String(a.landmark)}` : ''}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="vk-btn-secondary"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingAddr(a);
+                            setShowAddrForm(true);
+                            setCustTab('addresses');
+                            setPage('profile');
+                          }}
+                        >
+                          ✏️ Edit
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCheckoutAddrId(isNewAddr && hasSaved ? String(savedAddrs[0].id) : 'new')}
+                    style={{
+                      textAlign: 'left',
+                      padding: '10px 14px',
+                      borderRadius: 12,
+                      border: isNewAddr ? '2px solid var(--primary)' : '1.5px dashed var(--border-color)',
+                      background: isNewAddr ? 'var(--primary-light)' : 'transparent',
+                      color: 'var(--primary)',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {isNewAddr ? '✔ Entering a New Delivery Address' : '+ Add & Deliver to a New Address'}
+                  </button>
+                </div>
+              )}
+
+              {isNewAddr && (
+                <>
+                  <div className="vk-grid-2">
+                    <div className="vk-input-group">
+                      <label>Address Label *</label>
+                      <select name="label" defaultValue="Home">
+                        <option value="Home">Home</option>
+                        <option value="Work">Work / Office</option>
+                        <option value="Other">Other</option>
+                      </select>
+                    </div>
+                    <div className="vk-input-group"><label>Recipient Name *</label><input name="recipientName" required defaultValue={user?.name || ''} /></div>
+                    <div className="vk-input-group"><label>10-Digit Mobile *</label><input name="phone" required pattern="[6-9][0-9]{9}" placeholder="9876543210" /></div>
+                    <div className="vk-input-group"><label>Door No</label><input name="doorNo" placeholder="4B" /></div>
+                    <div className="vk-input-group"><label>Street</label><input name="street" placeholder="MG Road" /></div>
+                    <div className="vk-input-group"><label>Post / Taluk</label><input name="postName" placeholder="Anna Salai PO" /></div>
+                  </div>
+                  <div className="vk-input-group"><label>Full Address Line 1 *</label><input name="line1" required placeholder="House/Flat No, Street Name" /></div>
+                  <div className="vk-grid-2">
+                    <div className="vk-input-group"><label>City / Village *</label><input name="city" required defaultValue="Chennai" /></div>
+                    <div className="vk-input-group"><label>District</label><input name="district" defaultValue="Chennai" /></div>
+                    <div className="vk-input-group"><label>State *</label><input name="state" required defaultValue="Tamil Nadu" /></div>
+                    <div className="vk-input-group"><label>6-Digit PIN Code *</label><input name="postalCode" required pattern="[0-9]{6}" defaultValue="600001" /></div>
+                  </div>
+                  <div className="vk-input-group"><label>Nearby Landmark</label><input name="landmark" placeholder="Opposite Metro Station" /></div>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer', marginTop: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={saveNewAddressOnCheckout}
+                      onChange={(e) => setSaveNewAddressOnCheckout(e.target.checked)}
+                    />
+                    <span>Save this address to my account for future orders across all devices</span>
+                  </label>
+                </>
+              )}
             </div>
 
             <div className="vk-panel">
@@ -1794,15 +2011,171 @@ export function App() {
 
               {custTab === 'addresses' && custDash && (
                 <div className="vk-panel">
-                  <h3 style={{ marginTop: 0 }}>Saved Delivery Addresses (CID)</h3>
-                  {custDash.addresses.map((a) => (
-                    <div key={String(a.id)} style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border-color)', marginBottom: 10 }}>
-                      <strong>{String(a.label)} — {String(a.recipient_name)}</strong>
-                      <div style={{ fontSize: 13.5, color: 'var(--text-secondary)' }}>
-                        {String(a.line1)}, {String(a.city)}, {a.district ? `Dist: ${String(a.district)}, ` : ''}{String(a.state)} — {String(a.postal_code)} • Ph: {String(a.phone)}
-                      </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+                    <div>
+                      <h3 style={{ margin: 0 }}>Saved Delivery Addresses (CID) ({custDash.addresses.length})</h3>
+                      <small style={{ color: 'var(--text-muted)' }}>Add multiple addresses, edit anytime, or pick one directly for checkout across all your devices.</small>
                     </div>
-                  ))}
+                    <button
+                      type="button"
+                      className="vk-btn-primary"
+                      onClick={() => {
+                        setEditingAddr(null);
+                        setShowAddrForm((v) => !v);
+                      }}
+                    >
+                      {showAddrForm && !editingAddr ? 'Close Form ✕' : '+ Add New Address'}
+                    </button>
+                  </div>
+
+                  {showAddrForm && (
+                    <form
+                      key={String(editingAddr?.id || 'new-addr')}
+                      onSubmit={saveAddressForm}
+                      style={{ padding: 16, borderRadius: 14, background: 'var(--bg-tertiary)', border: '1px solid var(--border-color)', marginBottom: 16 }}
+                    >
+                      <h4 style={{ marginTop: 0, marginBottom: 10 }}>
+                        {editingAddr?.id ? `Edit "${String(editingAddr.label || 'Saved')}" Address` : 'Add New Delivery Address'}
+                      </h4>
+                      <div className="vk-grid-2">
+                        <div className="vk-input-group">
+                          <label>Label *</label>
+                          <select name="label" defaultValue={String(editingAddr?.label || 'Home')}>
+                            <option value="Home">Home</option>
+                            <option value="Work">Work / Office</option>
+                            <option value="Parents">Parents / Family</option>
+                            <option value="Other">Other</option>
+                          </select>
+                        </div>
+                        <div className="vk-input-group">
+                          <label>Recipient Name *</label>
+                          <input name="recipientName" required defaultValue={String(editingAddr?.recipient_name || user?.name || '')} />
+                        </div>
+                        <div className="vk-input-group">
+                          <label>10-Digit Mobile *</label>
+                          <input name="phone" required pattern="[6-9][0-9]{9}" defaultValue={String(editingAddr?.contact_number || editingAddr?.phone || '')} placeholder="9876543210" />
+                        </div>
+                        <div className="vk-input-group">
+                          <label>Door No</label>
+                          <input name="doorNo" defaultValue={String(editingAddr?.door_no || '')} placeholder="4B" />
+                        </div>
+                        <div className="vk-input-group">
+                          <label>Street</label>
+                          <input name="street" defaultValue={String(editingAddr?.street || '')} placeholder="MG Road" />
+                        </div>
+                        <div className="vk-input-group">
+                          <label>Post Name</label>
+                          <input name="postName" defaultValue={String(editingAddr?.post_name || '')} placeholder="Anna Salai PO" />
+                        </div>
+                      </div>
+                      <div className="vk-input-group">
+                        <label>Full Address Line 1 *</label>
+                        <input name="line1" required defaultValue={String(editingAddr?.line1 || '')} placeholder="Flat / Building, Street" />
+                      </div>
+                      <div className="vk-grid-2">
+                        <div className="vk-input-group">
+                          <label>Taluk Name</label>
+                          <input name="talukName" defaultValue={String(editingAddr?.taluk_name || '')} placeholder="Egmore" />
+                        </div>
+                        <div className="vk-input-group">
+                          <label>Village / City *</label>
+                          <input name="city" required defaultValue={String(editingAddr?.village_city || editingAddr?.city || '')} placeholder="Chennai" />
+                        </div>
+                        <div className="vk-input-group">
+                          <label>District</label>
+                          <input name="district" defaultValue={String(editingAddr?.district || '')} placeholder="Chennai" />
+                        </div>
+                        <div className="vk-input-group">
+                          <label>State *</label>
+                          <input name="state" required defaultValue={String(editingAddr?.state || 'Tamil Nadu')} />
+                        </div>
+                        <div className="vk-input-group">
+                          <label>6-Digit PIN Code *</label>
+                          <input name="postalCode" required pattern="[0-9]{6}" defaultValue={String(editingAddr?.postal_code || '')} placeholder="600001" />
+                        </div>
+                        <div className="vk-input-group">
+                          <label>Nearby Landmark</label>
+                          <input name="landmark" defaultValue={String(editingAddr?.landmark || '')} placeholder="Near Metro Station" />
+                        </div>
+                      </div>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, marginBottom: 12, cursor: 'pointer' }}>
+                        <input type="checkbox" name="isDefault" defaultChecked={Boolean(editingAddr?.is_default) || custDash.addresses.length === 0} />
+                        <span>Set as Default Delivery Address</span>
+                      </label>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button type="submit" className="vk-btn-primary" disabled={addrBusy}>
+                          {addrBusy ? 'Saving...' : editingAddr?.id ? 'Save Changes' : 'Save Address'}
+                        </button>
+                        <button
+                          type="button"
+                          className="vk-btn-secondary"
+                          onClick={() => { setShowAddrForm(false); setEditingAddr(null); }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {custDash.addresses.length === 0 ? (
+                    <p style={{ color: 'var(--text-muted)' }}>No saved addresses yet. Click "+ Add New Address" above to save your delivery addresses.</p>
+                  ) : (
+                    custDash.addresses.map((a) => (
+                      <div key={String(a.id)} style={{ padding: 14, borderRadius: 12, border: a.is_default ? '2px solid var(--primary)' : '1px solid var(--border-color)', marginBottom: 10, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                        <div>
+                          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                            <span style={{ padding: '2px 9px', borderRadius: 999, background: 'var(--bg-tertiary)', fontSize: 11.5, fontWeight: 700 }}>{String(a.label || 'Home')}</span>
+                            <strong>{String(a.recipient_name)}</strong>
+                            {Boolean(a.is_default) && <StatusBadge status="DEFAULT" />}
+                          </div>
+                          <div style={{ fontSize: 13.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+                            {[a.door_no, a.street, a.line1, a.village_city || a.city, a.post_name, a.taluk_name, a.district, a.state].filter(Boolean).map(String).join(', ')} — <strong>PIN: {String(a.postal_code)}</strong>
+                          </div>
+                          <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                            📞 {String(a.contact_number || a.phone)} {a.landmark ? `• Landmark: ${String(a.landmark)}` : ''}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                          {cart.length > 0 && (
+                            <button
+                              type="button"
+                              className="vk-btn-primary"
+                              onClick={() => {
+                                setSelectedCheckoutAddrId(String(a.id));
+                                setPage('checkout');
+                              }}
+                            >
+                              Deliver Here →
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="vk-btn-secondary"
+                            onClick={() => {
+                              setEditingAddr(a);
+                              setShowAddrForm(true);
+                            }}
+                          >
+                            ✏️ Edit
+                          </button>
+                          {!a.is_default && (
+                            <button type="button" className="vk-btn-secondary" disabled={addrBusy} onClick={() => void makeDefaultAddress(String(a.id))}>
+                              ⭐ Make Default
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="vk-btn-secondary"
+                            style={{ color: 'var(--danger)' }}
+                            disabled={addrBusy}
+                            onClick={() => void deleteSavedAddress(String(a.id))}
+                          >
+                            🗑️ Delete
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
                 </div>
               )}
 

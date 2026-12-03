@@ -767,6 +767,19 @@ export function createAuthAndCustomerRoutes() {
     return c.json(okEnvelope({ updated: true }, c.get('requestId')));
   });
 
+  app.get('/customers/addresses', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'customer') {
+      throw new AppError('Customer authentication required.', 401, 'UNAUTHORIZED');
+    }
+    const rows = await c.env.DB_CUSTOMERS.prepare(
+      'SELECT * FROM customer_addresses WHERE customer_id = ? ORDER BY is_default DESC, created_at DESC'
+    )
+      .bind(session.sub)
+      .all();
+    return c.json(okEnvelope({ addresses: rows.results ?? [] }, c.get('requestId')));
+  });
+
   app.post('/customers/addresses', async (c) => {
     const session = c.get('session');
     if (!session || session.role !== 'customer') {
@@ -774,7 +787,13 @@ export function createAuthAndCustomerRoutes() {
     }
     const addr = addressSchema.parse(await c.req.json());
     const id = `addr_${crypto.randomUUID()}`;
-    if (addr.isDefault) {
+    const countRow = await c.env.DB_CUSTOMERS.prepare(
+      'SELECT COUNT(*) AS cnt FROM customer_addresses WHERE customer_id = ?'
+    )
+      .bind(session.sub)
+      .first<{ cnt: number }>();
+    const makeDefault = addr.isDefault || (countRow?.cnt ?? 0) === 0;
+    if (makeDefault) {
       await c.env.DB_CUSTOMERS.prepare('UPDATE customer_addresses SET is_default = 0 WHERE customer_id = ?')
         .bind(session.sub)
         .run();
@@ -796,7 +815,7 @@ export function createAuthAndCustomerRoutes() {
         addr.city,
         addr.state,
         addr.postalCode,
-        addr.isDefault ? 1 : 0,
+        makeDefault ? 1 : 0,
         addr.doorNo ?? '',
         addr.street ?? '',
         addr.villageCity ?? addr.city,
@@ -807,7 +826,122 @@ export function createAuthAndCustomerRoutes() {
         addr.contactNumber ?? addr.phone
       )
       .run();
-    return c.json(okEnvelope({ id, ...addr }, c.get('requestId')), 201);
+    const created = await c.env.DB_CUSTOMERS.prepare('SELECT * FROM customer_addresses WHERE id = ?')
+      .bind(id)
+      .first();
+    return c.json(okEnvelope({ id, address: created, ...addr, isDefault: makeDefault }, c.get('requestId')), 201);
+  });
+
+  const handleUpdateAddress = async (c: {
+    get: (k: 'session' | 'requestId') => unknown;
+    env: VkshopEnv;
+    req: { param: (k: string) => string; json: () => Promise<unknown> };
+    json: (d: unknown, s?: number) => Response;
+  }) => {
+    const session = c.get('session') as GatewayVariables['session'];
+    if (!session || session.role !== 'customer') {
+      throw new AppError('Customer authentication required.', 401, 'UNAUTHORIZED');
+    }
+    const addrId = c.req.param('id');
+    const existing = await c.env.DB_CUSTOMERS.prepare(
+      'SELECT * FROM customer_addresses WHERE id = ? AND customer_id = ?'
+    )
+      .bind(addrId, session.sub)
+      .first<Record<string, unknown>>();
+    if (!existing) throw new AppError('Saved address not found.', 404, 'ADDRESS_NOT_FOUND');
+
+    const parsed = addressSchema.parse(await c.req.json());
+    if (parsed.isDefault) {
+      await c.env.DB_CUSTOMERS.prepare('UPDATE customer_addresses SET is_default = 0 WHERE customer_id = ?')
+        .bind(session.sub)
+        .run();
+    }
+    await c.env.DB_CUSTOMERS.prepare(
+      `UPDATE customer_addresses
+       SET label = ?, recipient_name = ?, phone = ?, line1 = ?, line2 = ?, city = ?, state = ?, postal_code = ?,
+           is_default = ?, door_no = ?, street = ?, village_city = ?, post_name = ?, taluk_name = ?,
+           district = ?, landmark = ?, contact_number = ?
+       WHERE id = ? AND customer_id = ?`
+    )
+      .bind(
+        parsed.label,
+        parsed.recipientName,
+        parsed.phone,
+        parsed.line1,
+        parsed.line2 ?? null,
+        parsed.city,
+        parsed.state,
+        parsed.postalCode,
+        parsed.isDefault ? 1 : Number(existing.is_default ?? 0),
+        parsed.doorNo ?? '',
+        parsed.street ?? '',
+        parsed.villageCity ?? parsed.city,
+        parsed.postName ?? '',
+        parsed.talukName ?? '',
+        parsed.district ?? parsed.city,
+        parsed.landmark ?? '',
+        parsed.contactNumber ?? parsed.phone,
+        addrId,
+        session.sub
+      )
+      .run();
+
+    const updated = await c.env.DB_CUSTOMERS.prepare('SELECT * FROM customer_addresses WHERE id = ?')
+      .bind(addrId)
+      .first();
+    return c.json(okEnvelope({ id: addrId, address: updated }, String(c.get('requestId'))));
+  };
+  app.put('/customers/addresses/:id', handleUpdateAddress);
+  app.patch('/customers/addresses/:id', handleUpdateAddress);
+
+  app.post('/customers/addresses/:id/default', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'customer') {
+      throw new AppError('Customer authentication required.', 401, 'UNAUTHORIZED');
+    }
+    const addrId = c.req.param('id');
+    const existing = await c.env.DB_CUSTOMERS.prepare(
+      'SELECT id FROM customer_addresses WHERE id = ? AND customer_id = ?'
+    )
+      .bind(addrId, session.sub)
+      .first();
+    if (!existing) throw new AppError('Saved address not found.', 404, 'ADDRESS_NOT_FOUND');
+
+    await c.env.DB_CUSTOMERS.batch([
+      c.env.DB_CUSTOMERS.prepare('UPDATE customer_addresses SET is_default = 0 WHERE customer_id = ?').bind(session.sub),
+      c.env.DB_CUSTOMERS.prepare('UPDATE customer_addresses SET is_default = 1 WHERE id = ? AND customer_id = ?').bind(addrId, session.sub),
+    ]);
+    return c.json(okEnvelope({ id: addrId, isDefault: true }, c.get('requestId')));
+  });
+
+  app.delete('/customers/addresses/:id', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'customer') {
+      throw new AppError('Customer authentication required.', 401, 'UNAUTHORIZED');
+    }
+    const addrId = c.req.param('id');
+    const existing = await c.env.DB_CUSTOMERS.prepare(
+      'SELECT id, is_default FROM customer_addresses WHERE id = ? AND customer_id = ?'
+    )
+      .bind(addrId, session.sub)
+      .first<{ id: string; is_default: number }>();
+    if (!existing) throw new AppError('Saved address not found.', 404, 'ADDRESS_NOT_FOUND');
+
+    await c.env.DB_CUSTOMERS.prepare('DELETE FROM customer_addresses WHERE id = ? AND customer_id = ?')
+      .bind(addrId, session.sub)
+      .run();
+
+    if (existing.is_default === 1) {
+      const next = await c.env.DB_CUSTOMERS.prepare(
+        'SELECT id FROM customer_addresses WHERE customer_id = ? ORDER BY created_at DESC LIMIT 1'
+      )
+        .bind(session.sub)
+        .first<{ id: string }>();
+      if (next) {
+        await c.env.DB_CUSTOMERS.prepare('UPDATE customer_addresses SET is_default = 1 WHERE id = ?').bind(next.id).run();
+      }
+    }
+    return c.json(okEnvelope({ deleted: true, id: addrId }, c.get('requestId')));
   });
 
   app.get('/customers/dashboard', async (c) => {

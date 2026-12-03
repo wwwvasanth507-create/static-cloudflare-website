@@ -105,6 +105,7 @@ export const cartMergeSchema = z.object({
 export const checkoutCreateSchema = z.object({
   addressId: z.string().optional(),
   shippingAddress: addressSchema.optional(),
+  saveAddress: z.boolean().optional().default(false),
   couponCode: z.string().trim().max(40).optional(),
   paymentMethod: z.enum(['razorpay', 'cashfree', 'direct_upi', 'cod', 'wallet_points']),
   useWallet: z.boolean().optional().default(false),
