@@ -1,6 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, vkApiFetch } from '@vkshop/ui';
+import {
+  ErrorPanel,
+  GlobalLoadingIndicator,
+  LoadingPanel,
+  StatusBadge,
+  UnifiedAuthPage,
+  VkLogo,
+  clearSessionToken,
+  getSessionToken,
+  vkApiFetch,
+} from '@vkshop/ui';
 
 const api = vkApiFetch;
 
@@ -13,19 +23,40 @@ interface VerificationRow {
   customer_email: string;
   utr_number: string;
   amount_paise: number;
+  total_paise?: number;
   provider: string;
+  payment_channel?: string;
+  payment_status?: string;
+  order_status?: string;
+  delivery_stage?: string;
+  shipping_address_json?: string;
+  seller_id?: string;
+  seller_name?: string;
+  admin_verified_status?: string;
+  seller_acceptance_status?: string;
+  seller_decision_reason?: string | null;
   verification_status: string;
   verifier_name: string | null;
   decision_reason: string | null;
   internal_note: string | null;
   submitted_at: string;
   verified_at: string | null;
+  items?: Array<{ id: string; sku: string; title_snapshot: string; quantity: number; line_total_paise: number }>;
+}
+
+function parseAddress(raw?: string): Record<string, string> {
+  try {
+    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
 }
 
 export function App() {
-  const [user, setUser] = useState<{ sub: string; name: string; email: string; role: string } | null>(null);
+  const [user, setUser] = useState<{ sub: string; name: string; email: string; role: string; storeId?: string | null } | null>(null);
   const [superAdminExists, setSuperAdminExists] = useState(true);
-  const [token, setToken] = useState<string | null>(null);
+  const [token, setToken] = useState<string | null>(() => getSessionToken());
+  const [mode, setMode] = useState<'admin_verifier' | 'seller_verifier'>('admin_verifier');
   const [items, setItems] = useState<VerificationRow[]>([]);
   const [summary, setSummary] = useState<Record<string, number>>({});
   const [statusFilter, setStatusFilter] = useState('PENDING');
@@ -35,7 +66,10 @@ export function App() {
   const [note, setNote] = useState('');
   const [wsLive, setWsLive] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [queueLoading, setQueueLoading] = useState(false);
+  const [decisionBusy, setDecisionBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const loadAuth = async () => {
     setLoading(true);
@@ -46,6 +80,8 @@ export function App() {
       ]);
       setUser(me.user);
       setSuperAdminExists(boot.superAdminExists);
+      const t = getSessionToken();
+      if (t) setToken(t);
     } catch {
       // ignore
     } finally {
@@ -53,16 +89,26 @@ export function App() {
     }
   };
 
-  const loadQueue = async () => {
+  const loadQueue = async (silent = false) => {
+    if (!silent) setQueueLoading(true);
     try {
       const qs = new URLSearchParams({ status: statusFilter, q: searchQ });
-      const data = await api<{ items: VerificationRow[]; summary: Record<string, number> }>(
-        `/api/v1/verifier/payments?${qs.toString()}`
-      );
+      const data = await api<{
+        mode?: 'admin_verifier' | 'seller_verifier';
+        items: VerificationRow[];
+        summary: Record<string, number>;
+      }>(`/api/v1/verifier/payments?${qs.toString()}`);
+      if (data.mode) setMode(data.mode);
       setItems(data.items);
       setSummary(data.summary ?? {});
+      if (selected) {
+        const refreshed = data.items.find((x) => x.order_id === selected.order_id || x.id === selected.id);
+        if (refreshed) setSelected(refreshed);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unable to load verification queue');
+    } finally {
+      if (!silent) setQueueLoading(false);
     }
   };
 
@@ -71,9 +117,9 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!user || !['payment_verifier', 'verifier', 'super_admin'].includes(user.role)) return;
+    if (!user || !['payment_verifier', 'verifier', 'super_admin', 'admin'].includes(user.role)) return;
     void loadQueue();
-    const timer = setInterval(() => void loadQueue(), 15000);
+    const timer = setInterval(() => void loadQueue(true), 8000);
 
     let ws: WebSocket | null = null;
     if (token) {
@@ -81,7 +127,7 @@ export function App() {
       ws = new WebSocket(`${proto}//${location.host}/ws/realtime?token=${encodeURIComponent(token)}`);
       ws.onopen = () => setWsLive(true);
       ws.onclose = () => setWsLive(false);
-      ws.onmessage = () => void loadQueue();
+      ws.onmessage = () => void loadQueue(true);
     }
 
     return () => {
@@ -92,8 +138,7 @@ export function App() {
 
   if (loading) return <LoadingPanel label="Loading VKSHOP Payment Verifier Workbench..." />;
 
-  // Unified Role-Based Login Page
-  if (!user || !['payment_verifier', 'verifier', 'super_admin'].includes(user.role)) {
+  if (!user || !['payment_verifier', 'verifier', 'super_admin', 'admin'].includes(user.role)) {
     return (
       <UnifiedAuthPage
         portalContext="verifier"
@@ -106,10 +151,6 @@ export function App() {
             window.location.href = res.user.role === 'seller' ? '/?view=seller' : '/';
             return;
           }
-          if (['admin', 'sub_admin', 'super_admin'].includes(res.user.role)) {
-            window.location.href = '/admin/';
-            return;
-          }
           setToken(res.token);
           await loadAuth();
         }}
@@ -117,9 +158,13 @@ export function App() {
     );
   }
 
-  const handleDecision = async (decision: 'APPROVE' | 'REJECT' | 'ESCALATE' | 'DISPUTE') => {
+  const isSellerVerifier = user.role === 'verifier' || mode === 'seller_verifier';
+
+  const handleAdminDecision = async (decision: 'APPROVE' | 'REJECT' | 'ESCALATE' | 'DISPUTE') => {
     if (!selected) return;
     setError(null);
+    setNotice(null);
+    setDecisionBusy(true);
     try {
       await api(`/api/v1/verifier/payments/${selected.id}/decision`, {
         method: 'POST',
@@ -130,31 +175,86 @@ export function App() {
           internalNote: note.trim() || undefined,
         }),
       });
+      setNotice(
+        decision === 'APPROVE'
+          ? `Order #${selected.order_number} confirmed & moved live to Seller / Seller Verifier!`
+          : `Decision "${decision}" recorded for #${selected.order_number}.`
+      );
       setSelected(null);
       setReason('');
       setNote('');
       await loadQueue();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Decision failed');
+    } finally {
+      setDecisionBusy(false);
     }
   };
 
+  const handleSellerVerifierDecision = async (decision: 'ACCEPT' | 'DECLINE') => {
+    if (!selected) return;
+    setError(null);
+    setNotice(null);
+    if (decision === 'DECLINE' && !reason.trim()) {
+      setError('A mandatory reason is required to decline this order.');
+      return;
+    }
+    setDecisionBusy(true);
+    try {
+      await api(`/api/v1/verifier/seller-orders/${selected.order_id}/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, reason: reason.trim() || undefined }),
+      });
+      setNotice(
+        decision === 'ACCEPT'
+          ? `Order #${selected.order_number} accepted for seller fulfillment!`
+          : `Order #${selected.order_number} declined.`
+      );
+      setSelected(null);
+      setReason('');
+      setNote('');
+      await loadQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Order decision failed');
+    } finally {
+      setDecisionBusy(false);
+    }
+  };
+
+  const filterTabs = isSellerVerifier
+    ? ['PENDING', 'ACCEPTED', 'DECLINED', 'ALL']
+    : ['PENDING', 'ESCALATED', 'APPROVED', 'REJECTED', 'DISPUTED', 'ALL'];
+
   return (
     <div style={{ minHeight: '100vh', background: 'radial-gradient(circle at top right, rgba(6,182,212,0.12), transparent 36%), #070b14', color: '#e2e8f0' }}>
+      <GlobalLoadingIndicator />
       <div style={{ height: 3, background: 'linear-gradient(135deg, #1d4ed8, #06b6d4, #f59e0b, #db2777)' }} />
-      <div style={{ maxWidth: 1280, margin: '0 auto', padding: 22 }}>
+      <div style={{ maxWidth: 1320, margin: '0 auto', padding: '16px 14px' }}>
         <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20, flexWrap: 'wrap', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-            <VkLogo size={44} lightText subtitle="Payment Verifier Workbench" />
+            <VkLogo
+              size={44}
+              lightText
+              subtitle={isSellerVerifier ? 'Seller Order Acceptance Verifier' : 'Admin Payment Verifier Workbench'}
+            />
             <div>
               <div style={{ fontSize: 13, color: '#cbd5e1' }}>
                 {user.name} • <StatusBadge status={user.role} />
               </div>
-              <small style={{ color: '#94a3b8' }}>WebSocket: {wsLive ? '🟢 LIVE' : '🟡 Polling Fallback'}</small>
+              <small style={{ color: '#94a3b8' }}>
+                WebSocket: {wsLive ? '🟢 LIVE' : '🟡 Auto-Syncing'} •{' '}
+                {isSellerVerifier
+                  ? 'Receives Admin-verified orders live for Accept / Decline'
+                  : 'Receives ALL customer orders immediately'}
+              </small>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <a href="/" style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #334155', background: '#111827', color: '#7dd3fc', textDecoration: 'none', fontWeight: 600 }}>Storefront</a>
+            {['admin', 'super_admin'].includes(user.role) && (
+              <a href="/admin/" style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #334155', background: '#111827', color: '#fcd34d', textDecoration: 'none', fontWeight: 600 }}>Admin Panel</a>
+            )}
             <button
               onClick={async () => {
                 await api('/api/v1/auth/logout', { method: 'POST' });
@@ -169,13 +269,21 @@ export function App() {
         </header>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 12, marginBottom: 20 }}>
-          {[
-            ['Pending Queue', summary.pending_count ?? 0, 'linear-gradient(135deg,#f59e0b,#ea580c)'],
-            ['Approved', summary.approved_count ?? 0, 'linear-gradient(135deg,#059669,#0d9488)'],
-            ['Rejected', summary.rejected_count ?? 0, 'linear-gradient(135deg,#be123c,#db2777)'],
-            ['Disputed', summary.disputed_count ?? 0, 'linear-gradient(135deg,#6d28d9,#4338ca)'],
-            ['Verified Total (₹)', formatINR(summary.total_verified_paise ?? 0), 'linear-gradient(135deg,#1d4ed8,#06b6d4)'],
-          ].map(([lbl, val, grad]) => (
+          {(isSellerVerifier
+            ? [
+                ['Awaiting Acceptance', summary.pending_count ?? 0, 'linear-gradient(135deg,#f59e0b,#ea580c)'],
+                ['Accepted Orders', summary.approved_count ?? 0, 'linear-gradient(135deg,#059669,#0d9488)'],
+                ['Declined Orders', summary.rejected_count ?? 0, 'linear-gradient(135deg,#be123c,#db2777)'],
+                ['Accepted Total (₹)', formatINR(summary.total_verified_paise ?? 0), 'linear-gradient(135deg,#1d4ed8,#06b6d4)'],
+              ]
+            : [
+                ['Pending Queue', summary.pending_count ?? 0, 'linear-gradient(135deg,#f59e0b,#ea580c)'],
+                ['Approved', summary.approved_count ?? 0, 'linear-gradient(135deg,#059669,#0d9488)'],
+                ['Rejected', summary.rejected_count ?? 0, 'linear-gradient(135deg,#be123c,#db2777)'],
+                ['Disputed', summary.disputed_count ?? 0, 'linear-gradient(135deg,#6d28d9,#4338ca)'],
+                ['Verified Total (₹)', formatINR(summary.total_verified_paise ?? 0), 'linear-gradient(135deg,#1d4ed8,#06b6d4)'],
+              ]
+          ).map(([lbl, val, grad]) => (
             <div key={String(lbl)} style={{ background: String(grad), borderRadius: 14, padding: 16, color: '#fff', boxShadow: '0 10px 26px rgba(0,0,0,0.3)' }}>
               <small style={{ opacity: 0.9, fontWeight: 600 }}>{lbl}</small>
               <div style={{ fontSize: 23, fontWeight: 900, marginTop: 4 }}>{val}</div>
@@ -183,10 +291,15 @@ export function App() {
           ))}
         </div>
 
+        {notice && (
+          <div style={{ padding: 12, borderRadius: 10, background: '#064e3b', border: '1px solid #10b981', color: '#ecfdf5', marginBottom: 14, fontWeight: 600 }}>
+            {notice}
+          </div>
+        )}
         {error && <ErrorPanel message={error} />}
 
         <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
-          {['PENDING', 'ESCALATED', 'APPROVED', 'REJECTED', 'DISPUTED', 'ALL'].map((st) => (
+          {filterTabs.map((st) => (
             <button
               key={st}
               onClick={() => setStatusFilter(st)}
@@ -211,65 +324,159 @@ export function App() {
           />
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: selected ? '1.3fr 1fr' : '1fr', gap: 16 }}>
+        <div className={`vk-verifier-split ${selected ? '' : 'single'}`}>
           <div style={{ background: '#0f172a', border: '1px solid #1e293b', borderRadius: 14, padding: 14 }}>
+            {queueLoading && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 0 12px', color: '#38bdf8', fontWeight: 700, fontSize: 13 }}>
+                <span className="vk-spinner vk-spinner-sm" /> Loading orders queue...
+              </div>
+            )}
             {items.length === 0 ? (
-              <p style={{ color: '#94a3b8' }}>No verification records match this filter.</p>
+              <p style={{ color: '#94a3b8' }}>No orders match this filter.</p>
             ) : (
-              items.map((row) => (
-                <div
-                  key={row.id}
-                  onClick={() => setSelected(row)}
-                  style={{
-                    padding: 12,
-                    borderBottom: '1px solid #1e293b',
-                    cursor: 'pointer',
-                    background: selected?.id === row.id ? 'rgba(6,182,212,0.14)' : 'transparent',
-                    borderRadius: 10,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <strong>{row.order_number} • UTR: {row.utr_number}</strong>
-                    <StatusBadge status={row.verification_status} />
+              items.map((row) => {
+                const addr = parseAddress(row.shipping_address_json);
+                return (
+                  <div
+                    key={`${row.id}-${row.order_id}`}
+                    onClick={() => setSelected(row)}
+                    style={{
+                      padding: 12,
+                      borderBottom: '1px solid #1e293b',
+                      cursor: 'pointer',
+                      background: selected?.order_id === row.order_id ? 'rgba(6,182,212,0.14)' : 'transparent',
+                      borderRadius: 10,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                      <strong>{row.order_number} • {(row.payment_channel || row.provider || '').toUpperCase()}</strong>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <StatusBadge status={row.verification_status} />
+                      </div>
+                    </div>
+                    <div style={{ fontSize: 13, color: '#cbd5e1', marginTop: 4 }}>
+                      {formatINR(row.total_paise ?? row.amount_paise)} • {row.customer_name} • Ref/UTR: <code>{row.utr_number}</code>
+                    </div>
+                    <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 2 }}>
+                      📍 {addr.city || addr.villageCity || ''}, {addr.state || ''} {addr.postalCode ? `(${addr.postalCode})` : ''} • {formatIST(row.submitted_at)}
+                      {row.seller_name ? ` • Store: ${row.seller_name}` : ''}
+                    </div>
                   </div>
-                  <div style={{ fontSize: 13, color: '#94a3b8', marginTop: 4 }}>
-                    {formatINR(row.amount_paise)} • {row.customer_name} • {formatIST(row.submitted_at)}
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 
           {selected && (
             <div style={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 14, padding: 18 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                <h3 style={{ margin: 0 }}>Verify Payment: {selected.order_number}</h3>
-                <VkLogo size={30} showWordmark={false} />
-              </div>
-              <p>Amount: <strong>{formatINR(selected.amount_paise)}</strong></p>
-              <p>Customer: <strong>{selected.customer_name}</strong> ({selected.customer_email})</p>
-              <p>Submitted UTR: <strong style={{ color: '#38bdf8' }}>{selected.utr_number}</strong></p>
-              <p style={{ fontSize: 12.5, background: '#1e293b', padding: 10, borderRadius: 10, color: '#fbbf24' }}>
-                ⚠ Confirm actual credit in the official merchant bank / UPI settlement portal before clicking Approve. Every decision creates an immutable audit record.
-              </p>
-              <input
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                placeholder="Decision / Mandatory rejection reason..."
-                style={{ width: '100%', padding: 10, marginBottom: 8, borderRadius: 8 }}
-              />
-              <textarea
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                placeholder="Internal audit note (optional)"
-                style={{ width: '100%', padding: 10, marginBottom: 12, borderRadius: 8 }}
-              />
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <button onClick={() => void handleDecision('APPROVE')} style={{ flex: 1, padding: 10, background: 'linear-gradient(135deg,#059669,#10b981)', color: '#fff', fontWeight: 800, border: 'none', borderRadius: 8, cursor: 'pointer' }}>Approve</button>
-                <button onClick={() => void handleDecision('REJECT')} style={{ flex: 1, padding: 10, background: 'linear-gradient(135deg,#be123c,#ef4444)', color: '#fff', fontWeight: 800, border: 'none', borderRadius: 8, cursor: 'pointer' }}>Reject</button>
-                <button onClick={() => void handleDecision('ESCALATE')} style={{ padding: 10, background: '#f59e0b', color: '#111', fontWeight: 700, border: 'none', borderRadius: 8, cursor: 'pointer' }}>Escalate</button>
-                <button onClick={() => void handleDecision('DISPUTE')} style={{ padding: 10, background: '#64748b', color: '#fff', fontWeight: 700, border: 'none', borderRadius: 8, cursor: 'pointer' }}>Dispute</button>
-              </div>
+              {(() => {
+                const addr = parseAddress(selected.shipping_address_json);
+                const addrLine1 = [addr.doorNo, addr.street, addr.line1, addr.line2].filter(Boolean).join(', ');
+                const addrLine2 = [addr.villageCity || addr.city, addr.postName, addr.talukName, addr.district, addr.state]
+                  .filter(Boolean)
+                  .join(', ');
+                const canDecide = isSellerVerifier
+                  ? selected.seller_acceptance_status === 'PENDING'
+                  : ['PENDING', 'ESCALATED'].includes(selected.verification_status);
+
+                return (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
+                      <h3 style={{ margin: 0 }}>
+                        {isSellerVerifier ? `Store Order Review: ${selected.order_number}` : `Verify Order Payment: ${selected.order_number}`}
+                      </h3>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <button
+                          type="button"
+                          onClick={() => setSelected(null)}
+                          style={{ padding: '5px 10px', borderRadius: 8, border: '1px solid #334155', background: '#1e293b', color: '#cbd5e1', cursor: 'pointer', fontSize: 12, fontWeight: 700 }}
+                        >
+                          ← Back / Close
+                        </button>
+                        <VkLogo size={28} showWordmark={false} />
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'grid', gap: 6, fontSize: 13.5, marginBottom: 12 }}>
+                      <div>Amount: <strong>{formatINR(selected.total_paise ?? selected.amount_paise)}</strong> • Method: <StatusBadge status={(selected.payment_channel || selected.provider).toUpperCase()} /></div>
+                      <div>Reference / UTR: <strong style={{ color: '#38bdf8' }}>{selected.utr_number}</strong></div>
+                      {selected.seller_name && <div>Seller Store: <strong>{selected.seller_name}</strong></div>}
+                      <div>Customer: <strong>{selected.customer_name}</strong> ({selected.customer_email})</div>
+                    </div>
+
+                    <div style={{ background: '#1e293b', padding: 12, borderRadius: 10, marginBottom: 12, fontSize: 13 }}>
+                      <strong style={{ display: 'block', marginBottom: 4, color: '#7dd3fc' }}>Customer Delivery Address (CID)</strong>
+                      <div><strong>{addr.recipientName || selected.customer_name}</strong> • Ph: <strong>{addr.contactNumber || addr.phone || 'N/A'}</strong></div>
+                      {addrLine1 && <div>{addrLine1}</div>}
+                      {addrLine2 && <div>{addrLine2}</div>}
+                      <div>PIN Code: <strong>{addr.postalCode || 'N/A'}</strong> {addr.landmark ? `• Landmark: ${addr.landmark}` : ''}</div>
+                    </div>
+
+                    {selected.items && selected.items.length > 0 && (
+                      <div style={{ background: '#1e293b', padding: 12, borderRadius: 10, marginBottom: 12, fontSize: 13 }}>
+                        <strong style={{ display: 'block', marginBottom: 6, color: '#7dd3fc' }}>Ordered Items ({selected.items.length})</strong>
+                        {selected.items.map((it) => (
+                          <div key={it.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0' }}>
+                            <span>{it.title_snapshot} ({it.sku}) × {it.quantity}</span>
+                            <strong>{formatINR(it.line_total_paise)}</strong>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <p style={{ fontSize: 12.5, background: '#1e293b', padding: 10, borderRadius: 10, color: '#fbbf24' }}>
+                      {isSellerVerifier
+                        ? 'Admin Payment Verifier has confirmed this order. Review customer delivery details & accept or decline.'
+                        : 'Confirm payment credit (for UPI/Online) or order validity (for COD) before clicking Approve. Approved orders move live to the Seller & Seller Verifier.'}
+                    </p>
+
+                    {canDecide ? (
+                      <>
+                        <input
+                          value={reason}
+                          onChange={(e) => setReason(e.target.value)}
+                          placeholder={isSellerVerifier ? 'Reason (mandatory if declining)...' : 'Decision / Mandatory rejection reason...'}
+                          style={{ width: '100%', padding: 10, marginBottom: 8, borderRadius: 8, border: '1px solid #334155', background: '#020617', color: '#fff' }}
+                        />
+                        {!isSellerVerifier && (
+                          <textarea
+                            value={note}
+                            onChange={(e) => setNote(e.target.value)}
+                            placeholder="Internal audit note (optional)"
+                            style={{ width: '100%', padding: 10, marginBottom: 12, borderRadius: 8, border: '1px solid #334155', background: '#020617', color: '#fff' }}
+                          />
+                        )}
+                        {isSellerVerifier ? (
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <button disabled={decisionBusy} onClick={() => void handleSellerVerifierDecision('ACCEPT')} style={{ flex: 1, minWidth: 130, padding: 10, background: 'linear-gradient(135deg,#059669,#10b981)', color: '#fff', fontWeight: 800, border: 'none', borderRadius: 8, cursor: 'pointer', opacity: decisionBusy ? 0.6 : 1 }}>
+                              {decisionBusy ? '⏳ Loading...' : '✔ Accept Order'}
+                            </button>
+                            <button disabled={decisionBusy} onClick={() => void handleSellerVerifierDecision('DECLINE')} style={{ flex: 1, minWidth: 130, padding: 10, background: 'linear-gradient(135deg,#be123c,#ef4444)', color: '#fff', fontWeight: 800, border: 'none', borderRadius: 8, cursor: 'pointer', opacity: decisionBusy ? 0.6 : 1 }}>
+                              {decisionBusy ? '⏳ Loading...' : '✖ Decline Order'}
+                            </button>
+                          </div>
+                        ) : (
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <button disabled={decisionBusy} onClick={() => void handleAdminDecision('APPROVE')} style={{ flex: 1, minWidth: 140, padding: 10, background: 'linear-gradient(135deg,#059669,#10b981)', color: '#fff', fontWeight: 800, border: 'none', borderRadius: 8, cursor: 'pointer', opacity: decisionBusy ? 0.6 : 1 }}>
+                              {decisionBusy ? '⏳ Loading...' : 'Approve & Forward to Seller'}
+                            </button>
+                            <button disabled={decisionBusy} onClick={() => void handleAdminDecision('REJECT')} style={{ flex: 1, minWidth: 100, padding: 10, background: 'linear-gradient(135deg,#be123c,#ef4444)', color: '#fff', fontWeight: 800, border: 'none', borderRadius: 8, cursor: 'pointer', opacity: decisionBusy ? 0.6 : 1 }}>Reject</button>
+                            <button disabled={decisionBusy} onClick={() => void handleAdminDecision('ESCALATE')} style={{ padding: 10, background: '#f59e0b', color: '#111', fontWeight: 700, border: 'none', borderRadius: 8, cursor: 'pointer', opacity: decisionBusy ? 0.6 : 1 }}>Escalate</button>
+                            <button disabled={decisionBusy} onClick={() => void handleAdminDecision('DISPUTE')} style={{ padding: 10, background: '#64748b', color: '#fff', fontWeight: 700, border: 'none', borderRadius: 8, cursor: 'pointer', opacity: decisionBusy ? 0.6 : 1 }}>Dispute</button>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div style={{ fontSize: 13, color: '#94a3b8' }}>
+                        Status finalized: <StatusBadge status={selected.verification_status} />
+                        {selected.decision_reason || selected.seller_decision_reason ? (
+                          <div style={{ marginTop: 6 }}>Reason: {selected.decision_reason || selected.seller_decision_reason}</div>
+                        ) : null}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </div>
           )}
         </div>

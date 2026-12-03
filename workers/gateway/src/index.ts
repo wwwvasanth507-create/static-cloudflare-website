@@ -56,7 +56,7 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
         isShardUpToDate(env.DB_CONTROL, '0004_sessions'),
         isShardUpToDate(env.DB_CUSTOMERS, '0002_vkshop_features'),
         isShardUpToDate(env.DB_CATALOG, '0003_vkshop_features'),
-        isShardUpToDate(env.DB_ORDERS, '0003_vkshop_features'),
+        isShardUpToDate(env.DB_ORDERS, '0004_order_workflow'),
       ]);
 
       if (!ctrlOk || !custOk || !catOk || !ordOk) {
@@ -152,7 +152,7 @@ export function createGatewayApp() {
     c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
     c.header(
       'Content-Security-Policy',
-      "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com; script-src 'self' https://checkout.razorpay.com https://sdk.cashfree.com; connect-src 'self' wss: https:;"
+      "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com; script-src 'self' https://checkout.razorpay.com https://sdk.cashfree.com; connect-src 'self' ws: wss: https:;"
     );
     if (origin && origin === allowedOrigin) {
       c.header('Access-Control-Allow-Origin', origin);
@@ -491,6 +491,11 @@ export function createGatewayApp() {
     }
     return c.json(errEnvelope('INTERNAL_ERROR', 'Internal server error.', undefined, c.get('requestId')), 500);
   });
+
+  // Ensure unmatched /api/* routes always return JSON (never fall through to SPA/static ASSETS)
+  app.all('/api/*', (c) =>
+    c.json(errEnvelope('NOT_FOUND', `API route not found: ${c.req.path}`, undefined, c.get('requestId')), 404)
+  );
 
   // Static Asset Delivery for Storefront (/), Admin (/admin), and Verifier (/verifier)
   app.all('*', async (c) => {

@@ -106,16 +106,72 @@ export function clearSessionToken(): void {
   }
 }
 
+let activeFetchCount = 0;
+const loadingListeners = new Set<(count: number) => void>();
+
+export function beginGlobalLoading(): () => void {
+  activeFetchCount += 1;
+  loadingListeners.forEach((cb) => cb(activeFetchCount));
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    activeFetchCount = Math.max(0, activeFetchCount - 1);
+    loadingListeners.forEach((cb) => cb(activeFetchCount));
+  };
+}
+
+export function useGlobalLoading(): boolean {
+  const [count, setCount] = useState(activeFetchCount);
+  useEffect(() => {
+    const listener = (next: number) => setCount(next);
+    loadingListeners.add(listener);
+    setCount(activeFetchCount);
+    return () => {
+      loadingListeners.delete(listener);
+    };
+  }, []);
+  return count > 0;
+}
+
+export function GlobalLoadingIndicator({ forceShow = false, label = 'Loading...' }: { forceShow?: boolean; label?: string }) {
+  const isNetworkLoading = useGlobalLoading();
+  if (!isNetworkLoading && !forceShow) return null;
+  return (
+    <>
+      <div className="vk-global-loading-bar" aria-hidden="true" />
+      <div className="vk-global-loading-pill" role="status" aria-live="polite">
+        <span className="vk-spinner vk-spinner-sm" />
+        <span>{label}</span>
+      </div>
+    </>
+  );
+}
+
 export async function vkApiFetch<T>(url: string, opts?: RequestInit): Promise<T> {
-  const token = getSessionToken();
-  const headers = new Headers(opts?.headers);
-  if (token && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${token}`);
+  const endLoading = beginGlobalLoading();
+  try {
+    const token = getSessionToken();
+    const headers = new Headers(opts?.headers);
+    if (token && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    const res = await fetch(url, { credentials: 'include', ...opts, headers });
+    const rawText = await res.text();
+    if (!rawText) {
+      throw new Error(`Empty response from ${url} (HTTP ${res.status})`);
+    }
+    let json: { ok: boolean; data: T; error?: { message: string } };
+    try {
+      json = JSON.parse(rawText) as { ok: boolean; data: T; error?: { message: string } };
+    } catch {
+      throw new Error(`Invalid JSON response from ${url} (HTTP ${res.status})`);
+    }
+    if (!res.ok || !json.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
+    return json.data;
+  } finally {
+    endLoading();
   }
-  const res = await fetch(url, { credentials: 'include', ...opts, headers });
-  const json = (await res.json()) as { ok: boolean; data: T; error?: { message: string } };
-  if (!res.ok || !json.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
-  return json.data;
 }
 
 export function getLogoUrl(): string {
@@ -263,6 +319,8 @@ export function StatusBadge({ status }: { status: string }) {
 export function LoadingPanel({ label = 'Loading...' }: { label?: string }) {
   return (
     <div
+      role="status"
+      aria-live="polite"
       style={{
         padding: 28,
         textAlign: 'center',
@@ -271,9 +329,16 @@ export function LoadingPanel({ label = 'Loading...' }: { label?: string }) {
         borderRadius: 14,
         border: '1px solid var(--border-color)',
         boxShadow: 'var(--shadow-sm)',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 10,
+        fontWeight: 600,
       }}
     >
-      {label}
+      <span className="vk-spinner" />
+      <span>{label}</span>
     </div>
   );
 }
@@ -321,6 +386,7 @@ export function AiAssistantWidget({ onOpenProduct }: { onOpenProduct?: (slug: st
     setMessages((prev) => [...prev, { sender: 'user', text: trimmed }]);
     setInput('');
     setBusy(true);
+    const endLoading = beginGlobalLoading();
     try {
       const res = await fetch('/api/v1/ai/chat', {
         method: 'POST',
@@ -347,6 +413,7 @@ export function AiAssistantWidget({ onOpenProduct }: { onOpenProduct?: (slug: st
         { sender: 'bot', text: 'I can help find trending deals across Electronics, Fashion, Home & Books!' },
       ]);
     } finally {
+      endLoading();
       setBusy(false);
     }
   };
@@ -485,6 +552,7 @@ export function UnifiedAuthPage({
     setInfo(null);
     const fd = new FormData(e.currentTarget);
 
+    const endLoading = beginGlobalLoading();
     try {
       const res = await fetch('/api/v1/auth/unified-login', {
         method: 'POST',
@@ -510,6 +578,7 @@ export function UnifiedAuthPage({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign in failed');
     } finally {
+      endLoading();
       setBusy(false);
     }
   };
@@ -527,6 +596,7 @@ export function UnifiedAuthPage({
       return;
     }
 
+    const endLoading = beginGlobalLoading();
     try {
       if (regRole === 'seller') {
         const res = await fetch('/api/v1/sellers/register', {
@@ -605,6 +675,7 @@ export function UnifiedAuthPage({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Registration failed');
     } finally {
+      endLoading();
       setBusy(false);
     }
   };
@@ -613,6 +684,7 @@ export function UnifiedAuthPage({
     e.preventDefault();
     setBusy(true);
     setError(null);
+    const endLoading = beginGlobalLoading();
     const fd = new FormData(e.currentTarget);
     try {
       const res = await fetch('/api/v1/auth/staff/bootstrap', {
@@ -642,6 +714,7 @@ export function UnifiedAuthPage({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Bootstrap failed');
     } finally {
+      endLoading();
       setBusy(false);
     }
   };
@@ -650,6 +723,7 @@ export function UnifiedAuthPage({
     e.preventDefault();
     setBusy(true);
     setError(null);
+    const endLoading = beginGlobalLoading();
     const fd = new FormData(e.currentTarget);
     try {
       const res = await fetch('/api/v1/auth/password-reset/request', {
@@ -662,6 +736,7 @@ export function UnifiedAuthPage({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Reset request failed');
     } finally {
+      endLoading();
       setBusy(false);
     }
   };
@@ -801,7 +876,7 @@ export function UnifiedAuthPage({
 
           {mode === 'register' && (
             <form onSubmit={handleRegisterSubmit}>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div className="vk-grid-2">
                 <div className="vk-input-group">
                   <label>Username *</label>
                   <input name="username" required placeholder="Choose a username" />
@@ -815,7 +890,7 @@ export function UnifiedAuthPage({
                 <label>Email Address *</label>
                 <input name="email" type="email" required placeholder="Enter your email" />
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div className="vk-grid-2">
                 <div className="vk-input-group">
                   <label>Password (min 8 chars) *</label>
                   <input name="password" type="password" minLength={8} required placeholder="At least 8 characters" />
@@ -837,7 +912,7 @@ export function UnifiedAuthPage({
               {regRole === 'customer' ? (
                 <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 12, marginTop: 8 }}>
                   <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Optional Delivery Address (CID)</div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <div className="vk-grid-2">
                     <div className="vk-input-group"><label>Door No</label><input name="door_no" placeholder="e.g. 4B" /></div>
                     <div className="vk-input-group"><label>Street</label><input name="street" placeholder="e.g. MG Road" /></div>
                     <div className="vk-input-group"><label>Village/City name</label><input name="village_city" placeholder="e.g. Chennai" /></div>
@@ -854,7 +929,7 @@ export function UnifiedAuthPage({
               ) : (
                 <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 12, marginTop: 8 }}>
                   <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 8 }}>Seller Verification &amp; Payment Details (KYC)</div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <div className="vk-grid-2">
                     <div className="vk-input-group">
                       <label>Seller Contact Phone *</label>
                       <input name="store_contact" required placeholder="10-digit mobile number" />
@@ -864,7 +939,7 @@ export function UnifiedAuthPage({
                       <input name="upi_id" required placeholder="yourname@upi" />
                     </div>
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <div className="vk-grid-2">
                     <div className="vk-input-group">
                       <label>Aadhaar Number (12 digits) *</label>
                       <input name="aadhaar_number" required placeholder="Enter 12-digit Aadhaar Number" />

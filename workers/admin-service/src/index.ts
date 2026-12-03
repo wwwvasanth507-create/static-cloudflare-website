@@ -522,14 +522,27 @@ export function createAdminRoutes() {
   app.put('/admin/platform-features', async (c) => {
     const actor = requireAdminPerm(c.get('session'), '*', true);
     const body = (await c.req.json()) as Record<string, unknown>;
-    await c.env.DB_CONTROL.prepare(
-      `INSERT INTO system_settings (setting_key, setting_value_json, updated_by)
-       VALUES ('platform_features', ?, ?)
-       ON CONFLICT(setting_key) DO UPDATE SET setting_value_json = excluded.setting_value_json, updated_by = excluded.updated_by, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
-    )
-      .bind(JSON.stringify(body), actor.sub)
-      .run();
-    return c.json(okEnvelope({ saved: true, platformFeatures: body }, c.get('requestId')));
+    const existingRow = await c.env.DB_CONTROL.prepare(
+      "SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'"
+    ).first<{ setting_value_json: string }>();
+    const existing = existingRow ? (JSON.parse(existingRow.setting_value_json) as Record<string, unknown>) : {};
+    const merged = { ...existing, ...body };
+    const stmts: D1PreparedStatement[] = [
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO system_settings (setting_key, setting_value_json, updated_by)
+         VALUES ('platform_features', ?, ?)
+         ON CONFLICT(setting_key) DO UPDATE SET setting_value_json = excluded.setting_value_json, updated_by = excluded.updated_by, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+      ).bind(JSON.stringify(merged), actor.sub),
+    ];
+    if (typeof merged.enableUpi === 'boolean') {
+      stmts.push(
+        c.env.DB_CONTROL.prepare(
+          `UPDATE payment_provider_configs SET is_enabled = ?, updated_by = ? WHERE provider = 'direct_upi'`
+        ).bind(merged.enableUpi ? 1 : 0, actor.sub)
+      );
+    }
+    await c.env.DB_CONTROL.batch(stmts);
+    return c.json(okEnvelope({ saved: true, platformFeatures: merged }, c.get('requestId')));
   });
 
   return app;

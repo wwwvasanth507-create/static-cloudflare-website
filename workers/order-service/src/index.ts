@@ -15,6 +15,12 @@ import { Hono } from 'hono';
 import { syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import {
+  buildOrderInvoiceHtml,
+  buildOrderInvoicePdf,
+  creditSellerForOrder,
+  reverseSellerCreditForOrder,
+} from './order-helpers.ts';
+import {
   releaseInventoryReservation,
   reserveInventoryForOrder,
 } from '../../inventory-service/src/index.ts';
@@ -105,6 +111,37 @@ export function createOrderRoutes() {
     const session = c.get('session');
     if (!session) throw new AppError('Please sign in to checkout.', 401, 'UNAUTHORIZED');
     const body = checkoutCreateSchema.parse(await c.req.json());
+
+    // Enforce Admin checkout option toggles (UPI UTR QR & COD & gateways)
+    const [featRow, provRows] = await Promise.all([
+      c.env.DB_CONTROL.prepare(
+        "SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'"
+      ).first<{ setting_value_json: string }>(),
+      c.env.DB_CONTROL.prepare(
+        'SELECT provider, is_enabled FROM payment_provider_configs'
+      ).all<{ provider: string; is_enabled: number }>(),
+    ]);
+    const features = featRow
+      ? (JSON.parse(featRow.setting_value_json) as {
+          enableUpi?: boolean;
+          enableCod?: boolean;
+          enableRazorpay?: boolean;
+          enableCashfree?: boolean;
+        })
+      : {};
+    const provEnabled = new Map((provRows.results ?? []).map((r) => [r.provider, Boolean(r.is_enabled)]));
+    if (body.paymentMethod === 'direct_upi' && (features.enableUpi === false || provEnabled.get('direct_upi') === false)) {
+      throw new AppError('UPI UTR QR payment is currently disabled by Admin.', 403, 'PAYMENT_METHOD_DISABLED');
+    }
+    if (body.paymentMethod === 'cod' && features.enableCod === false) {
+      throw new AppError('Cash on Delivery (COD) is currently disabled by Admin.', 403, 'PAYMENT_METHOD_DISABLED');
+    }
+    if (body.paymentMethod === 'razorpay' && (features.enableRazorpay === false || provEnabled.get('razorpay') === false)) {
+      throw new AppError('Razorpay checkout is currently disabled by Admin.', 403, 'PAYMENT_METHOD_DISABLED');
+    }
+    if (body.paymentMethod === 'cashfree' && (features.enableCashfree === false || provEnabled.get('cashfree') === false)) {
+      throw new AppError('Cashfree checkout is currently disabled by Admin.', 403, 'PAYMENT_METHOD_DISABLED');
+    }
 
     let shippingAddress = body.shippingAddress;
     if (!shippingAddress && body.addressId) {
@@ -331,14 +368,31 @@ export function createOrderRoutes() {
     const isCod = body.paymentMethod === 'cod' && remainingPayablePaise > 0;
     const isPaidImmediately = remainingPayablePaise === 0;
     const initialPaymentStatus = isPaidImmediately ? 'PAID' : 'PENDING';
-    const initialOrderStatus = isPaidImmediately || isCod ? 'CONFIRMED' : 'PAYMENT_PENDING';
-    const initialStage = isPaidImmediately || isCod ? 'Confirmed' : 'Ordered';
+    const initialOrderStatus = 'PAYMENT_PENDING';
+    const initialStage = 'Awaiting Payment Verification';
     const primarySellerId = resolvedLines[0]?.sellerId || 'store-vkshop-official';
     const trackingNumber = `TRK-${crypto.randomUUID().slice(0, 10).toUpperCase()}`;
 
     const orderId = `ord_${crypto.randomUUID()}`;
     const orderNumber = `VK-${Date.now().toString(36).toUpperCase()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`;
     const paymentId = `pay_${crypto.randomUUID()}`;
+    const verifId = `ver_${crypto.randomUUID()}`;
+    const initialUtrRef = isPaidImmediately
+      ? `WALLET-${orderNumber}`
+      : isCod
+        ? `COD-${orderNumber}`
+        : body.paymentMethod === 'razorpay'
+          ? `RZP-${orderNumber}`
+          : body.paymentMethod === 'cashfree'
+            ? `CF-${orderNumber}`
+            : `AWAITING-UTR-${orderNumber}`;
+    const initialVerifNote = isPaidImmediately
+      ? 'Paid via Wallet / Reward Points — awaiting verifier review'
+      : isCod
+        ? 'Cash on Delivery (COD) order — awaiting verifier confirmation'
+        : body.paymentMethod === 'direct_upi'
+          ? 'Direct UPI QR order placed — awaiting customer UTR submission'
+          : `${body.paymentMethod.toUpperCase()} order placed — awaiting verification`;
 
     // Step 1: Reserve stock in Inventory Shard (compensating rollback on failure)
     await reserveInventoryForOrder({
@@ -359,8 +413,9 @@ export function createOrderRoutes() {
            (id, order_number, customer_id, customer_name, customer_email, shipping_address_json, coupon_code,
             subtotal_paise, discount_paise, tax_paise, shipping_paise, total_paise, currency,
             payment_method, payment_channel, payment_status, order_status, delivery_stage,
-            seller_id, tracking_number, courier_partner, wallet_deduction_paise, reward_points_used)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'VKshop Logistics', ?, ?)`
+            seller_id, tracking_number, courier_partner, wallet_deduction_paise, reward_points_used,
+            admin_verified_status, seller_acceptance_status, seller_credited)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, 'VKshop Logistics', ?, ?, 'PENDING', 'AWAITING_ADMIN', 0)`
         ).bind(
           orderId,
           orderNumber,
@@ -392,6 +447,10 @@ export function createOrderRoutes() {
           `INSERT INTO payments (id, order_id, customer_id, provider, amount_paise, currency, status)
            VALUES (?, ?, ?, ?, ?, 'INR', ?)`
         ).bind(paymentId, orderId, session.sub, dbProvider, Math.max(100, remainingPayablePaise || pricing.totalPaise), isPaidImmediately ? 'PAID' : 'CREATED'),
+        c.env.DB_ORDERS.prepare(
+          `INSERT INTO payment_verifications (id, payment_id, order_id, customer_id, utr_number, customer_note, verification_status)
+           VALUES (?, ?, ?, ?, ?, ?, 'PENDING')`
+        ).bind(verifId, paymentId, orderId, session.sub, initialUtrRef, initialVerifNote),
       ];
 
       for (const line of resolvedLines) {
@@ -432,12 +491,8 @@ export function createOrderRoutes() {
         ).bind(`rpt_${crypto.randomUUID()}`, session.sub, rewardPointsUsed, orderId).run();
       }
       if (isPaidImmediately) {
-        // Credit seller & award purchase reward points
-        for (const line of resolvedLines) {
-          await c.env.DB_CONTROL.prepare(
-            'UPDATE store_profiles SET balance_paise = balance_paise + ?, total_sales_paise = total_sales_paise + ? WHERE id = ?'
-          ).bind(line.unitPricePaise * line.quantity, line.unitPricePaise * line.quantity, line.sellerId).run();
-        }
+        // Credit seller & award purchase reward points atomically
+        await creditSellerForOrder(c.env, orderId);
         const earned = Math.floor(pricing.subtotalPaise / 10000);
         if (earned > 0) {
           await c.env.DB_CUSTOMERS.prepare(
@@ -485,7 +540,23 @@ export function createOrderRoutes() {
         await c.env.DB_ORDERS.prepare('DELETE FROM cart_items WHERE cart_id = ?').bind(cartRow.id).run();
       }
       await syncCatalogToR2Snapshot(c.env);
-      await publishRealtimeEvent(c.env, 'admin:all', 'NEW_ORDER', { orderId, orderNumber, totalPaise: pricing.totalPaise });
+      await Promise.all([
+        publishRealtimeEvent(c.env, 'admin:all', 'NEW_ORDER', {
+          orderId,
+          orderNumber,
+          paymentMethod: body.paymentMethod,
+          totalPaise: pricing.totalPaise,
+        }),
+        publishRealtimeEvent(c.env, 'verifier', 'NEW_PENDING_VERIFICATION', {
+          verificationId: verifId,
+          orderId,
+          orderNumber,
+          paymentMethod: body.paymentMethod,
+          amountPaise: pricing.totalPaise,
+          utrNumber: initialUtrRef,
+          customerName: session.name,
+        }),
+      ]);
     } catch (err) {
       // Compensating release of inventory reservation if DB_ORDERS transaction failed!
       await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId });
@@ -578,6 +649,7 @@ export function createOrderRoutes() {
       ).bind(`osh_${crypto.randomUUID()}`, order.id, order.order_status, session.sub),
     ]);
     await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId: order.id });
+    await reverseSellerCreditForOrder(c.env, order.id);
     await syncCatalogToR2Snapshot(c.env);
     return c.json(okEnvelope({ cancelled: true, orderId: order.id }, c.get('requestId')));
   });
@@ -612,6 +684,53 @@ export function createOrderRoutes() {
     return c.json(okEnvelope({ id: retId, status: 'Pending' }, c.get('requestId')), 201);
   });
 
+  app.get('/orders/:id/invoice', async (c) => {
+    const session = c.get('session');
+    if (!session) throw new AppError('Authentication required.', 401, 'UNAUTHORIZED');
+    const orderId = c.req.param('id');
+    const order = await c.env.DB_ORDERS.prepare('SELECT * FROM orders WHERE id = ? OR order_number = ?')
+      .bind(orderId, orderId)
+      .first<Record<string, unknown>>();
+    if (!order) throw new AppError('Order not found.', 404, 'ORDER_NOT_FOUND');
+    if (order.customer_id !== session.sub && !hasPermission(session.role, 'orders:read')) {
+      throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+    }
+    const [itemsRes, storeRow, verifRow] = await Promise.all([
+      c.env.DB_ORDERS.prepare('SELECT * FROM order_items WHERE order_id = ?').bind(order.id).all(),
+      c.env.DB_CONTROL.prepare('SELECT id, store_name, store_address, store_contact FROM store_profiles WHERE id = ?')
+        .bind(String(order.seller_id || 'store-vkshop-official'))
+        .first<Record<string, unknown>>(),
+      c.env.DB_ORDERS.prepare('SELECT utr_number FROM payment_verifications WHERE order_id = ?').bind(order.id).first(),
+    ]);
+    const format = (c.req.query('format') || 'pdf').toLowerCase();
+    const orderNum = String(order.order_number || order.id);
+    const input = {
+      order,
+      items: itemsRes.results ?? [],
+      store: storeRow,
+      verification: verifRow,
+    };
+    if (format === 'html') {
+      const html = buildOrderInvoiceHtml(input);
+      return new Response(html, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Disposition': `attachment; filename="VKSHOP-Invoice-${orderNum}.html"`,
+        },
+      });
+    }
+    const pdfBytes = buildOrderInvoicePdf(input);
+    const pdfBuf = pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength) as ArrayBuffer;
+    return new Response(pdfBuf, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="VKSHOP-Invoice-${orderNum}.pdf"`,
+      },
+    });
+  });
+
   app.patch('/admin/orders/:id/status', async (c) => {
     const session = c.get('session');
     if (!session || !hasPermission(session.role, 'orders:update')) {
@@ -622,12 +741,22 @@ export function createOrderRoutes() {
     if (!allowed.includes(body.status)) {
       throw new AppError('Invalid order status.', 400, 'INVALID_STATUS');
     }
-    const order = await c.env.DB_ORDERS.prepare('SELECT id, customer_id, order_status, payment_status FROM orders WHERE id = ?')
+    const order = await c.env.DB_ORDERS.prepare(
+      'SELECT id, customer_id, order_status, payment_status, payment_channel, admin_verified_status FROM orders WHERE id = ?'
+    )
       .bind(c.req.param('id'))
-      .first<{ id: string; customer_id: string; order_status: string; payment_status: string }>();
+      .first<{
+        id: string;
+        customer_id: string;
+        order_status: string;
+        payment_status: string;
+        payment_channel: string;
+        admin_verified_status: string;
+      }>();
     if (!order) throw new AppError('Order not found.', 404, 'ORDER_NOT_FOUND');
 
-    if (['CONFIRMED', 'PACKED', 'SHIPPED', 'DELIVERED'].includes(body.status) && order.payment_status !== 'PAID') {
+    const isCodVerified = order.payment_channel === 'cod' && order.admin_verified_status === 'APPROVED';
+    if (['CONFIRMED', 'PACKED', 'SHIPPED', 'DELIVERED'].includes(body.status) && order.payment_status !== 'PAID' && !isCodVerified) {
       throw new AppError(
         'Cannot advance order fulfillment before authoritative payment verification (PAID).',
         409,
@@ -635,15 +764,43 @@ export function createOrderRoutes() {
       );
     }
 
-    await c.env.DB_ORDERS.batch([
+    const stageMap: Record<string, string> = {
+      CONFIRMED: 'Confirmed',
+      PACKED: 'Packed',
+      SHIPPED: 'Shipped',
+      DELIVERED: 'Delivered',
+      CANCELLED: 'Cancelled',
+      REFUNDED: 'Refunded',
+    };
+    const markCodPaid = body.status === 'DELIVERED' && order.payment_channel === 'cod';
+    const stmts: D1PreparedStatement[] = [
       c.env.DB_ORDERS.prepare(
-        `UPDATE orders SET order_status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
-      ).bind(body.status, order.id),
+        `UPDATE orders
+         SET order_status = ?, delivery_stage = ?,
+             payment_status = CASE WHEN ? = 1 THEN 'PAID' ELSE payment_status END,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?`
+      ).bind(body.status, stageMap[body.status] ?? body.status, markCodPaid ? 1 : 0, order.id),
       c.env.DB_ORDERS.prepare(
         `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
          VALUES (?, ?, ?, ?, ?, ?)`
       ).bind(`osh_${crypto.randomUUID()}`, order.id, order.order_status, body.status, session.sub, body.note ?? null),
-    ]);
+    ];
+    if (markCodPaid) {
+      stmts.push(
+        c.env.DB_ORDERS.prepare(
+          `UPDATE payments SET status = 'PAID', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE order_id = ?`
+        ).bind(order.id)
+      );
+    }
+    await c.env.DB_ORDERS.batch(stmts);
+
+    if (markCodPaid) {
+      await creditSellerForOrder(c.env, order.id);
+    } else if (body.status === 'CANCELLED' || body.status === 'REFUNDED') {
+      await reverseSellerCreditForOrder(c.env, order.id);
+      await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId: order.id });
+    }
 
     await publishRealtimeEvent(c.env, `customer:${order.customer_id}`, 'ORDER_STATUS_UPDATED', {
       orderId: order.id,

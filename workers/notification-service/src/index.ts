@@ -70,11 +70,17 @@ export class RealtimeHub implements DurableObject {
     }
 
     const channels = [`customer:${claims.sub}`];
-    if (claims.role === 'payment_verifier' || claims.role === 'super_admin') {
+    if (claims.role === 'payment_verifier' || claims.role === 'super_admin' || claims.role === 'admin') {
       channels.push('verifier');
     }
-    if (claims.role === 'admin' || claims.role === 'super_admin') {
-      channels.push('admin');
+    if (claims.role === 'admin' || claims.role === 'sub_admin' || claims.role === 'super_admin') {
+      channels.push('admin', 'admin:all');
+    }
+    if (claims.role === 'seller') {
+      channels.push(`seller:${claims.storeId || claims.sub}`);
+    }
+    if (claims.role === 'verifier' && claims.storeId) {
+      channels.push(`verifier:${claims.storeId}`, `seller:${claims.storeId}`);
     }
 
     const pair = new WebSocketPair();

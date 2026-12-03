@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge, vkApiFetch } from '@vkshop/ui';
+import { ErrorPanel, LoadingPanel, StatusBadge, beginGlobalLoading, getSessionToken, vkApiFetch } from '@vkshop/ui';
 
 type SellerTab =
   | 'overview'
@@ -16,6 +16,22 @@ type SellerTab =
   | 'settings';
 
 const api = vkApiFetch;
+
+function parseJsonSafe<T>(raw: unknown, fallback: T): T {
+  try {
+    return raw ? (JSON.parse(String(raw)) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function formatAddressLines(addr: Record<string, string>) {
+  const line1 = [addr.doorNo, addr.street, addr.line1, addr.line2].filter(Boolean).join(', ');
+  const line2 = [addr.villageCity || addr.city, addr.postName, addr.talukName, addr.district]
+    .filter(Boolean)
+    .join(', ');
+  return { line1, line2 };
+}
 
 export function SellerPortal({
   categories,
@@ -42,6 +58,8 @@ export function SellerPortal({
     commissionReports: Array<Record<string, unknown>>;
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const [orderDetailLoading, setOrderDetailLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -59,6 +77,43 @@ export function SellerPortal({
   const [prodPincodes, setProdPincodes] = useState('');
   const [prodDesc, setProdDesc] = useState('');
   const [prodImageFile, setProdImageFile] = useState<File | null>(null);
+
+  // Edit Product & Live Stock states
+  const [liveStockInputs, setLiveStockInputs] = useState<Record<string, string>>({});
+  const [editingProdId, setEditingProdId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editCat, setEditCat] = useState('cat-electronics');
+  const [editBrand, setEditBrand] = useState('');
+  const [editPriceRupees, setEditPriceRupees] = useState('');
+  const [editMrpRupees, setEditMrpRupees] = useState('');
+  const [editStock, setEditStock] = useState('');
+  const [editWarranty, setEditWarranty] = useState('');
+  const [editDeliveryDays, setEditDeliveryDays] = useState('4');
+  const [editCountries, setEditCountries] = useState('India');
+  const [editStates, setEditStates] = useState('');
+  const [editDistricts, setEditDistricts] = useState('');
+  const [editPincodes, setEditPincodes] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editImageFile, setEditImageFile] = useState<File | null>(null);
+
+  // Order Detail, Acceptance & Invoice states
+  const [orderFilter, setOrderFilter] = useState<'ALL' | 'PENDING' | 'ACCEPTED' | 'DECLINED'>('ALL');
+  const [selectedOrderDetail, setSelectedOrderDetail] = useState<{
+    order: Record<string, unknown>;
+    items: Array<Record<string, unknown>>;
+    history: Array<Record<string, unknown>>;
+    payment: Record<string, unknown> | null;
+    verification: Record<string, unknown> | null;
+  } | null>(null);
+  const [declineReason, setDeclineReason] = useState<Record<string, string>>({});
+
+  // Custom-date Print CID states
+  const [cidFromDate, setCidFromDate] = useState('');
+  const [cidToDate, setCidToDate] = useState('');
+  const [cidStatusFilter, setCidStatusFilter] = useState('ALL');
+  const [cidOrders, setCidOrders] = useState<Array<Record<string, unknown>>>([]);
+  const [cidLoading, setCidLoading] = useState(false);
+  const [cidSelectedIds, setCidSelectedIds] = useState<Record<string, boolean>>({});
 
   // Commission payment & report
   const [commUtr, setCommUtr] = useState('');
@@ -79,8 +134,8 @@ export function SellerPortal({
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [shippingTracking, setShippingTracking] = useState<Record<string, string>>({});
 
-  const loadDashboard = async () => {
-    setLoading(true);
+  const loadDashboard = async (silent = false) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const res = await api<NonNullable<typeof data>>(`/api/v1/seller/dashboard?weekOffset=${weekOffset}`);
@@ -88,13 +143,50 @@ export function SellerPortal({
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unable to load seller dashboard');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     void loadDashboard();
+    const timer = setInterval(() => void loadDashboard(true), 12000);
+    let ws: WebSocket | null = null;
+    const token = getSessionToken();
+    if (token) {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws/realtime?token=${encodeURIComponent(token)}`);
+      ws.onmessage = () => void loadDashboard(true);
+    }
+    return () => {
+      clearInterval(timer);
+      ws?.close();
+    };
   }, [weekOffset]);
+
+  const loadCidSheets = async (from = cidFromDate, to = cidToDate, status = cidStatusFilter) => {
+    setCidLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (from) qs.set('from', from);
+      if (to) qs.set('to', to);
+      if (status && status !== 'ALL') qs.set('status', status);
+      const res = await api<{ orders: Array<Record<string, unknown>> }>(`/api/v1/seller/cid-sheets?${qs.toString()}`);
+      setCidOrders(res.orders ?? []);
+      const sel: Record<string, boolean> = {};
+      for (const o of res.orders ?? []) sel[String(o.id)] = true;
+      setCidSelectedIds(sel);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load CID sheets');
+    } finally {
+      setCidLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === 'cid') {
+      void loadCidSheets();
+    }
+  }, [tab]);
 
   const flash = (msg: string) => {
     setNotice(msg);
@@ -115,19 +207,31 @@ export function SellerPortal({
     return res;
   };
 
-  const handleAddProduct = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const splitList = (s: string) =>
+    s
+      .split(',')
+      .map((x) => x.trim())
+      .filter(Boolean);
+
+  const runSellerAction = async (label: string, fn: () => Promise<void>) => {
+    setActionBusy(label);
     setError(null);
     try {
+      await fn();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Action failed');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleAddProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runSellerAction('Publishing product...', async () => {
       let mediaInfo: { objectId?: string; bucketId?: string; objectKey?: string } = {};
       if (prodImageFile) {
         mediaInfo = await uploadToR2(prodImageFile, 'product_image', 'product', 'new');
       }
-      const splitList = (s: string) =>
-        s
-          .split(',')
-          .map((x) => x.trim())
-          .filter(Boolean);
 
       await api('/api/v1/seller/products', {
         method: 'POST',
@@ -158,8 +262,123 @@ export function SellerPortal({
       await loadDashboard();
       await onCatalogChanged();
       flash('Product published and synced to R2 JSON catalog!');
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to create product');
+    });
+  };
+
+  const openEditProduct = (p: Record<string, unknown>) => {
+    setEditingProdId(String(p.id));
+    setEditTitle(String(p.title_en || ''));
+    setEditCat(String(p.category_id || 'cat-electronics'));
+    setEditBrand(String(p.brand || ''));
+    setEditPriceRupees(String(Math.round(Number(p.price_paise || 0) / 100)));
+    setEditMrpRupees(String(Math.round(Number(p.mrp_paise || 0) / 100)));
+    setEditStock(String(Number(p.availableStock ?? 0)));
+    setEditWarranty(String(p.warranty || '1 Year Brand Warranty'));
+    setEditDeliveryDays(String(Number(p.delivery_days ?? 4)));
+    setEditCountries(parseJsonSafe<string[]>(p.available_countries_json, ['India']).join(', '));
+    setEditStates(parseJsonSafe<string[]>(p.available_states_json, []).join(', '));
+    setEditDistricts(parseJsonSafe<string[]>(p.available_districts_json, []).join(', '));
+    setEditPincodes(parseJsonSafe<string[]>(p.available_pincodes_json, []).join(', '));
+    setEditDesc(String(p.description_en || ''));
+    setEditImageFile(null);
+  };
+
+  const handleSaveEditProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingProdId) return;
+    await runSellerAction('Saving product & image...', async () => {
+      let mediaInfo: { objectId?: string; bucketId?: string; objectKey?: string } = {};
+      if (editImageFile) {
+        mediaInfo = await uploadToR2(editImageFile, 'product_image', 'product', editingProdId);
+      }
+      await api(`/api/v1/seller/products/${editingProdId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          categoryId: editCat,
+          titleEn: editTitle,
+          titleTa: editTitle,
+          brand: editBrand,
+          descriptionEn: editDesc,
+          descriptionTa: editDesc,
+          pricePaise: Math.round(Number(editPriceRupees) * 100),
+          mrpPaise: Math.round(Number(editMrpRupees) * 100),
+          availableStock: Math.max(0, Number(editStock) || 0),
+          warranty: editWarranty,
+          deliveryDays: Math.max(1, Number(editDeliveryDays) || 4),
+          availableCountries: splitList(editCountries),
+          availableStates: splitList(editStates),
+          availableDistricts: splitList(editDistricts),
+          availablePincodes: splitList(editPincodes),
+          imageObjectId: mediaInfo.objectId,
+          bucketId: mediaInfo.bucketId,
+          objectKey: mediaInfo.objectKey,
+          mimeType: editImageFile?.type || 'image/jpeg',
+        }),
+      });
+      setEditingProdId(null);
+      setEditImageFile(null);
+      await loadDashboard();
+      await onCatalogChanged();
+      flash('Product details, stock & image updated live!');
+    });
+  };
+
+  const openOrderDetail = async (orderId: string) => {
+    setOrderDetailLoading(true);
+    setError(null);
+    try {
+      const detail = await api<NonNullable<typeof selectedOrderDetail>>(`/api/v1/seller/orders/${orderId}`);
+      setSelectedOrderDetail(detail);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load order details');
+    } finally {
+      setOrderDetailLoading(false);
+    }
+  };
+
+  const handleOrderDecision = async (orderId: string, decision: 'ACCEPT' | 'DECLINE') => {
+    const reason = declineReason[orderId]?.trim();
+    if (decision === 'DECLINE' && !reason) {
+      setError('Please enter a reason before declining this order.');
+      return;
+    }
+    await runSellerAction(decision === 'ACCEPT' ? 'Accepting order...' : 'Declining order...', async () => {
+      await api(`/api/v1/seller/orders/${orderId}/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, reason }),
+      });
+      await loadDashboard(true);
+      if (selectedOrderDetail?.order?.id === orderId) {
+        await openOrderDetail(orderId);
+      }
+      flash(decision === 'ACCEPT' ? 'Order accepted! Ready for packing & dispatch.' : 'Order declined.');
+    });
+  };
+
+  const downloadInvoice = async (orderId: string, orderNumber: string, format: 'pdf' | 'html') => {
+    const endLoad = beginGlobalLoading();
+    setActionBusy(`Generating ${format.toUpperCase()} invoice...`);
+    try {
+      const token = getSessionToken();
+      const res = await fetch(`/api/v1/seller/orders/${orderId}/invoice?format=${format}`, {
+        credentials: 'include',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) throw new Error(`Invoice download failed (HTTP ${res.status})`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `VKSHOP-Invoice-${orderNumber}.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to download invoice');
+    } finally {
+      setActionBusy(null);
+      endLoad();
     }
   };
 
@@ -169,7 +388,7 @@ export function SellerPortal({
       setError('Please upload your UPI payment screenshot.');
       return;
     }
-    try {
+    await runSellerAction('Submitting commission proof...', async () => {
       const up = await uploadToR2(commFile, 'customer_upload', 'commission_payment', String(data?.store.id || 'store'));
       await api('/api/v1/seller/commission/pay', {
         method: 'POST',
@@ -186,9 +405,7 @@ export function SellerPortal({
       setCommFile(null);
       await loadDashboard();
       flash('Commission payment proof submitted for Admin verification!');
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to submit commission payment');
-    }
+    });
   };
 
   if (loading && !data) return <LoadingPanel label="Loading VKShop Seller Portal..." />;
@@ -198,7 +415,6 @@ export function SellerPortal({
   const store = data.store;
   const storeStatus = String(store.status || 'Pending');
 
-  // Pending / Suspended Seller View (matches VKShop errors/pending_approval.html)
   if (storeStatus !== 'Approved') {
     return (
       <div className="vk-panel" style={{ maxWidth: 640, margin: '2rem auto', textAlign: 'center', padding: '2.5rem' }}>
@@ -223,10 +439,31 @@ export function SellerPortal({
   const dueRupees = ((data.stats.commissionDuePaise || 0) / 100).toFixed(2);
   const upiUri = `upi://pay?pa=${encodeURIComponent(data.adminUpiId)}&pn=VKshop_Platform_Admin&am=${dueRupees}&tn=COMM-${String(store.id).slice(0, 8)}&cu=INR`;
 
+  const visibleOrders = data.orders.filter((o) => {
+    if (orderFilter === 'ALL') return true;
+    return String(o.seller_acceptance_status || 'PENDING') === orderFilter;
+  });
+
+  const applyDatePreset = (daysBack: number | 'all') => {
+    if (daysBack === 'all') {
+      setCidFromDate('');
+      setCidToDate('');
+      void loadCidSheets('', '', cidStatusFilter);
+      return;
+    }
+    const now = new Date();
+    const istNow = new Date(now.getTime() + 5.5 * 3600_000);
+    const toStr = istNow.toISOString().slice(0, 10);
+    const fromDt = new Date(istNow.getTime() - daysBack * 86400_000);
+    const fromStr = fromDt.toISOString().slice(0, 10);
+    setCidFromDate(fromStr);
+    setCidToDate(toStr);
+    void loadCidSheets(fromStr, toStr, cidStatusFilter);
+  };
+
   return (
     <div className="vk-dashboard-layout">
-      {/* Sticky Left Sidebar (matches VKShop seller/dashboard.html) */}
-      <aside className="vk-dashboard-sidebar">
+      <aside className="vk-dashboard-sidebar no-print">
         <div style={{ textAlign: 'center', marginBottom: '1.5rem' }}>
           <div
             style={{
@@ -254,7 +491,7 @@ export function SellerPortal({
           [
             ['overview', '📊 Overview'],
             ['products', '📦 Products Catalog'],
-            ['orders', '🛍️ Orders & Fulfillment'],
+            ['orders', `🛍️ Orders (${data.stats.pendingAcceptanceCount || 0} New)`],
             ['returns', '↩️ Return Requests'],
             ['reviews', '⭐ Reviews & Ratings'],
             ['qa', '💬 Questions Hub'],
@@ -276,11 +513,16 @@ export function SellerPortal({
         ))}
       </aside>
 
-      {/* Main Content Area */}
       <div>
-        {error && <div style={{ marginBottom: 12 }}><ErrorPanel message={error} /></div>}
+        {actionBusy && (
+          <div className="no-print" style={{ marginBottom: 12, padding: '10px 14px', borderRadius: 10, background: 'var(--primary-light)', color: 'var(--primary)', display: 'flex', alignItems: 'center', gap: 10, fontWeight: 700 }}>
+            <span className="vk-spinner vk-spinner-sm" />
+            <span>{actionBusy}</span>
+          </div>
+        )}
+        {error && <div className="no-print" style={{ marginBottom: 12 }}><ErrorPanel message={error} /></div>}
         {notice && (
-          <div style={{ padding: 12, borderRadius: 10, background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', marginBottom: 14, fontWeight: 600 }}>
+          <div className="no-print" style={{ padding: 12, borderRadius: 10, background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', marginBottom: 14, fontWeight: 600 }}>
             {notice}
           </div>
         )}
@@ -314,20 +556,27 @@ export function SellerPortal({
                 <div className="vk-stat-val" style={{ color: 'var(--accent)' }}>{formatINR(data.stats.commissionDuePaise || 0)}</div>
               </div>
               <div className="vk-stat-card">
+                <div className="vk-stat-title">Verified Orders Ready</div>
+                <div className="vk-stat-val">{data.stats.pendingAcceptanceCount || 0} / {data.stats.ordersCount || 0}</div>
+                <small style={{ color: 'var(--text-muted)' }}>
+                  {data.stats.awaitingAdminVerificationCount || 0} awaiting Admin payment check
+                </small>
+              </div>
+              <div className="vk-stat-card">
                 <div className="vk-stat-title">Active Products / Views</div>
                 <div className="vk-stat-val">{data.stats.productCount} / {data.stats.totalViews}</div>
               </div>
             </div>
 
-            <div className="vk-panel">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+            <div className="vk-panel" style={{ overflowX: 'auto' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
                 <h3 style={{ margin: 0 }}>Weekly Sales Analytics (Week of {data.weeklyChart.weekStart})</h3>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button type="button" className="vk-btn-secondary" onClick={() => setWeekOffset((w) => w + 1)}>← Prev Week</button>
                   <button type="button" className="vk-btn-secondary" onClick={() => setWeekOffset((w) => Math.max(0, w - 1))} disabled={weekOffset === 0}>Next Week →</button>
                 </div>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 10, alignItems: 'end', height: 170, paddingTop: 12 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, minmax(38px, 1fr))', gap: 8, alignItems: 'end', height: 170, paddingTop: 12, minWidth: 300 }}>
                 {data.weeklyChart.labels.map((lbl, idx) => {
                   const val = data.weeklyChart.dataPaise[idx] || 0;
                   const pct = Math.max(4, Math.round((val / maxWeekly) * 100));
@@ -411,98 +660,378 @@ export function SellerPortal({
               </form>
             </div>
 
-            <div className="vk-panel">
-              <h3 style={{ marginTop: 0 }}>Your Products ({data.products.length})</h3>
-              {data.products.map((p) => (
-                <div key={String(p.id)} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 0', borderBottom: '1px solid var(--border-color)', gap: 10, flexWrap: 'wrap' }}>
-                  <div>
-                    <strong>{String(p.title_en)}</strong> <small style={{ color: 'var(--text-muted)' }}>({String(p.sku)})</small>
-                    <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                      {formatINR(Number(p.price_paise))} • Stock: {Number(p.availableStock ?? 0)} • Views: {Number(p.views_count ?? 0)}
+            {editingProdId && (
+              <div className="vk-panel" style={{ border: '2px solid var(--primary)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                  <h3 style={{ margin: 0 }}>Edit Product Details, Live Stock &amp; Image</h3>
+                  <button type="button" className="vk-btn-secondary" onClick={() => setEditingProdId(null)}>Close ×</button>
+                </div>
+                <form onSubmit={handleSaveEditProduct}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
+                    <div className="vk-input-group"><label>Product Name *</label><input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} required /></div>
+                    <div className="vk-input-group">
+                      <label>Category</label>
+                      <select value={editCat} onChange={(e) => setEditCat(e.target.value)}>
+                        {categories.map((c) => <option key={c.id} value={c.id}>{c.name_en}</option>)}
+                      </select>
+                    </div>
+                    <div className="vk-input-group"><label>Brand</label><input value={editBrand} onChange={(e) => setEditBrand(e.target.value)} /></div>
+                    <div className="vk-input-group"><label>Offer Price (₹ INR) *</label><input type="number" min={1} value={editPriceRupees} onChange={(e) => setEditPriceRupees(e.target.value)} required /></div>
+                    <div className="vk-input-group"><label>Base MRP (₹ INR) *</label><input type="number" min={1} value={editMrpRupees} onChange={(e) => setEditMrpRupees(e.target.value)} required /></div>
+                    <div className="vk-input-group"><label>Live Stock Quantity *</label><input type="number" min={0} value={editStock} onChange={(e) => setEditStock(e.target.value)} required /></div>
+                    <div className="vk-input-group"><label>Delivery Days</label><input type="number" min={1} value={editDeliveryDays} onChange={(e) => setEditDeliveryDays(e.target.value)} /></div>
+                    <div className="vk-input-group"><label>Warranty</label><input value={editWarranty} onChange={(e) => setEditWarranty(e.target.value)} /></div>
+                    <div className="vk-input-group"><label>Countries</label><input value={editCountries} onChange={(e) => setEditCountries(e.target.value)} /></div>
+                    <div className="vk-input-group"><label>States</label><input value={editStates} onChange={(e) => setEditStates(e.target.value)} /></div>
+                    <div className="vk-input-group"><label>Districts / Cities</label><input value={editDistricts} onChange={(e) => setEditDistricts(e.target.value)} /></div>
+                    <div className="vk-input-group"><label>Pincodes / Ranges</label><input value={editPincodes} onChange={(e) => setEditPincodes(e.target.value)} /></div>
+                    <div className="vk-input-group">
+                      <label>Replace Product Image (Optional)</label>
+                      <input type="file" accept="image/*" onChange={(e) => setEditImageFile(e.target.files?.[0] ?? null)} />
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                      type="button"
-                      className="vk-btn-secondary"
-                      onClick={async () => {
-                        await api(`/api/v1/seller/products/${String(p.id)}/stock`, {
-                          method: 'PATCH',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ availableQty: Number(p.availableStock ?? 0) + 10 }),
-                        });
-                        await loadDashboard();
-                        await onCatalogChanged();
-                        flash('Stock incremented by +10!');
-                      }}
-                    >
-                      +10 Stock
-                    </button>
-                    <button
-                      type="button"
-                      className="vk-btn-secondary"
-                      style={{ color: 'var(--danger)' }}
-                      onClick={async () => {
-                        await api(`/api/v1/seller/products/${String(p.id)}`, { method: 'DELETE' });
-                        await loadDashboard();
-                        await onCatalogChanged();
-                        flash('Product deactivated.');
-                      }}
-                    >
-                      Delete
-                    </button>
+                  <div className="vk-input-group">
+                    <label>Description</label>
+                    <textarea rows={2} value={editDesc} onChange={(e) => setEditDesc(e.target.value)} required />
                   </div>
-                </div>
-              ))}
+                  <div style={{ display: 'flex', gap: 10 }}>
+                    <button type="submit" className="vk-btn-primary">Save Product &amp; Image Live</button>
+                    <button type="button" className="vk-btn-secondary" onClick={() => setEditingProdId(null)}>Cancel</button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            <div className="vk-panel">
+              <h3 style={{ marginTop: 0 }}>Your Products ({data.products.length})</h3>
+              {data.products.map((p) => {
+                const mediaArr = (p.media as Array<{ id: string; storage_object_id?: string }> | undefined) ?? [];
+                const imgId = mediaArr[0]?.storage_object_id || mediaArr[0]?.id;
+                const stockVal = liveStockInputs[String(p.id)] ?? String(Number(p.availableStock ?? 0));
+                return (
+                  <div key={String(p.id)} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 0', borderBottom: '1px solid var(--border-color)', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+                      <img
+                        src={imgId ? `/api/v1/storage/objects/${imgId}` : '/vkshop-logo.jpg'}
+                        alt={String(p.title_en)}
+                        style={{ width: 58, height: 58, objectFit: 'cover', borderRadius: 10, border: '1px solid var(--border-color)', background: '#fff' }}
+                      />
+                      <div>
+                        <strong>{String(p.title_en)}</strong> <small style={{ color: 'var(--text-muted)' }}>({String(p.sku)})</small>
+                        <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                          {formatINR(Number(p.price_paise))} (MRP {formatINR(Number(p.mrp_paise))}) • Stock: <strong>{Number(p.availableStock ?? 0)}</strong> • Views: {Number(p.views_count ?? 0)}
+                        </div>
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      <input
+                        type="number"
+                        min={0}
+                        value={stockVal}
+                        onChange={(e) => setLiveStockInputs((prev) => ({ ...prev, [String(p.id)]: e.target.value }))}
+                        style={{ width: 72, padding: '6px 8px', borderRadius: 8, border: '1px solid var(--border-color)', background: 'var(--bg-primary)', color: 'var(--text-primary)' }}
+                        aria-label="Stock quantity"
+                      />
+                      <button
+                        type="button"
+                        className="vk-btn-secondary"
+                        disabled={Boolean(actionBusy)}
+                        onClick={() =>
+                          void runSellerAction('Updating live stock...', async () => {
+                            await api(`/api/v1/seller/products/${String(p.id)}/stock`, {
+                              method: 'PATCH',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ availableQty: Math.max(0, Number(stockVal) || 0) }),
+                            });
+                            await loadDashboard(true);
+                            await onCatalogChanged();
+                            flash(`Live stock set to ${Math.max(0, Number(stockVal) || 0)}!`);
+                          })
+                        }
+                      >
+                        Set Stock
+                      </button>
+                      <button
+                        type="button"
+                        className="vk-btn-secondary"
+                        disabled={Boolean(actionBusy)}
+                        onClick={() =>
+                          void runSellerAction('Adding stock...', async () => {
+                            await api(`/api/v1/seller/products/${String(p.id)}/stock`, {
+                              method: 'PATCH',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ delta: 10 }),
+                            });
+                            await loadDashboard(true);
+                            await onCatalogChanged();
+                            flash('Added +10 items to live stock!');
+                          })
+                        }
+                      >
+                        +10
+                      </button>
+                      <button
+                        type="button"
+                        className="vk-btn-primary"
+                        onClick={() => openEditProduct(p)}
+                      >
+                        Edit &amp; Image
+                      </button>
+                      <button
+                        type="button"
+                        className="vk-btn-secondary"
+                        style={{ color: 'var(--danger)' }}
+                        disabled={Boolean(actionBusy)}
+                        onClick={() =>
+                          void runSellerAction('Deleting product...', async () => {
+                            await api(`/api/v1/seller/products/${String(p.id)}`, { method: 'DELETE' });
+                            await loadDashboard();
+                            await onCatalogChanged();
+                            flash('Product deactivated.');
+                          })
+                        }
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
 
         {tab === 'orders' && (
-          <div className="vk-panel">
-            <h3 style={{ marginTop: 0 }}>Store Orders &amp; Fulfillment ({data.orders.length})</h3>
-            {data.orders.length === 0 ? (
-              <p style={{ color: 'var(--text-muted)' }}>No orders yet for your store.</p>
-            ) : (
-              data.orders.map((o) => (
-                <div key={String(o.id)} style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 0' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                    <div>
-                      <strong>#{String(o.order_number)}</strong> — {String(o.customer_name)} ({formatINR(Number(o.total_paise))})
-                      <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                        Tracking: {String(o.tracking_number || 'Pending')} • Stage: {String(o.delivery_stage || o.order_status)}
-                      </div>
-                    </div>
-                    <StatusBadge status={String(o.delivery_stage || o.order_status)} />
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                    <input
-                      placeholder="Tracking Number"
-                      value={shippingTracking[String(o.id)] ?? String(o.tracking_number || '')}
-                      onChange={(e) => setShippingTracking((prev) => ({ ...prev, [String(o.id)]: e.target.value }))}
-                      style={{ padding: '6px 9px', borderRadius: 8, border: '1px solid var(--border-color)', background: 'var(--bg-primary)', color: 'var(--text-primary)' }}
-                    />
-                    {['Packed', 'Shipped', 'Out For Delivery', 'Delivered'].map((stage) => (
-                      <button
-                        key={stage}
-                        type="button"
-                        className="vk-btn-secondary"
-                        onClick={async () => {
-                          await api(`/api/v1/seller/orders/${String(o.id)}/stage`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ stage, trackingNumber: shippingTracking[String(o.id)] }),
-                          });
-                          await loadDashboard();
-                          flash(`Order updated to ${stage}`);
-                        }}
-                      >
-                        Mark {stage}
-                      </button>
-                    ))}
-                  </div>
+          <div style={{ display: 'grid', gap: 16 }}>
+            <div className="vk-panel">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>Admin-Verified Store Orders ({data.orders.length})</h3>
+                  <small style={{ color: 'var(--text-muted)' }}>
+                    Orders appear live here immediately after Admin Payment Verifier confirms payment.
+                    {Number(data.stats.awaitingAdminVerificationCount || 0) > 0 && ` (${data.stats.awaitingAdminVerificationCount} awaiting Admin payment verification)`}
+                  </small>
                 </div>
-              ))
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {(['ALL', 'PENDING', 'ACCEPTED', 'DECLINED'] as const).map((flt) => (
+                    <button
+                      key={flt}
+                      type="button"
+                      className={orderFilter === flt ? 'vk-btn-primary' : 'vk-btn-secondary'}
+                      onClick={() => setOrderFilter(flt)}
+                    >
+                      {flt === 'PENDING' ? `Needs Acceptance (${data.stats.pendingAcceptanceCount || 0})` : flt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {visibleOrders.length === 0 ? (
+                <p style={{ color: 'var(--text-muted)' }}>No orders match this filter.</p>
+              ) : (
+                visibleOrders.map((o) => {
+                  const addr = parseJsonSafe<Record<string, string>>(o.shipping_address_json, {});
+                  const acceptStatus = String(o.seller_acceptance_status || 'PENDING');
+                  const isAccepted = acceptStatus === 'ACCEPTED';
+                  const isPending = acceptStatus === 'PENDING';
+                  return (
+                    <div key={String(o.id)} style={{ borderBottom: '1px solid var(--border-color)', padding: '14px 0' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
+                        <div>
+                          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                            <strong
+                              style={{ cursor: 'pointer', color: 'var(--primary)', textDecoration: 'underline' }}
+                              onClick={() => void openOrderDetail(String(o.id))}
+                            >
+                              #{String(o.order_number)}
+                            </strong>
+                            <span>— {String(o.customer_name)}</span>
+                            <strong>{formatINR(Number(o.total_paise))}</strong>
+                            <StatusBadge status={String(o.payment_channel || o.payment_method).toUpperCase()} />
+                            <StatusBadge status={String(o.payment_status)} />
+                          </div>
+                          <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+                            📍 {addr.villageCity || addr.city || ''}, {addr.state || ''} — PIN: <strong>{addr.postalCode || 'N/A'}</strong> • Ph: {addr.contactNumber || addr.phone || 'N/A'}
+                            {o.utr_number ? ` • Ref/UTR: ${String(o.utr_number)}` : ''}
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+                            {formatIST(String(o.created_at))} • Tracking: {String(o.tracking_number || 'Pending')} • Stage: <strong>{String(o.delivery_stage || o.order_status)}</strong>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <StatusBadge status={`Store: ${acceptStatus}`} />
+                          <StatusBadge status={String(o.delivery_stage || o.order_status)} />
+                          <button type="button" className="vk-btn-secondary" onClick={() => void openOrderDetail(String(o.id))}>
+                            View Details &amp; Timeline
+                          </button>
+                          <button
+                            type="button"
+                            className="vk-btn-secondary"
+                            onClick={() => void downloadInvoice(String(o.id), String(o.order_number), 'pdf')}
+                          >
+                            Invoice PDF
+                          </button>
+                        </div>
+                      </div>
+
+                      {isPending && (
+                        <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap', alignItems: 'center', background: 'var(--bg-tertiary)', padding: 10, borderRadius: 10 }}>
+                          <button
+                            type="button"
+                            className="vk-btn-primary"
+                            onClick={() => void handleOrderDecision(String(o.id), 'ACCEPT')}
+                          >
+                            ✔ Accept Order
+                          </button>
+                          <input
+                            placeholder="Reason if declining..."
+                            value={declineReason[String(o.id)] ?? ''}
+                            onChange={(e) => setDeclineReason((prev) => ({ ...prev, [String(o.id)]: e.target.value }))}
+                            style={{ flex: 1, minWidth: 180, padding: '6px 9px', borderRadius: 8, border: '1px solid var(--border-color)', background: 'var(--bg-primary)', color: 'var(--text-primary)' }}
+                          />
+                          <button
+                            type="button"
+                            className="vk-btn-secondary"
+                            style={{ color: 'var(--danger)' }}
+                            onClick={() => void handleOrderDecision(String(o.id), 'DECLINE')}
+                          >
+                            ✖ Decline Order
+                          </button>
+                        </div>
+                      )}
+
+                      {isAccepted && (
+                        <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <input
+                            placeholder="Tracking Number"
+                            value={shippingTracking[String(o.id)] ?? String(o.tracking_number || '')}
+                            onChange={(e) => setShippingTracking((prev) => ({ ...prev, [String(o.id)]: e.target.value }))}
+                            style={{ padding: '6px 9px', borderRadius: 8, border: '1px solid var(--border-color)', background: 'var(--bg-primary)', color: 'var(--text-primary)' }}
+                          />
+                          {['Packed', 'Shipped', 'Out For Delivery', 'Delivered'].map((stage) => (
+                            <button
+                              key={stage}
+                              type="button"
+                              className="vk-btn-secondary"
+                              disabled={Boolean(actionBusy)}
+                              onClick={() =>
+                                void runSellerAction(`Updating stage to ${stage}...`, async () => {
+                                  await api(`/api/v1/seller/orders/${String(o.id)}/stage`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ stage, trackingNumber: shippingTracking[String(o.id)] }),
+                                  });
+                                  await loadDashboard(true);
+                                  if (selectedOrderDetail?.order?.id === o.id) await openOrderDetail(String(o.id));
+                                  flash(`Order updated to ${stage}`);
+                                })
+                              }
+                            >
+                              Mark {stage}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {orderDetailLoading && <LoadingPanel label="Loading order details..." />}
+            {!orderDetailLoading && selectedOrderDetail && (
+              <div className="vk-panel" style={{ border: '2px solid var(--primary)' }}>
+                {(() => {
+                  const ord = selectedOrderDetail.order;
+                  const addr = parseJsonSafe<Record<string, string>>(ord.shipping_address_json, {});
+                  const { line1, line2 } = formatAddressLines(addr);
+                  return (
+                    <>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+                        <div>
+                          <h3 style={{ margin: 0 }}>Order Details — #{String(ord.order_number)}</h3>
+                          <small style={{ color: 'var(--text-muted)' }}>
+                            Placed: {formatIST(String(ord.created_at))} • Admin Verified: {ord.admin_verified_at ? formatIST(String(ord.admin_verified_at)) : 'Confirmed'}
+                          </small>
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="vk-btn-primary"
+                            onClick={() => void downloadInvoice(String(ord.id), String(ord.order_number), 'pdf')}
+                          >
+                            ⬇ Download Invoice (PDF)
+                          </button>
+                          <button
+                            type="button"
+                            className="vk-btn-secondary"
+                            onClick={() => void downloadInvoice(String(ord.id), String(ord.order_number), 'html')}
+                          >
+                            ⬇ Invoice (HTML)
+                          </button>
+                          <button type="button" className="vk-btn-secondary" onClick={() => setSelectedOrderDetail(null)}>
+                            Close ×
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="vk-grid-auto" style={{ marginBottom: 14 }}>
+                        <div style={{ background: 'var(--bg-tertiary)', padding: 12, borderRadius: 10 }}>
+                          <strong>Customer &amp; Delivery Address (CID)</strong>
+                          <div style={{ fontSize: 13.5, marginTop: 6, lineHeight: 1.55 }}>
+                            <div><strong>{addr.recipientName || String(ord.customer_name)}</strong></div>
+                            <div>Phone: <strong>{addr.contactNumber || addr.phone || 'N/A'}</strong></div>
+                            <div>Email: {String(ord.customer_email)}</div>
+                            <div>{line1}</div>
+                            <div>{line2}</div>
+                            <div>{addr.state} — PIN: <strong>{addr.postalCode}</strong></div>
+                            {addr.landmark && <div>Landmark: {addr.landmark}</div>}
+                          </div>
+                        </div>
+
+                        <div style={{ background: 'var(--bg-tertiary)', padding: 12, borderRadius: 10 }}>
+                          <strong>Payment &amp; Status Summary</strong>
+                          <div style={{ fontSize: 13.5, marginTop: 6, lineHeight: 1.6 }}>
+                            <div>Channel: <strong>{String(ord.payment_channel || ord.payment_method).toUpperCase()}</strong></div>
+                            <div>Payment Status: <StatusBadge status={String(ord.payment_status)} /></div>
+                            <div>Order Status: <StatusBadge status={String(ord.order_status)} /> ({String(ord.delivery_stage)})</div>
+                            <div>Store Acceptance: <StatusBadge status={String(ord.seller_acceptance_status)} /></div>
+                            {Boolean(selectedOrderDetail.verification?.utr_number) && (
+                              <div>UTR / Ref: <code>{String(selectedOrderDetail.verification?.utr_number)}</code></div>
+                            )}
+                            <div>Total: <strong>{formatINR(Number(ord.total_paise))}</strong> (Subtotal {formatINR(Number(ord.subtotal_paise))}, Shipping {formatINR(Number(ord.shipping_paise))})</div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div style={{ marginBottom: 14 }}>
+                        <strong>Ordered Items ({selectedOrderDetail.items.length})</strong>
+                        {selectedOrderDetail.items.map((it) => (
+                          <div key={String(it.id)} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid var(--border-color)', fontSize: 13.5 }}>
+                            <span>{String(it.title_snapshot)} <small style={{ color: 'var(--text-muted)' }}>({String(it.sku)})</small> × {Number(it.quantity)}</span>
+                            <strong>{formatINR(Number(it.line_total_paise))}</strong>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div>
+                        <strong>Order Status Timeline (Confirmed, Packed, Shipped, Delivered)</strong>
+                        <div style={{ marginTop: 8, display: 'grid', gap: 6 }}>
+                          {selectedOrderDetail.history.map((h) => (
+                            <div key={String(h.id)} style={{ fontSize: 13, padding: '6px 10px', borderRadius: 8, background: 'var(--bg-tertiary)', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                              <span>
+                                <strong>{String(h.to_status)}</strong>
+                                {h.note ? ` — ${String(h.note)}` : ''}
+                              </span>
+                              <small style={{ color: 'var(--text-muted)' }}>{formatIST(String(h.created_at))}</small>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
             )}
           </div>
         )}
@@ -564,15 +1093,18 @@ export function SellerPortal({
                       <button
                         type="button"
                         className="vk-btn-primary"
-                        onClick={async () => {
-                          await api(`/api/v1/seller/questions/${String(q.id)}/answer`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ answer: answers[String(q.id)] }),
-                          });
-                          await loadDashboard();
-                          flash('Answer published to product page!');
-                        }}
+                        disabled={Boolean(actionBusy)}
+                        onClick={() =>
+                          void runSellerAction('Publishing answer...', async () => {
+                            await api(`/api/v1/seller/questions/${String(q.id)}/answer`, {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ answer: answers[String(q.id)] }),
+                            });
+                            await loadDashboard();
+                            flash('Answer published to product page!');
+                          })
+                        }
                       >
                         Answer
                       </button>
@@ -607,7 +1139,7 @@ export function SellerPortal({
                 <a href={upiUri} style={{ color: 'var(--primary)', fontWeight: 700 }}>Open in UPI App ({formatINR(data.stats.commissionDuePaise || 0)})</a>
               </div>
               <form onSubmit={handlePayCommission}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div className="vk-grid-2">
                   <div className="vk-input-group">
                     <label>UTR / Transaction ID *</label>
                     <input value={commUtr} onChange={(e) => setCommUtr(e.target.value)} required placeholder="12-digit UTR number" />
@@ -617,7 +1149,7 @@ export function SellerPortal({
                     <input value={commPhone} onChange={(e) => setCommPhone(e.target.value)} required placeholder="9876543210" />
                   </div>
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div className="vk-grid-2">
                   <div className="vk-input-group">
                     <label>Payment Proof Screenshot *</label>
                     <input type="file" accept="image/*" onChange={(e) => setCommFile(e.target.files?.[0] ?? null)} required />
@@ -634,16 +1166,18 @@ export function SellerPortal({
             <div className="vk-panel">
               <h3 style={{ marginTop: 0 }}>Raise Commission Dispute / Report</h3>
               <form
-                onSubmit={async (e) => {
+                onSubmit={(e) => {
                   e.preventDefault();
-                  await api('/api/v1/seller/commission/report', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ explanation: reportExplain }),
+                  void runSellerAction('Submitting report...', async () => {
+                    await api('/api/v1/seller/commission/report', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ explanation: reportExplain }),
+                    });
+                    setReportExplain('');
+                    await loadDashboard();
+                    flash('Commission report submitted to Admin.');
                   });
-                  setReportExplain('');
-                  await loadDashboard();
-                  flash('Commission report submitted to Admin.');
                 }}
               >
                 <div className="vk-input-group">
@@ -661,19 +1195,21 @@ export function SellerPortal({
             <div className="vk-panel">
               <h3 style={{ marginTop: 0 }}>Create Store-Scoped Payment Verifier</h3>
               <form
-                onSubmit={async (e) => {
+                onSubmit={(e) => {
                   e.preventDefault();
-                  await api('/api/v1/seller/verifiers', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ username: verUsername, email: verEmail, name: verName, password: verPassword }),
+                  void runSellerAction('Creating verifier...', async () => {
+                    await api('/api/v1/seller/verifiers', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ username: verUsername, email: verEmail, name: verName, password: verPassword }),
+                    });
+                    setVerUsername('');
+                    setVerEmail('');
+                    setVerName('');
+                    setVerPassword('');
+                    await loadDashboard();
+                    flash('Store Payment Verifier created!');
                   });
-                  setVerUsername('');
-                  setVerEmail('');
-                  setVerName('');
-                  setVerPassword('');
-                  await loadDashboard();
-                  flash('Store Payment Verifier created!');
                 }}
               >
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
@@ -698,10 +1234,13 @@ export function SellerPortal({
                     <button
                       type="button"
                       className="vk-btn-secondary"
-                      onClick={async () => {
-                        await api(`/api/v1/seller/verifiers/${String(v.id)}/toggle-suspend`, { method: 'POST' });
-                        await loadDashboard();
-                      }}
+                      disabled={Boolean(actionBusy)}
+                      onClick={() =>
+                        void runSellerAction('Updating verifier...', async () => {
+                          await api(`/api/v1/seller/verifiers/${String(v.id)}/toggle-suspend`, { method: 'POST' });
+                          await loadDashboard();
+                        })
+                      }
                     >
                       {v.is_suspended ? 'Activate' : 'Suspend'}
                     </button>
@@ -709,10 +1248,13 @@ export function SellerPortal({
                       type="button"
                       className="vk-btn-secondary"
                       style={{ color: 'var(--danger)' }}
-                      onClick={async () => {
-                        await api(`/api/v1/seller/verifiers/${String(v.id)}`, { method: 'DELETE' });
-                        await loadDashboard();
-                      }}
+                      disabled={Boolean(actionBusy)}
+                      onClick={() =>
+                        void runSellerAction('Deleting verifier...', async () => {
+                          await api(`/api/v1/seller/verifiers/${String(v.id)}`, { method: 'DELETE' });
+                          await loadDashboard();
+                        })
+                      }
                     >
                       Delete
                     </button>
@@ -725,28 +1267,110 @@ export function SellerPortal({
 
         {tab === 'cid' && (
           <div className="vk-panel">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-              <h3 style={{ margin: 0 }}>Print CID Dispatch Sheets</h3>
-              <button type="button" className="vk-btn-primary" onClick={() => window.print()}>Print All CID Labels</button>
-            </div>
-            {data.orders.map((o) => {
-              let addr: Record<string, string> = {};
-              try {
-                addr = JSON.parse(String(o.shipping_address_json || '{}'));
-              } catch {
-                addr = {};
-              }
-              return (
-                <div key={String(o.id)} style={{ border: '1px dashed var(--border-color)', borderRadius: 10, padding: 14, marginBottom: 12 }}>
-                  <strong>CID DISPATCH — {String(o.order_number)}</strong> | Tracking: {String(o.tracking_number)}
-                  <div style={{ fontSize: 13.5, marginTop: 6 }}>
-                    To: <strong>{String(o.customer_name)}</strong> | Phone: {addr.contactNumber || addr.phone || 'N/A'}<br />
-                    {addr.doorNo ? `${addr.doorNo}, ` : ''}{addr.street ? `${addr.street}, ` : ''}{addr.line1}<br />
-                    {addr.villageCity || addr.city}, {addr.district ? `Dist: ${addr.district}, ` : ''}{addr.state} — PIN: {addr.postalCode}
-                  </div>
+            <div className="no-print" style={{ marginBottom: 16 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+                <h3 style={{ margin: 0 }}>Print CID Dispatch Sheets ({cidOrders.filter((o) => cidSelectedIds[String(o.id)]).length} selected)</h3>
+                <button type="button" className="vk-btn-primary" onClick={() => window.print()}>
+                  🖨️ Print Clean CID Labels
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'end', padding: 12, background: 'var(--bg-tertiary)', borderRadius: 10 }}>
+                <div className="vk-input-group" style={{ marginBottom: 0 }}>
+                  <label>From Date</label>
+                  <input type="date" value={cidFromDate} onChange={(e) => setCidFromDate(e.target.value)} />
                 </div>
-              );
-            })}
+                <div className="vk-input-group" style={{ marginBottom: 0 }}>
+                  <label>To Date</label>
+                  <input type="date" value={cidToDate} onChange={(e) => setCidToDate(e.target.value)} />
+                </div>
+                <div className="vk-input-group" style={{ marginBottom: 0 }}>
+                  <label>Order Status</label>
+                  <select value={cidStatusFilter} onChange={(e) => setCidStatusFilter(e.target.value)}>
+                    <option value="ALL">All Confirmed / Active</option>
+                    <option value="CONFIRMED">Confirmed</option>
+                    <option value="PACKED">Packed</option>
+                    <option value="SHIPPED">Shipped</option>
+                    <option value="DELIVERED">Delivered</option>
+                  </select>
+                </div>
+                <button type="button" className="vk-btn-primary" onClick={() => void loadCidSheets()}>
+                  Apply Custom Dates
+                </button>
+                <button type="button" className="vk-btn-secondary" onClick={() => applyDatePreset(0)}>Today</button>
+                <button type="button" className="vk-btn-secondary" onClick={() => applyDatePreset(7)}>Last 7 Days</button>
+                <button type="button" className="vk-btn-secondary" onClick={() => applyDatePreset('all')}>All Dates</button>
+              </div>
+            </div>
+
+            {cidLoading ? (
+              <LoadingPanel label="Loading CID sheets..." />
+            ) : cidOrders.length === 0 ? (
+              <p style={{ color: 'var(--text-muted)' }}>No orders found for the selected custom date range.</p>
+            ) : (
+              <div className="vk-cid-grid">
+                {cidOrders.map((o) => {
+                  const id = String(o.id);
+                  const checked = cidSelectedIds[id] !== false;
+                  const addr = parseJsonSafe<Record<string, string>>(o.shipping_address_json, {});
+                  const { line1, line2 } = formatAddressLines(addr);
+                  const items = (o.items as Array<Record<string, unknown>> | undefined) ?? [];
+                  const isCod = String(o.payment_channel || o.payment_method) === 'cod';
+                  return (
+                    <div
+                      key={id}
+                      className={`vk-cid-label ${checked ? '' : 'no-print'}`}
+                      style={{ opacity: checked ? 1 : 0.45 }}
+                    >
+                      <div className="no-print" style={{ marginBottom: 6, fontSize: 12 }}>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontWeight: 700 }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => setCidSelectedIds((prev) => ({ ...prev, [id]: e.target.checked }))}
+                          />
+                          Include in Print
+                        </label>
+                      </div>
+                      <div className="vk-cid-label-head">
+                        <div>
+                          <div style={{ fontSize: 11, fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.06em' }}>VKSHOP CID PARCEL LABEL</div>
+                          <div style={{ fontSize: 15, fontWeight: 900 }}>Order #{String(o.order_number)}</div>
+                          <div style={{ fontSize: 12 }}>Tracking: <strong>{String(o.tracking_number || 'Pending')}</strong></div>
+                          <div style={{ fontSize: 11.5 }}>{formatIST(String(o.created_at))}</div>
+                        </div>
+                        <div style={{ textAlign: 'right' }}>
+                          <div className="vk-cid-pin-box">PIN: {addr.postalCode || '000000'}</div>
+                          <div style={{ fontSize: 11.5, fontWeight: 800, marginTop: 4 }}>
+                            {isCod ? `COD COLLECT ${formatINR(Number(o.total_paise))}` : `PREPAID (${formatINR(Number(o.total_paise))})`}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div style={{ fontSize: 13.5, lineHeight: 1.45, marginBottom: 8 }}>
+                        <div style={{ fontSize: 11, fontWeight: 800, textTransform: 'uppercase' }}>Deliver To (CID):</div>
+                        <div style={{ fontSize: 15, fontWeight: 800 }}>{addr.recipientName || String(o.customer_name)}</div>
+                        <div>Mobile: <strong>{addr.contactNumber || addr.phone || 'N/A'}</strong></div>
+                        {line1 && <div>{line1}</div>}
+                        {line2 && <div>{line2}</div>}
+                        <div><strong>{addr.state || ''}</strong>, {addr.country || 'India'} — <strong>{addr.postalCode || ''}</strong></div>
+                        {addr.landmark && <div>Landmark: {addr.landmark}</div>}
+                      </div>
+
+                      {items.length > 0 && (
+                        <div style={{ borderTop: '1px dashed #64748b', paddingTop: 6, marginTop: 6, fontSize: 12 }}>
+                          <strong>Items ({items.length}):</strong>{' '}
+                          {items.map((it) => `${String(it.title_snapshot)} ×${Number(it.quantity)}`).join(' | ')}
+                        </div>
+                      )}
+
+                      <div style={{ borderTop: '1px solid #cbd5e1', paddingTop: 6, marginTop: 8, fontSize: 11.5 }}>
+                        <strong>From:</strong> {String(store.store_name)} • {String(store.store_address || 'India')} • Ph: {String(store.store_contact)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -754,16 +1378,18 @@ export function SellerPortal({
           <div className="vk-panel">
             <h3 style={{ marginTop: 0 }}>Send Feedback to Platform Admin</h3>
             <form
-              onSubmit={async (e) => {
+              onSubmit={(e) => {
                 e.preventDefault();
-                await api('/api/v1/seller/feedback', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ subject: feedbackSubj, message: feedbackMsg }),
+                void runSellerAction('Sending feedback...', async () => {
+                  await api('/api/v1/seller/feedback', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ subject: feedbackSubj, message: feedbackMsg }),
+                  });
+                  setFeedbackSubj('');
+                  setFeedbackMsg('');
+                  flash('Feedback sent to Admin!');
                 });
-                setFeedbackSubj('');
-                setFeedbackMsg('');
-                flash('Feedback sent to Admin!');
               }}
             >
               <div className="vk-input-group"><label>Subject *</label><input value={feedbackSubj} onChange={(e) => setFeedbackSubj(e.target.value)} required /></div>
@@ -777,22 +1403,24 @@ export function SellerPortal({
           <div className="vk-panel">
             <h3 style={{ marginTop: 0 }}>Store Profile Settings</h3>
             <form
-              onSubmit={async (e) => {
+              onSubmit={(e) => {
                 e.preventDefault();
                 const fd = new FormData(e.currentTarget);
-                await api('/api/v1/seller/store', {
-                  method: 'PUT',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    storeName: String(fd.get('storeName')),
-                    storeContact: String(fd.get('storeContact')),
-                    upiId: String(fd.get('upiId')),
-                    storeAddress: String(fd.get('storeAddress')),
-                    description: String(fd.get('description')),
-                  }),
+                void runSellerAction('Saving store settings...', async () => {
+                  await api('/api/v1/seller/store', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      storeName: String(fd.get('storeName')),
+                      storeContact: String(fd.get('storeContact')),
+                      upiId: String(fd.get('upiId')),
+                      storeAddress: String(fd.get('storeAddress')),
+                      description: String(fd.get('description')),
+                    }),
+                  });
+                  await loadDashboard();
+                  flash('Store settings updated!');
                 });
-                await loadDashboard();
-                flash('Store settings updated!');
               }}
             >
               <div className="vk-input-group"><label>Store Name</label><input name="storeName" defaultValue={String(store.store_name || '')} /></div>

@@ -7,7 +7,7 @@ import {
   generateDynamicUpiQrSvg,
   type DirectUpiConfig,
 } from '@vkshop/payments';
-import { AppError, okEnvelope } from '@vkshop/shared';
+import { AppError, formatINR, okEnvelope } from '@vkshop/shared';
 import { upiConfigUpdateSchema, upiSubmitSchema, verifierDecisionSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
@@ -16,6 +16,7 @@ import {
   releaseInventoryReservation,
 } from '../../inventory-service/src/index.ts';
 import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
+import { creditSellerForOrder, reverseSellerCreditForOrder } from '../../order-service/src/order-helpers.ts';
 
 async function markPaymentPaidAtomically(params: {
   env: VkshopEnv;
@@ -39,32 +40,27 @@ async function markPaymentPaidAtomically(params: {
   await params.env.DB_ORDERS.batch([
     params.env.DB_ORDERS.prepare(
       `UPDATE orders
-       SET payment_status = 'PAID', order_status = 'CONFIRMED', delivery_stage = 'Confirmed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       SET payment_status = 'PAID',
+           order_status = 'CONFIRMED',
+           delivery_stage = 'Confirmed',
+           admin_verified_status = 'APPROVED',
+           admin_verified_by = COALESCE(admin_verified_by, ?),
+           admin_verified_at = COALESCE(admin_verified_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+           seller_acceptance_status = CASE WHEN seller_acceptance_status = 'AWAITING_ADMIN' THEN 'PENDING' ELSE seller_acceptance_status END,
+           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
        WHERE id = ?`
-    ).bind(params.orderId),
+    ).bind(params.actorId, params.orderId),
     params.env.DB_ORDERS.prepare(
       `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
        VALUES (?, ?, 'PAYMENT_PENDING', 'CONFIRMED', ?, ?)`
     ).bind(`osh_${crypto.randomUUID()}`, params.orderId, params.actorId, params.note),
   ]);
 
-  // Credit seller store balance/sales & award customer reward points (1 pt per Rs.100)
+  // Credit seller store balance & lifetime sales atomically (at most once) + award customer reward points (1 pt per Rs.100)
+  await creditSellerForOrder(params.env, params.orderId);
   const ordRow = await params.env.DB_ORDERS.prepare('SELECT subtotal_paise FROM orders WHERE id = ?')
     .bind(params.orderId)
     .first<{ subtotal_paise: number }>();
-  const oiRows = await params.env.DB_ORDERS.prepare(
-    'SELECT seller_id, line_total_paise FROM order_items WHERE order_id = ?'
-  )
-    .bind(params.orderId)
-    .all<{ seller_id: string | null; line_total_paise: number }>();
-  for (const oi of oiRows.results ?? []) {
-    const sid = oi.seller_id || 'store-vkshop-official';
-    await params.env.DB_CONTROL.prepare(
-      'UPDATE store_profiles SET balance_paise = balance_paise + ?, total_sales_paise = total_sales_paise + ? WHERE id = ?'
-    )
-      .bind(oi.line_total_paise, oi.line_total_paise, sid)
-      .run();
-  }
   const earnedPts = Math.floor((ordRow?.subtotal_paise ?? 0) / 10000);
   if (earnedPts > 0) {
     await params.env.DB_CUSTOMERS.prepare(
@@ -125,18 +121,45 @@ function getCashfree(env: VkshopEnv): CashfreeGateway {
 export function createPaymentRoutes() {
   const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
 
-  // Public payment methods configuration (non-secret fields only)
+  // Public payment methods configuration (non-secret fields + live Admin toggles)
   app.get('/payments/methods', async (c) => {
-    const rows = await c.env.DB_CONTROL.prepare(
-      'SELECT provider, is_enabled, mode, public_config_json FROM payment_provider_configs'
-    ).all<{ provider: string; is_enabled: number; mode: string; public_config_json: string }>();
+    const [rows, featRow] = await Promise.all([
+      c.env.DB_CONTROL.prepare(
+        'SELECT provider, is_enabled, mode, public_config_json FROM payment_provider_configs'
+      ).all<{ provider: string; is_enabled: number; mode: string; public_config_json: string }>(),
+      c.env.DB_CONTROL.prepare(
+        "SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'"
+      ).first<{ setting_value_json: string }>(),
+    ]);
+    const feats = featRow
+      ? (JSON.parse(featRow.setting_value_json) as {
+          enableUpi?: boolean;
+          enableCod?: boolean;
+          enableRazorpay?: boolean;
+          enableCashfree?: boolean;
+        })
+      : {};
 
-    const methods = (rows.results ?? []).map((r) => ({
-      provider: r.provider,
-      enabled: Boolean(r.is_enabled),
-      mode: r.mode,
-      config: JSON.parse(r.public_config_json),
-    }));
+    const methods = (rows.results ?? []).map((r) => {
+      let enabled = Boolean(r.is_enabled);
+      if (r.provider === 'direct_upi' && feats.enableUpi === false) enabled = false;
+      if (r.provider === 'razorpay' && feats.enableRazorpay === false) enabled = false;
+      if (r.provider === 'cashfree' && feats.enableCashfree === false) enabled = false;
+      return {
+        provider: r.provider,
+        enabled,
+        mode: r.mode,
+        config: JSON.parse(r.public_config_json),
+      };
+    });
+
+    methods.push({
+      provider: 'cod',
+      enabled: feats.enableCod !== false,
+      mode: 'live',
+      config: { displayName: 'Cash on Delivery (COD)' },
+    });
+
     return c.json(okEnvelope({ methods }, c.get('requestId')));
   });
 
@@ -414,24 +437,46 @@ export function createPaymentRoutes() {
     return c.json(okEnvelope({ processed: true }, c.get('requestId')));
   });
 
-  // OPTION C: DIRECT DYNAMIC UPI QR + MANUAL VERIFIER QUEUE
-  app.post('/payments/upi/qr', async (c) => {
-    const session = c.get('session');
+  // OPTION C: DIRECT DYNAMIC UPI QR (Always uses Admin's live UPI ID) + MANUAL VERIFIER QUEUE
+  const handleCreateUpiQrSession = async (c: {
+    get: (k: 'session' | 'requestId') => unknown;
+    env: VkshopEnv;
+    req: { json: () => Promise<unknown> };
+    json: (data: unknown, status?: number) => Response;
+  }) => {
+    const session = c.get('session') as GatewayVariables['session'];
     if (!session) throw new AppError('Authentication required.', 401, 'UNAUTHORIZED');
-    const body = (await c.req.json()) as { orderId: string };
+    const body = (await c.req.json()) as { orderId?: string; paymentId?: string };
+    if (!body.orderId && !body.paymentId) {
+      throw new AppError('orderId or paymentId is required.', 400, 'MISSING_ORDER_REF');
+    }
 
-    const payment = await c.env.DB_ORDERS.prepare(
-      `SELECT p.*, o.order_number FROM payments p JOIN orders o ON o.id = p.order_id
-       WHERE p.order_id = ? AND p.customer_id = ? AND p.provider = 'direct_upi'`
-    )
-      .bind(body.orderId, session.sub)
-      .first<{ id: string; order_id: string; order_number: string; amount_paise: number }>();
+    const payment = body.orderId
+      ? await c.env.DB_ORDERS.prepare(
+          `SELECT p.*, o.order_number FROM payments p JOIN orders o ON o.id = p.order_id
+           WHERE p.order_id = ? AND p.customer_id = ? AND p.provider = 'direct_upi'`
+        )
+          .bind(body.orderId, session.sub)
+          .first<{ id: string; order_id: string; order_number: string; amount_paise: number }>()
+      : await c.env.DB_ORDERS.prepare(
+          `SELECT p.*, o.order_number FROM payments p JOIN orders o ON o.id = p.order_id
+           WHERE p.id = ? AND p.customer_id = ? AND p.provider = 'direct_upi'`
+        )
+          .bind(body.paymentId!, session.sub)
+          .first<{ id: string; order_id: string; order_number: string; amount_paise: number }>();
+
     if (!payment) throw new AppError('UPI payment record not found.', 404, 'PAYMENT_NOT_FOUND');
 
-    const cfgRow = await c.env.DB_CONTROL.prepare(
-      `SELECT is_enabled, public_config_json FROM payment_provider_configs WHERE provider = 'direct_upi'`
-    ).first<{ is_enabled: number; public_config_json: string }>();
-    if (!cfgRow || !cfgRow.is_enabled) {
+    const [cfgRow, featRow] = await Promise.all([
+      c.env.DB_CONTROL.prepare(
+        `SELECT is_enabled, public_config_json FROM payment_provider_configs WHERE provider = 'direct_upi'`
+      ).first<{ is_enabled: number; public_config_json: string }>(),
+      c.env.DB_CONTROL.prepare(
+        "SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'"
+      ).first<{ setting_value_json: string }>(),
+    ]);
+    const feats = featRow ? (JSON.parse(featRow.setting_value_json) as { enableUpi?: boolean }) : {};
+    if (!cfgRow || !cfgRow.is_enabled || feats.enableUpi === false) {
       throw new AppError('Direct UPI payment is currently disabled.', 503, 'UPI_DISABLED');
     }
     const cfg = JSON.parse(cfgRow.public_config_json) as DirectUpiConfig;
@@ -459,6 +504,7 @@ export function createPaymentRoutes() {
           orderId: payment.order_id,
           orderNumber: payment.order_number,
           amountPaise: payment.amount_paise,
+          amountFormatted: formatINR(payment.amount_paise),
           upiId: cfg.upiId,
           merchantName: cfg.merchantName,
           instructions: cfg.instructions,
@@ -466,10 +512,13 @@ export function createPaymentRoutes() {
           qrSvg,
           expiresAt,
         },
-        c.get('requestId')
+        String(c.get('requestId'))
       )
     );
-  });
+  };
+
+  app.post('/payments/upi/qr', handleCreateUpiQrSession);
+  app.post('/payments/upi/session', handleCreateUpiQrSession);
 
   // Customer submits UTR — STRICTLY enters PENDING_VERIFICATION (NEVER auto-approves!)
   app.post('/payments/upi/submit-utr', async (c) => {
@@ -500,12 +549,25 @@ export function createPaymentRoutes() {
       );
     }
 
-    const verifId = `ver_${crypto.randomUUID()}`;
+    const existingVerif = await c.env.DB_ORDERS.prepare(
+      'SELECT id FROM payment_verifications WHERE payment_id = ?'
+    )
+      .bind(payment.id)
+      .first<{ id: string }>();
+
+    const verifId = existingVerif?.id ?? `ver_${crypto.randomUUID()}`;
     await c.env.DB_ORDERS.batch([
-      c.env.DB_ORDERS.prepare(
-        `INSERT INTO payment_verifications (id, payment_id, order_id, customer_id, utr_number, customer_note, verification_status)
-         VALUES (?, ?, ?, ?, ?, ?, 'PENDING')`
-      ).bind(verifId, payment.id, payment.order_id, session.sub, normalizedUtr, body.customerNote ?? null),
+      existingVerif
+        ? c.env.DB_ORDERS.prepare(
+            `UPDATE payment_verifications
+             SET utr_number = ?, customer_note = ?, verification_status = 'PENDING',
+                 submitted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?`
+          ).bind(normalizedUtr, body.customerNote ?? null, verifId)
+        : c.env.DB_ORDERS.prepare(
+            `INSERT INTO payment_verifications (id, payment_id, order_id, customer_id, utr_number, customer_note, verification_status)
+             VALUES (?, ?, ?, ?, ?, ?, 'PENDING')`
+          ).bind(verifId, payment.id, payment.order_id, session.sub, normalizedUtr, body.customerNote ?? null),
       c.env.DB_ORDERS.prepare(
         `UPDATE payments SET status = 'PENDING_VERIFICATION', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
       ).bind(payment.id),
@@ -536,7 +598,9 @@ export function createPaymentRoutes() {
     );
   });
 
-  // PAYMENT VERIFIER DASHBOARD ROUTES (strict RBAC: payment_verifier or super_admin)
+  // PAYMENT VERIFIER DASHBOARD ROUTES
+  // - Admin Payment Verifier / Super Admin: sees ALL orders immediately for Stage-1 payment verification
+  // - Seller's Payment Verifier (role === 'verifier'): sees Stage-2 orders ONLY AFTER Admin Verifier confirmed
   app.get('/verifier/payments', async (c) => {
     const session = c.get('session');
     if (!session || !hasPermission(session.role, 'payments:verify')) {
@@ -545,12 +609,73 @@ export function createPaymentRoutes() {
     const statusFilter = c.req.query('status') ?? '';
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
 
+    if (session.role === 'verifier' && session.storeId) {
+      const conditions: string[] = ["o.admin_verified_status = 'APPROVED'", '(o.seller_id = ? OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id AND oi.seller_id = ?))'];
+      const binds: unknown[] = [session.storeId, session.storeId];
+      if (statusFilter && statusFilter !== 'ALL') {
+        conditions.push('o.seller_acceptance_status = ?');
+        binds.push(statusFilter);
+      }
+      if (q) {
+        conditions.push('(LOWER(o.order_number) LIKE ? OR LOWER(o.customer_name) LIKE ? OR LOWER(IFNULL(pv.utr_number, \'\')) LIKE ?)');
+        const pat = `%${q}%`;
+        binds.push(pat, pat, pat);
+      }
+      const rows = await c.env.DB_ORDERS.prepare(
+        `SELECT o.id AS order_id, o.order_number, o.customer_name, o.customer_email, o.seller_id,
+                o.shipping_address_json, o.payment_channel, o.payment_status, o.order_status, o.delivery_stage,
+                o.total_paise, o.subtotal_paise, o.tracking_number, o.created_at AS submitted_at,
+                o.admin_verified_status, o.admin_verified_at, o.seller_acceptance_status,
+                o.seller_decision_reason, o.seller_decision_at,
+                COALESCE(pv.id, o.id) AS id,
+                COALESCE(pv.payment_id, '') AS payment_id,
+                COALESCE(pv.utr_number, UPPER(o.payment_channel) || '-' || o.order_number) AS utr_number,
+                o.total_paise AS amount_paise,
+                o.payment_channel AS provider,
+                o.seller_acceptance_status AS verification_status
+         FROM orders o
+         LEFT JOIN payment_verifications pv ON pv.order_id = o.id
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY CASE o.seller_acceptance_status WHEN 'PENDING' THEN 0 ELSE 1 END, o.created_at DESC
+         LIMIT 100`
+      )
+        .bind(...binds)
+        .all<Record<string, unknown>>();
+
+      const itemsList = rows.results ?? [];
+      for (const row of itemsList) {
+        const oi = await c.env.DB_ORDERS.prepare(
+          'SELECT id, product_id, sku, title_snapshot, unit_price_paise, quantity, line_total_paise, seller_id FROM order_items WHERE order_id = ?'
+        )
+          .bind(String(row.order_id))
+          .all();
+        row.items = oi.results ?? [];
+      }
+
+      const summary = await c.env.DB_ORDERS.prepare(
+        `SELECT
+           SUM(CASE WHEN o.seller_acceptance_status = 'PENDING' THEN 1 ELSE 0 END) AS pending_count,
+           SUM(CASE WHEN o.seller_acceptance_status = 'ACCEPTED' THEN 1 ELSE 0 END) AS approved_count,
+           SUM(CASE WHEN o.seller_acceptance_status = 'DECLINED' THEN 1 ELSE 0 END) AS rejected_count,
+           0 AS disputed_count,
+           COALESCE(SUM(CASE WHEN o.seller_acceptance_status = 'ACCEPTED' THEN o.total_paise ELSE 0 END), 0) AS total_verified_paise
+         FROM orders o
+         WHERE o.admin_verified_status = 'APPROVED'
+           AND (o.seller_id = ? OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id AND oi.seller_id = ?))`
+      )
+        .bind(session.storeId, session.storeId)
+        .first();
+
+      return c.json(
+        okEnvelope(
+          { mode: 'seller_verifier', storeId: session.storeId, items: itemsList, summary },
+          c.get('requestId')
+        )
+      );
+    }
+
     const conditions: string[] = [];
     const binds: unknown[] = [];
-    if (session.role === 'verifier' && session.storeId) {
-      conditions.push('o.seller_id = ?');
-      binds.push(session.storeId);
-    }
     if (statusFilter && statusFilter !== 'ALL') {
       conditions.push('pv.verification_status = ?');
       binds.push(statusFilter);
@@ -563,7 +688,10 @@ export function createPaymentRoutes() {
 
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const rows = await c.env.DB_ORDERS.prepare(
-      `SELECT pv.*, o.order_number, o.customer_name, o.customer_email, o.seller_id, p.amount_paise, p.provider
+      `SELECT pv.*, o.order_number, o.customer_name, o.customer_email, o.seller_id,
+              o.shipping_address_json, o.payment_channel, o.payment_status, o.order_status, o.delivery_stage,
+              o.admin_verified_status, o.seller_acceptance_status, o.total_paise,
+              p.amount_paise, p.provider
        FROM payment_verifications pv
        JOIN orders o ON o.id = pv.order_id
        JOIN payments p ON p.id = pv.payment_id
@@ -572,7 +700,24 @@ export function createPaymentRoutes() {
        LIMIT 100`
     )
       .bind(...binds)
-      .all();
+      .all<Record<string, unknown>>();
+
+    const itemsList = rows.results ?? [];
+    const storeRes = await c.env.DB_CONTROL.prepare('SELECT id, store_name FROM store_profiles').all<{
+      id: string;
+      store_name: string;
+    }>();
+    const storeNameMap = new Map((storeRes.results ?? []).map((s) => [s.id, s.store_name]));
+
+    for (const row of itemsList) {
+      row.seller_name = storeNameMap.get(String(row.seller_id || 'store-vkshop-official')) || 'VKSHOP Official Store';
+      const oi = await c.env.DB_ORDERS.prepare(
+        'SELECT id, product_id, sku, title_snapshot, unit_price_paise, quantity, line_total_paise, seller_id FROM order_items WHERE order_id = ?'
+      )
+        .bind(String(row.order_id))
+        .all();
+      row.items = oi.results ?? [];
+    }
 
     const summary = await c.env.DB_ORDERS.prepare(
       `SELECT
@@ -580,18 +725,15 @@ export function createPaymentRoutes() {
          SUM(CASE WHEN pv.verification_status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_count,
          SUM(CASE WHEN pv.verification_status = 'REJECTED' THEN 1 ELSE 0 END) AS rejected_count,
          SUM(CASE WHEN pv.verification_status = 'DISPUTED' THEN 1 ELSE 0 END) AS disputed_count,
-         COALESCE(SUM(CASE WHEN pv.verification_status = 'APPROVED' THEN p.amount_paise ELSE 0 END), 0) AS total_verified_paise
+         COALESCE(SUM(CASE WHEN pv.verification_status = 'APPROVED' THEN o.total_paise ELSE 0 END), 0) AS total_verified_paise
        FROM payment_verifications pv
        JOIN orders o ON o.id = pv.order_id
-       JOIN payments p ON p.id = pv.payment_id
-       ${session.role === 'verifier' && session.storeId ? 'WHERE o.seller_id = ?' : ''}`
-    )
-      .bind(...(session.role === 'verifier' && session.storeId ? [session.storeId] : []))
-      .first();
+       JOIN payments p ON p.id = pv.payment_id`
+    ).first();
 
     return c.json(
       okEnvelope(
-        { items: rows.results ?? [], summary },
+        { mode: 'admin_verifier', items: itemsList, summary },
         c.get('requestId')
       )
     );
@@ -601,6 +743,13 @@ export function createPaymentRoutes() {
     const session = c.get('session');
     if (!session || !hasPermission(session.role, 'payments:verify')) {
       throw new AppError('Payment Verifier privileges required.', 403, 'FORBIDDEN');
+    }
+    if (session.role === 'verifier') {
+      throw new AppError(
+        'Store verifiers accept/decline orders in Stage 2 after Admin Payment Verifier confirmation.',
+        403,
+        'FORBIDDEN'
+      );
     }
     const verifId = c.req.param('id');
     const body = verifierDecisionSchema.parse(await c.req.json());
@@ -622,14 +771,6 @@ export function createPaymentRoutes() {
       }>();
 
     if (!verif) throw new AppError('Verification record not found.', 404, 'VERIFICATION_NOT_FOUND');
-    if (session.role === 'verifier' && session.storeId) {
-      const ordStore = await c.env.DB_ORDERS.prepare('SELECT seller_id FROM orders WHERE id = ?')
-        .bind(verif.order_id)
-        .first<{ seller_id: string | null }>();
-      if (ordStore?.seller_id !== session.storeId) {
-        throw new AppError('Forbidden: order belongs to another seller store.', 403, 'FORBIDDEN');
-      }
-    }
     if (verif.customer_id === session.sub) {
       throw new AppError('Self-approval is strictly prohibited.', 403, 'SELF_APPROVAL_PROHIBITED');
     }
@@ -664,23 +805,91 @@ export function createPaymentRoutes() {
       throw new AppError('Concurrent verification state conflict.', 409, 'RACE_CONFLICT');
     }
 
+    const ordInfo = await c.env.DB_ORDERS.prepare(
+      'SELECT id, order_number, payment_channel, seller_id, total_paise FROM orders WHERE id = ?'
+    )
+      .bind(verif.order_id)
+      .first<{ id: string; order_number: string; payment_channel: string; seller_id: string | null; total_paise: number }>();
+
     if (nextStatus === 'APPROVED') {
-      await markPaymentPaidAtomically({
-        env: c.env,
-        paymentId: verif.payment_id,
-        orderId: verif.order_id,
-        customerId: verif.customer_id,
-        providerPaymentId: verif.utr_number,
-        actorId: session.sub,
-        note: `Manual UPI payment verified by ${session.name} (UTR: ${verif.utr_number})`,
-      });
+      if (ordInfo?.payment_channel === 'cod') {
+        // COD order verified by Admin Verifier -> moved live to Seller / Seller Verifier for Accept/Decline
+        await c.env.DB_ORDERS.batch([
+          c.env.DB_ORDERS.prepare(
+            `UPDATE orders
+             SET order_status = 'CONFIRMED',
+                 delivery_stage = 'Confirmed',
+                 admin_verified_status = 'APPROVED',
+                 admin_verified_by = ?,
+                 admin_verified_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                 seller_acceptance_status = 'PENDING',
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?`
+          ).bind(session.sub, verif.order_id),
+          c.env.DB_ORDERS.prepare(
+            `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
+             VALUES (?, ?, 'PAYMENT_PENDING', 'CONFIRMED', ?, ?)`
+          ).bind(
+            `osh_${crypto.randomUUID()}`,
+            verif.order_id,
+            session.sub,
+            `Admin verifier ${session.name} confirmed COD order & forwarded to seller`
+          ),
+        ]);
+        await commitInventoryReservation({ db: c.env.DB_INVENTORY, orderId: verif.order_id });
+      } else {
+        await markPaymentPaidAtomically({
+          env: c.env,
+          paymentId: verif.payment_id,
+          orderId: verif.order_id,
+          customerId: verif.customer_id,
+          providerPaymentId: verif.utr_number,
+          actorId: session.sub,
+          note: `Manual payment verified by ${session.name} (Ref: ${verif.utr_number})`,
+        });
+      }
+
+      // Notify Seller & Seller Verifier live that order is ready for acceptance
+      const sellerIdsRes = await c.env.DB_ORDERS.prepare(
+        'SELECT DISTINCT COALESCE(seller_id, ?) AS sid FROM order_items WHERE order_id = ?'
+      )
+        .bind(ordInfo?.seller_id || 'store-vkshop-official', verif.order_id)
+        .all<{ sid: string }>();
+      const targets = new Set((sellerIdsRes.results ?? []).map((r) => r.sid));
+      if (ordInfo?.seller_id) targets.add(ordInfo.seller_id);
+      for (const sid of targets) {
+        await Promise.all([
+          publishRealtimeEvent(c.env, `seller:${sid}`, 'ORDER_MOVED_TO_SELLER', {
+            orderId: verif.order_id,
+            orderNumber: ordInfo?.order_number,
+            totalPaise: ordInfo?.total_paise,
+          }),
+          publishRealtimeEvent(c.env, `verifier:${sid}`, 'ORDER_MOVED_TO_SELLER', {
+            orderId: verif.order_id,
+            orderNumber: ordInfo?.order_number,
+            totalPaise: ordInfo?.total_paise,
+          }),
+        ]);
+      }
     } else if (nextStatus === 'REJECTED' || nextStatus === 'DISPUTED') {
       await c.env.DB_ORDERS.batch([
         c.env.DB_ORDERS.prepare('UPDATE payments SET status = ? WHERE id = ?').bind(nextStatus, verif.payment_id),
-        c.env.DB_ORDERS.prepare('UPDATE orders SET payment_status = ? WHERE id = ?').bind(nextStatus, verif.order_id),
+        c.env.DB_ORDERS.prepare(
+          `UPDATE orders
+           SET payment_status = ?,
+               admin_verified_status = ?,
+               admin_verified_by = ?,
+               admin_verified_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+               seller_acceptance_status = 'DECLINED',
+               order_status = CASE WHEN ? = 'REJECTED' THEN 'CANCELLED' ELSE order_status END,
+               delivery_stage = CASE WHEN ? = 'REJECTED' THEN 'Payment Rejected' ELSE delivery_stage END,
+               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           WHERE id = ?`
+        ).bind(nextStatus, nextStatus, session.sub, nextStatus, nextStatus, verif.order_id),
       ]);
       if (nextStatus === 'REJECTED') {
         await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId: verif.order_id });
+        await reverseSellerCreditForOrder(c.env, verif.order_id);
       }
       await publishRealtimeEvent(c.env, `customer:${verif.customer_id}`, 'PAYMENT_REJECTED', {
         orderId: verif.order_id,
@@ -711,6 +920,122 @@ export function createPaymentRoutes() {
     });
 
     return c.json(okEnvelope({ verificationId: verif.id, status: nextStatus }, c.get('requestId')));
+  });
+
+  // Super Admin / Admin: Fetch live payment configs & checkout option toggles
+  app.get('/admin/payment-configs', async (c) => {
+    const session = c.get('session');
+    if (!session || !['super_admin', 'admin', 'sub_admin'].includes(session.role)) {
+      throw new AppError('Admin privileges required.', 403, 'FORBIDDEN');
+    }
+    const [rows, featRow] = await Promise.all([
+      c.env.DB_CONTROL.prepare(
+        'SELECT provider, is_enabled, mode, public_config_json, updated_at FROM payment_provider_configs'
+      ).all<{ provider: string; is_enabled: number; mode: string; public_config_json: string; updated_at: string }>(),
+      c.env.DB_CONTROL.prepare(
+        "SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'"
+      ).first<{ setting_value_json: string }>(),
+    ]);
+    const feats = featRow ? (JSON.parse(featRow.setting_value_json) as Record<string, unknown>) : {};
+    const providers: Record<string, { enabled: boolean; mode: string; config: Record<string, unknown> }> = {};
+    for (const r of rows.results ?? []) {
+      providers[r.provider] = {
+        enabled: Boolean(r.is_enabled),
+        mode: r.mode,
+        config: JSON.parse(r.public_config_json) as Record<string, unknown>,
+      };
+    }
+    return c.json(
+      okEnvelope(
+        {
+          providers,
+          checkoutOptions: {
+            enableUpi: feats.enableUpi !== false && providers.direct_upi?.enabled !== false,
+            enableCod: feats.enableCod !== false,
+            enableRazorpay: feats.enableRazorpay !== false && providers.razorpay?.enabled !== false,
+            enableCashfree: feats.enableCashfree !== false && providers.cashfree?.enabled !== false,
+          },
+          platformFeatures: feats,
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  // Toggle checkout options ON and OFF at any time (1. UPI UTR QR payment, 2. COD, plus gateways)
+  app.put('/admin/checkout-options', async (c) => {
+    const session = c.get('session');
+    if (!session || !['super_admin', 'admin'].includes(session.role)) {
+      throw new AppError('Admin privileges required to toggle checkout options.', 403, 'FORBIDDEN');
+    }
+    const body = (await c.req.json()) as {
+      enableUpi?: boolean;
+      enableCod?: boolean;
+      enableRazorpay?: boolean;
+      enableCashfree?: boolean;
+    };
+    const featRow = await c.env.DB_CONTROL.prepare(
+      "SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'"
+    ).first<{ setting_value_json: string }>();
+    const current = featRow ? (JSON.parse(featRow.setting_value_json) as Record<string, unknown>) : {};
+    const nextFeatures = {
+      ...current,
+      ...(typeof body.enableUpi === 'boolean' ? { enableUpi: body.enableUpi } : {}),
+      ...(typeof body.enableCod === 'boolean' ? { enableCod: body.enableCod } : {}),
+      ...(typeof body.enableRazorpay === 'boolean' ? { enableRazorpay: body.enableRazorpay } : {}),
+      ...(typeof body.enableCashfree === 'boolean' ? { enableCashfree: body.enableCashfree } : {}),
+    };
+
+    const stmts: D1PreparedStatement[] = [
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO system_settings (setting_key, setting_value_json, updated_by)
+         VALUES ('platform_features', ?, ?)
+         ON CONFLICT(setting_key) DO UPDATE SET setting_value_json = excluded.setting_value_json, updated_by = excluded.updated_by, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+      ).bind(JSON.stringify(nextFeatures), session.sub),
+    ];
+    if (typeof body.enableUpi === 'boolean') {
+      stmts.push(
+        c.env.DB_CONTROL.prepare(
+          `UPDATE payment_provider_configs SET is_enabled = ?, updated_by = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE provider = 'direct_upi'`
+        ).bind(body.enableUpi ? 1 : 0, session.sub)
+      );
+    }
+    if (typeof body.enableRazorpay === 'boolean') {
+      stmts.push(
+        c.env.DB_CONTROL.prepare(
+          `UPDATE payment_provider_configs SET is_enabled = ?, updated_by = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE provider = 'razorpay'`
+        ).bind(body.enableRazorpay ? 1 : 0, session.sub)
+      );
+    }
+    if (typeof body.enableCashfree === 'boolean') {
+      stmts.push(
+        c.env.DB_CONTROL.prepare(
+          `UPDATE payment_provider_configs SET is_enabled = ?, updated_by = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE provider = 'cashfree'`
+        ).bind(body.enableCashfree ? 1 : 0, session.sub)
+      );
+    }
+    stmts.push(
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
+         VALUES (?, ?, ?, 'CHECKOUT_OPTIONS_UPDATED', 'system_settings', 'platform_features', ?)`
+      ).bind(`aud_${crypto.randomUUID()}`, session.sub, session.role, JSON.stringify(body))
+    );
+    await c.env.DB_CONTROL.batch(stmts);
+
+    return c.json(
+      okEnvelope(
+        {
+          updated: true,
+          checkoutOptions: {
+            enableUpi: nextFeatures.enableUpi !== false,
+            enableCod: nextFeatures.enableCod !== false,
+            enableRazorpay: nextFeatures.enableRazorpay !== false,
+            enableCashfree: nextFeatures.enableCashfree !== false,
+          },
+        },
+        c.get('requestId')
+      )
+    );
   });
 
   // Super Admin Payment Provider Configuration (Payment Verifier strictly blocked!)

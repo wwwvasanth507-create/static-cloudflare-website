@@ -56,16 +56,20 @@ export function VkshopAdminTabs({
   const [perStoreRate, setPerStoreRate] = useState<Record<string, string>>({});
   const [reportReply, setReportReply] = useState<Record<string, string>>({});
   const [warnText, setWarnText] = useState<Record<string, string>>({});
+  const [busyAction, setBusyAction] = useState(false);
 
   if (!summary) return null;
 
   const runAction = async (fn: () => Promise<void>, okMsg: string) => {
+    setBusyAction(true);
     try {
       await fn();
       await onRefresh();
       setNotice(okMsg);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Action failed');
+    } finally {
+      setBusyAction(false);
     }
   };
 
@@ -73,6 +77,11 @@ export function VkshopAdminTabs({
     const pending = summary.stores.filter((s) => s.status === 'Pending');
     return (
       <div>
+        {busyAction && (
+          <div style={{ ...panelStyle, background: 'var(--primary-light)', color: 'var(--primary)', display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+            <span className="vk-spinner vk-spinner-sm" /> Loading &amp; updating...
+          </div>
+        )}
         <div style={panelStyle}>
           <h3 style={{ marginTop: 0 }}>Pending Seller KYC Approvals ({pending.length})</h3>
           {pending.length === 0 ? (

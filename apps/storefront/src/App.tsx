@@ -3,11 +3,14 @@ import { formatINR, formatIST, calculateOrderPricing } from '@vkshop/shared';
 import {
   AiAssistantWidget,
   ErrorPanel,
+  GlobalLoadingIndicator,
   LoadingPanel,
   StatusBadge,
   UnifiedAuthPage,
   VkLogo,
+  beginGlobalLoading,
   clearSessionToken,
+  getSessionToken,
   useI18n,
   useTheme,
   vkApiFetch,
@@ -54,7 +57,7 @@ interface ProductItem {
   rating_avg_bps: number;
   review_count: number;
   availableStock: number;
-  media?: Array<{ id: string; media_type: string; mime_type: string }>;
+  media?: Array<{ id: string; storage_object_id?: string; media_type: string; mime_type: string }>;
   variants?: Array<{ id: string; sku: string; variant_name: string; price_paise: number; mrp_paise: number }>;
   attributes?: Array<{ attr_key: string; attr_value: string }>;
   reviews?: Array<{ id: string; customer_name: string; rating: number; title: string; comment: string; is_verified_purchase: number; created_at: string }>;
@@ -159,17 +162,27 @@ export function App() {
   const [useWallet, setUseWallet] = useState(false);
   const [useRewardPoints, setUseRewardPoints] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<'direct_upi' | 'cod' | 'razorpay' | 'cashfree'>('direct_upi');
+  const [paymentMethods, setPaymentMethods] = useState<
+    Array<{ provider: string; enabled: boolean; mode: string; config: Record<string, unknown> }>
+  >([]);
   const [activePaymentId, setActivePaymentId] = useState<string | null>(null);
   const [upiSession, setUpiSession] = useState<{
     qrSvg: string;
     upiUri: string;
     amountFormatted: string;
     upiId: string;
+    orderNumber?: string;
+    instructions?: string;
     expiresAt: string;
   } | null>(null);
   const [utrInput, setUtrInput] = useState('');
   const [utrNote, setUtrNote] = useState('');
   const [loading, setLoading] = useState(true);
+  const [productLoading, setProductLoading] = useState(false);
+  const [pinChecking, setPinChecking] = useState(false);
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const [utrBusy, setUtrBusy] = useState(false);
+  const [custLoading, setCustLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -188,6 +201,21 @@ export function App() {
     }
   }, [cart]);
 
+  const loadPaymentMethods = async () => {
+    try {
+      const res = await apiFetch<{
+        methods: Array<{ provider: string; enabled: boolean; mode: string; config: Record<string, unknown> }>;
+      }>('/api/v1/payments/methods');
+      setPaymentMethods(res.methods ?? []);
+      const enabled = (res.methods ?? []).filter((m) => m.enabled);
+      if (enabled.length > 0 && !enabled.some((m) => m.provider === paymentMethod)) {
+        setPaymentMethod(enabled[0].provider as typeof paymentMethod);
+      }
+    } catch {
+      // keep fallback
+    }
+  };
+
   const loadBootstrap = async () => {
     setLoading(true);
     try {
@@ -202,6 +230,7 @@ export function App() {
         apiFetch<{ items: ProductItem[] }>('/api/v1/products?limit=48'),
         apiFetch<{ stores: Array<Record<string, unknown>> }>('/api/v1/stores'),
       ]);
+      void loadPaymentMethods();
       setUser(meRes.user);
       setSuperAdminExists(bootRes.superAdminExists);
       setCategories(catRes.categories);
@@ -223,6 +252,7 @@ export function App() {
   };
 
   const loadCustomerDashboard = async () => {
+    setCustLoading(true);
     try {
       const [cd, wl] = await Promise.all([
         apiFetch<NonNullable<typeof custDash> & { orders: Array<Record<string, unknown>> }>('/api/v1/customers/dashboard'),
@@ -233,6 +263,8 @@ export function App() {
       setWishlistIds(wl.items.map((x) => x.product_id));
     } catch {
       // ignore if guest
+    } finally {
+      setCustLoading(false);
     }
   };
 
@@ -290,12 +322,13 @@ export function App() {
     setError(null);
     setPincodeResult(null);
     setSuggestions([]);
+    setProductLoading(true);
+    setPage('product');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
     try {
       const data = await apiFetch<{ product: ProductItem }>(`/api/v1/products/${slugOrId}`);
       setSelectedProduct(data.product);
       setSelectedVariantId(data.product.variants?.[0]?.id ?? null);
-      setPage('product');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
       void apiFetch(`/api/v1/products/${data.product.id}/track`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -303,6 +336,8 @@ export function App() {
       }).catch(() => {});
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Product unavailable');
+    } finally {
+      setProductLoading(false);
     }
   };
 
@@ -381,6 +416,42 @@ export function App() {
     })),
   });
 
+  useEffect(() => {
+    if (page === 'checkout') {
+      void loadPaymentMethods();
+    }
+  }, [page]);
+
+  const openUpiQrForOrder = async (orderId: string, fallbackAmountPaise?: number) => {
+    const session = await apiFetch<{
+      paymentId: string;
+      orderId: string;
+      orderNumber: string;
+      amountPaise: number;
+      amountFormatted?: string;
+      qrSvg: string;
+      upiUri: string;
+      upiId: string;
+      instructions?: string;
+      expiresAt: string;
+    }>('/api/v1/payments/upi/qr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId }),
+    });
+    setActivePaymentId(session.paymentId);
+    setUpiSession({
+      qrSvg: session.qrSvg,
+      upiUri: session.upiUri,
+      amountFormatted: session.amountFormatted || formatINR(session.amountPaise || fallbackAmountPaise || 0),
+      upiId: session.upiId,
+      orderNumber: session.orderNumber,
+      instructions: session.instructions,
+      expiresAt: session.expiresAt,
+    });
+    setPage('upi');
+  };
+
   const handleCheckoutSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!user) {
@@ -388,6 +459,7 @@ export function App() {
       return;
     }
     setError(null);
+    setCheckoutBusy(true);
     const fd = new FormData(e.currentTarget);
     const shippingAddress = {
       label: 'Delivery',
@@ -433,26 +505,22 @@ export function App() {
       await loadCustomerDashboard();
 
       if (created.remainingPayablePaise === 0 || paymentMethod === 'cod') {
-        flashNotice(`Order ${created.orderNumber} placed successfully!`);
+        flashNotice(`Order ${created.orderNumber} placed and sent to Payment Verifier!`);
         setCustTab('orders');
         setPage('profile');
         return;
       }
 
       if (paymentMethod === 'direct_upi') {
-        const session = await apiFetch<NonNullable<typeof upiSession>>('/api/v1/payments/upi/session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ paymentId: created.paymentId }),
-        });
-        setUpiSession(session);
-        setPage('upi');
+        await openUpiQrForOrder(created.orderId, created.remainingPayablePaise);
       } else {
         flashNotice(`Order ${created.orderNumber} initialized! Complete gateway payment from My Orders.`);
         setPage('profile');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Checkout failed');
+    } finally {
+      setCheckoutBusy(false);
     }
   };
 
@@ -460,11 +528,16 @@ export function App() {
     e.preventDefault();
     if (!activePaymentId) return;
     setError(null);
+    setUtrBusy(true);
     try {
       await apiFetch('/api/v1/payments/upi/submit-utr', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paymentId: activePaymentId, utrNumber: utrInput, customerNote: utrNote }),
+        body: JSON.stringify({
+          paymentId: activePaymentId,
+          utrNumber: utrInput.replace(/\s+/g, '').trim(),
+          customerNote: utrNote,
+        }),
       });
       setUtrInput('');
       setUtrNote('');
@@ -474,6 +547,8 @@ export function App() {
       setPage('profile');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'UTR submission failed');
+    } finally {
+      setUtrBusy(false);
     }
   };
 
@@ -505,7 +580,7 @@ export function App() {
 
         <div className="vk-thumb" onClick={() => openProduct(p.slug)}>
           {primaryMedia ? (
-            <img src={`/api/v1/storage/objects/${primaryMedia.id}`} alt={p.title_en} loading="lazy" />
+            <img src={`/api/v1/storage/objects/${primaryMedia.storage_object_id || primaryMedia.id}`} alt={p.title_en} loading="lazy" />
           ) : (
             <img src="/vkshop-logo.jpg" alt={p.title_en} style={{ padding: 24, opacity: 0.9 }} />
           )}
@@ -570,6 +645,7 @@ export function App() {
 
   return (
     <div>
+      <GlobalLoadingIndicator />
       {/* VKSHOP Glass Sticky Navbar (matching templates/base.html) */}
       <header className="vk-header">
         <div className="vk-topbar-accent" />
@@ -792,12 +868,19 @@ export function App() {
         )}
 
         {/* PRODUCT DETAIL (matches product_detail.html + pincode check + Q&A + Reviews) */}
-        {!loading && page === 'product' && selectedProduct && (
+        {!loading && page === 'product' && productLoading && (
+          <LoadingPanel label="Loading product details..." />
+        )}
+        {!loading && !productLoading && page === 'product' && selectedProduct && (
           <div style={{ display: 'grid', gap: '1.75rem' }}>
-            <div className="vk-panel" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '2rem' }}>
+            <div className="vk-panel vk-grid-auto-lg">
               <div style={{ background: '#fff', borderRadius: 14, padding: 24, display: 'grid', placeItems: 'center', border: '1px solid var(--border-color)' }}>
                 <img
-                  src={selectedProduct.media?.[0] ? `/api/v1/storage/objects/${selectedProduct.media[0].id}` : '/vkshop-logo.jpg'}
+                  src={
+                    selectedProduct.media?.[0]
+                      ? `/api/v1/storage/objects/${selectedProduct.media[0].storage_object_id || selectedProduct.media[0].id}`
+                      : '/vkshop-logo.jpg'
+                  }
                   alt={selectedProduct.title_en}
                   style={{ maxWidth: '100%', maxHeight: 340, objectFit: 'contain' }}
                 />
@@ -843,29 +926,38 @@ export function App() {
                 {/* Delivery Pincode Checker (exact VKShop is_available_in_address engine) */}
                 <div style={{ background: 'var(--bg-tertiary)', padding: 12, borderRadius: 10, margin: '14px 0' }}>
                   <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 6 }}>📍 Check Delivery Availability (PIN Code)</div>
-                  <div style={{ display: 'flex', gap: 8 }}>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <input
                       value={pincodeInput}
                       onChange={(e) => setPincodeInput(e.target.value)}
                       placeholder="Enter 6-digit PIN (e.g. 600001)"
-                      style={{ flex: 1, padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
+                      style={{ flex: 1, minWidth: 140, padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
                     />
                     <button
                       type="button"
                       className="vk-btn-secondary"
+                      disabled={pinChecking}
                       onClick={async () => {
-                        const res = await apiFetch<{ available: boolean; message: string }>(
-                          `/api/v1/products/${selectedProduct.id}/check-availability`,
-                          {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ postalCode: pincodeInput }),
-                          }
-                        );
-                        setPincodeResult(res);
+                        setPinChecking(true);
+                        setError(null);
+                        try {
+                          const res = await apiFetch<{ available: boolean; message: string }>(
+                            `/api/v1/products/${selectedProduct.id}/check-availability`,
+                            {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ postalCode: pincodeInput }),
+                            }
+                          );
+                          setPincodeResult(res);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : 'Unable to check PIN availability');
+                        } finally {
+                          setPinChecking(false);
+                        }
                       }}
                     >
-                      Check PIN
+                      {pinChecking ? 'Checking...' : 'Check PIN'}
                     </button>
                   </div>
                   {pincodeResult && (
@@ -893,16 +985,21 @@ export function App() {
                 onSubmit={async (e) => {
                   e.preventDefault();
                   if (!user) { setPage('auth'); return; }
-                  await apiFetch(`/api/v1/products/${selectedProduct.id}/questions`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ question: questionText }),
-                  });
-                  setQuestionText('');
-                  await openProduct(selectedProduct.slug);
-                  flashNotice('Question posted! The seller will answer shortly.');
+                  setError(null);
+                  try {
+                    await apiFetch(`/api/v1/products/${selectedProduct.id}/questions`, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ question: questionText }),
+                    });
+                    setQuestionText('');
+                    await openProduct(selectedProduct.slug);
+                    flashNotice('Question posted! The seller will answer shortly.');
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Unable to post question');
+                  }
                 }}
-                style={{ display: 'flex', gap: 8, marginBottom: 14 }}
+                style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}
               >
                 <input
                   value={questionText}
@@ -927,15 +1024,20 @@ export function App() {
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    await apiFetch(`/api/v1/products/${selectedProduct.id}/reviews`, {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ rating: reviewRating, title: reviewTitle, comment: reviewComment }),
-                    });
-                    setReviewTitle('');
-                    setReviewComment('');
-                    await openProduct(selectedProduct.slug);
-                    flashNotice('Thank you! Your review has been posted.');
+                    setError(null);
+                    try {
+                      await apiFetch(`/api/v1/products/${selectedProduct.id}/reviews`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ rating: reviewRating, title: reviewTitle, comment: reviewComment }),
+                      });
+                      setReviewTitle('');
+                      setReviewComment('');
+                      await openProduct(selectedProduct.slug);
+                      flashNotice('Thank you! Your review has been posted.');
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Unable to post review');
+                    }
                   }}
                   style={{ display: 'grid', gap: 8, marginBottom: 16, padding: 12, background: 'var(--bg-tertiary)', borderRadius: 10 }}
                 >
@@ -997,24 +1099,26 @@ export function App() {
         )}
 
         {/* CHECKOUT PAGE (Indian CID Address + Wallet + Reward Points + UPI / COD / Razorpay / Cashfree) */}
-        {!loading && page === 'checkout' && (
-          <form onSubmit={handleCheckoutSubmit} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(310px, 1fr))', gap: '1.5rem' }}>
+        {!loading && page === 'checkout' && (() => {
+          const defAddr = (custDash?.addresses?.[0] ?? {}) as Record<string, string>;
+          return (
+          <form onSubmit={handleCheckoutSubmit} className="vk-grid-auto-lg">
             <div className="vk-panel">
               <h3 style={{ marginTop: 0 }}>Delivery Address (CID)</h3>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div className="vk-input-group"><label>Recipient Name *</label><input name="recipientName" required defaultValue={user?.name || ''} /></div>
-                <div className="vk-input-group"><label>10-Digit Mobile *</label><input name="phone" required pattern="[6-9][0-9]{9}" placeholder="9876543210" /></div>
-                <div className="vk-input-group"><label>Door No</label><input name="doorNo" placeholder="4B" /></div>
-                <div className="vk-input-group"><label>Street</label><input name="street" placeholder="MG Road" /></div>
+              <div className="vk-grid-2">
+                <div className="vk-input-group"><label>Recipient Name *</label><input name="recipientName" required defaultValue={defAddr.recipient_name || user?.name || ''} /></div>
+                <div className="vk-input-group"><label>10-Digit Mobile *</label><input name="phone" required pattern="[6-9][0-9]{9}" defaultValue={defAddr.contact_number || defAddr.phone || ''} placeholder="9876543210" /></div>
+                <div className="vk-input-group"><label>Door No</label><input name="doorNo" defaultValue={defAddr.door_no || ''} placeholder="4B" /></div>
+                <div className="vk-input-group"><label>Street</label><input name="street" defaultValue={defAddr.street || ''} placeholder="MG Road" /></div>
               </div>
-              <div className="vk-input-group"><label>Full Address Line 1 *</label><input name="line1" required placeholder="House/Flat No, Street Name" /></div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div className="vk-input-group"><label>City / Village *</label><input name="city" required defaultValue="Chennai" /></div>
-                <div className="vk-input-group"><label>District</label><input name="district" defaultValue="Chennai" /></div>
-                <div className="vk-input-group"><label>State *</label><input name="state" required defaultValue="Tamil Nadu" /></div>
-                <div className="vk-input-group"><label>6-Digit PIN Code *</label><input name="postalCode" required pattern="[0-9]{6}" defaultValue="600001" /></div>
+              <div className="vk-input-group"><label>Full Address Line 1 *</label><input name="line1" required defaultValue={defAddr.line1 || ''} placeholder="House/Flat No, Street Name" /></div>
+              <div className="vk-grid-2">
+                <div className="vk-input-group"><label>City / Village *</label><input name="city" required defaultValue={defAddr.village_city || defAddr.city || 'Chennai'} /></div>
+                <div className="vk-input-group"><label>District</label><input name="district" defaultValue={defAddr.district || 'Chennai'} /></div>
+                <div className="vk-input-group"><label>State *</label><input name="state" required defaultValue={defAddr.state || 'Tamil Nadu'} /></div>
+                <div className="vk-input-group"><label>6-Digit PIN Code *</label><input name="postalCode" required pattern="[0-9]{6}" defaultValue={defAddr.postal_code || '600001'} /></div>
               </div>
-              <div className="vk-input-group"><label>Nearby Landmark</label><input name="landmark" placeholder="Opposite Metro Station" /></div>
+              <div className="vk-input-group"><label>Nearby Landmark</label><input name="landmark" defaultValue={defAddr.landmark || ''} placeholder="Opposite Metro Station" /></div>
             </div>
 
             <div className="vk-panel">
@@ -1037,36 +1141,74 @@ export function App() {
                 </div>
               )}
 
-              <div className="vk-input-group">
-                <label>Payment Method</label>
-                <select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value as typeof paymentMethod)}>
-                  <option value="direct_upi">Direct UPI QR + UTR Verification</option>
-                  <option value="cod">Cash on Delivery (COD)</option>
-                  <option value="razorpay">Razorpay (Cards, Netbanking, UPI)</option>
-                  <option value="cashfree">Cashfree Payments</option>
-                </select>
-              </div>
-
-              <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 12, marginBottom: 14 }}>
-                <div style={{ fontSize: 18, fontWeight: 800 }}>Order Total: {formatINR(cartPricing.totalPaise)}</div>
-                <small style={{ color: 'var(--text-muted)' }}>Server recalculates GST, coupons, wallet &amp; points authoritatively.</small>
-              </div>
-              <button type="submit" className="vk-btn-primary" style={{ width: '100%' }}>Place Order Now</button>
+              {(() => {
+                const enabledMethods = paymentMethods.length > 0
+                  ? paymentMethods.filter((m) => m.enabled)
+                  : [
+                      { provider: 'direct_upi', enabled: true, mode: 'live', config: {} },
+                      { provider: 'cod', enabled: true, mode: 'live', config: {} },
+                    ];
+                const upiMethod = enabledMethods.find((m) => m.provider === 'direct_upi');
+                const liveUpiId = String(upiMethod?.config?.upiId || '');
+                const labelMap: Record<string, string> = {
+                  direct_upi: 'Direct UPI QR + UTR Verification',
+                  cod: 'Cash on Delivery (COD)',
+                  razorpay: 'Razorpay (Cards, Netbanking, UPI)',
+                  cashfree: 'Cashfree Payments',
+                };
+                return (
+                  <>
+                    <div className="vk-input-group">
+                      <label>Payment Method</label>
+                      {enabledMethods.length === 0 ? (
+                        <div style={{ padding: 10, borderRadius: 8, background: '#fef2f2', color: '#991b1b', fontSize: 13 }}>
+                          All checkout payment options are currently disabled by Admin. Please try again shortly.
+                        </div>
+                      ) : (
+                        <select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value as typeof paymentMethod)}>
+                          {enabledMethods.map((m) => (
+                            <option key={m.provider} value={m.provider}>
+                              {labelMap[m.provider] || m.provider}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                    {paymentMethod === 'direct_upi' && liveUpiId && (
+                      <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--bg-tertiary)', marginBottom: 12, fontSize: 13 }}>
+                        All UPI payments go directly to VKSHOP Live Admin UPI ID: <strong><code>{liveUpiId}</code></strong>
+                      </div>
+                    )}
+                    <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 12, marginBottom: 14 }}>
+                      <div style={{ fontSize: 18, fontWeight: 800 }}>Order Total: {formatINR(cartPricing.totalPaise)}</div>
+                      <small style={{ color: 'var(--text-muted)' }}>Server recalculates GST, coupons, wallet &amp; points authoritatively.</small>
+                    </div>
+                    <button type="submit" className="vk-btn-primary" style={{ width: '100%' }} disabled={enabledMethods.length === 0 || checkoutBusy}>
+                      {checkoutBusy ? '⏳ Loading & Placing Order...' : 'Place Order Now'}
+                    </button>
+                  </>
+                );
+              })()}
             </div>
           </form>
-        )}
+          );
+        })()}
 
         {/* DIRECT UPI QR SUBMISSION */}
         {!loading && page === 'upi' && upiSession && (
           <div className="vk-panel" style={{ maxWidth: 520, margin: '0 auto', textAlign: 'center' }}>
             <h2 style={{ marginTop: 0 }}>Scan UPI QR &amp; Submit 12-Digit UTR</h2>
-            <p>Amount: <strong>{upiSession.amountFormatted}</strong> • UPI ID: <code>{upiSession.upiId}</code></p>
+            {upiSession.orderNumber && <div style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: 6 }}>Order #{upiSession.orderNumber}</div>}
+            <p>Amount: <strong>{upiSession.amountFormatted}</strong> • Admin Live UPI ID: <code>{upiSession.upiId}</code></p>
+            {upiSession.instructions && <p style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{upiSession.instructions}</p>}
             <div style={{ display: 'inline-block', padding: 14, background: '#fff', borderRadius: 12, border: '1px solid var(--border-color)' }} dangerouslySetInnerHTML={{ __html: upiSession.qrSvg }} />
             <div style={{ margin: '12px 0' }}><a href={upiSession.upiUri} style={{ color: 'var(--primary)', fontWeight: 700 }}>Open GPay / PhonePe / Paytm App →</a></div>
             <form onSubmit={handleUtrSubmit} style={{ textAlign: 'left', marginTop: 14 }}>
               <div className="vk-input-group"><label>12-Digit UTR / Reference Number *</label><input value={utrInput} onChange={(e) => setUtrInput(e.target.value)} required minLength={8} placeholder="412345678901" /></div>
               <div className="vk-input-group"><label>Notes (Optional)</label><input value={utrNote} onChange={(e) => setUtrNote(e.target.value)} placeholder="Paid from PhonePe" /></div>
-              <button type="submit" className="vk-btn-primary" style={{ width: '100%' }}>Submit UTR for Verification</button>
+              <button type="submit" className="vk-btn-primary" style={{ width: '100%' }} disabled={utrBusy}>
+                {utrBusy ? '⏳ Submitting UTR...' : 'Submit UTR for Verification'}
+              </button>
             </form>
           </div>
         )}
@@ -1099,6 +1241,7 @@ export function App() {
             </aside>
 
             <div>
+              {custLoading && <div style={{ marginBottom: 12 }}><LoadingPanel label="Loading your account data..." /></div>}
               {custTab === 'orders' && (
                 <div className="vk-panel">
                   <h3 style={{ marginTop: 0 }}>My Orders ({orders.length})</h3>
@@ -1110,9 +1253,52 @@ export function App() {
                           {formatIST(String(o.created_at))} • Stage: <strong>{String(o.delivery_stage || o.order_status)}</strong> • Tracking: {String(o.tracking_number || 'N/A')}
                         </div>
                       </div>
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                         <StatusBadge status={String(o.payment_status)} />
                         <StatusBadge status={String(o.delivery_stage || o.order_status)} />
+                        {o.payment_channel === 'direct_upi' && ['PENDING', 'REJECTED'].includes(String(o.payment_status)) && (
+                          <button
+                            type="button"
+                            className="vk-btn-primary"
+                            onClick={async () => {
+                              try {
+                                await openUpiQrForOrder(String(o.id), Number(o.total_paise));
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : 'Unable to open UPI QR');
+                              }
+                            }}
+                          >
+                            Pay UPI / Submit UTR
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="vk-btn-secondary"
+                          onClick={async () => {
+                            const endLoad = beginGlobalLoading();
+                            try {
+                              const token = getSessionToken();
+                              const res = await fetch(`/api/v1/orders/${String(o.id)}/invoice?format=pdf`, {
+                                credentials: 'include',
+                                headers: token ? { Authorization: `Bearer ${token}` } : {},
+                              });
+                              if (!res.ok) throw new Error(`Invoice download failed (HTTP ${res.status})`);
+                              const blob = await res.blob();
+                              const url = URL.createObjectURL(blob);
+                              const a = document.createElement('a');
+                              a.href = url;
+                              a.download = `VKSHOP-Invoice-${String(o.order_number)}.pdf`;
+                              a.click();
+                              URL.revokeObjectURL(url);
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : 'Unable to download invoice');
+                            } finally {
+                              endLoad();
+                            }
+                          }}
+                        >
+                          Invoice PDF
+                        </button>
                         {['CONFIRMED', 'PACKED', 'SHIPPED', 'DELIVERED'].includes(String(o.order_status)) && (
                           <button
                             type="button"
@@ -1120,13 +1306,17 @@ export function App() {
                             onClick={async () => {
                               const reason = prompt('Reason for return request:');
                               if (!reason) return;
-                              await apiFetch(`/api/v1/orders/${String(o.id)}/return`, {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ reason }),
-                              });
-                              await loadCustomerDashboard();
-                              flashNotice('Return request submitted.');
+                              try {
+                                await apiFetch(`/api/v1/orders/${String(o.id)}/return`, {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ reason }),
+                                });
+                                await loadCustomerDashboard();
+                                flashNotice('Return request submitted.');
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : 'Return request failed');
+                              }
                             }}
                           >
                             Return
@@ -1192,15 +1382,21 @@ export function App() {
                   <form
                     onSubmit={async (e) => {
                       e.preventDefault();
-                      const fd = new FormData(e.currentTarget);
-                      await apiFetch('/api/v1/customers/complaints', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ subject: String(fd.get('subject')), description: String(fd.get('description')) }),
-                      });
-                      e.currentTarget.reset();
-                      await loadCustomerDashboard();
-                      flashNotice('Complaint submitted to VKShop Admin.');
+                      setError(null);
+                      const form = e.currentTarget;
+                      const fd = new FormData(form);
+                      try {
+                        await apiFetch('/api/v1/customers/complaints', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ subject: String(fd.get('subject')), description: String(fd.get('description')) }),
+                        });
+                        form.reset();
+                        await loadCustomerDashboard();
+                        flashNotice('Complaint submitted to VKShop Admin.');
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : 'Failed to raise complaint');
+                      }
                     }}
                     style={{ marginBottom: 16 }}
                   >
@@ -1224,7 +1420,7 @@ export function App() {
         {!loading && page === 'stores' && (
           <div className="vk-panel">
             <h2 style={{ marginTop: 0 }}>Verified Sellers on VKSHOP ({stores.length})</h2>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 16 }}>
+            <div className="vk-grid-auto">
               {stores.map((s) => (
                 <div key={String(s.id)} className="vk-stat-card">
                   <h4 style={{ margin: '0 0 6px' }}>{String(s.store_name)}</h4>

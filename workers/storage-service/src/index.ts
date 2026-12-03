@@ -214,7 +214,7 @@ export function createStorageRoutes() {
       }
     }
 
-    if (c.env.R2_PRIMARY && obj.priority === 1) {
+    if (c.env.R2_PRIMARY && (obj.priority === 1 || obj.bucket_id === 'bkt-primary')) {
       const r2Obj = await c.env.R2_PRIMARY.get(obj.object_key);
       recordMetric(c.env, 'r2ClassB', 1);
       if (r2Obj) {

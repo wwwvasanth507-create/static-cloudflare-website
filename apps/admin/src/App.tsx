@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, useTheme, vkApiFetch } from '@vkshop/ui';
+import { ErrorPanel, GlobalLoadingIndicator, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, useTheme, vkApiFetch } from '@vkshop/ui';
 import { VkshopAdminTabs, type VkshopAdminSummary } from './VkshopAdminTabs.tsx';
 
 type AdminTab =
@@ -22,12 +22,13 @@ type AdminTab =
 const api = vkApiFetch;
 
 const cardStyle: React.CSSProperties = {
-  background: '#ffffff',
-  border: '1px solid #e2e8f0',
+  background: 'var(--bg-secondary)',
+  color: 'var(--text-primary)',
+  border: '1px solid var(--border-color)',
   borderRadius: 16,
   padding: 18,
   marginBottom: 16,
-  boxShadow: '0 6px 20px rgba(15, 23, 42, 0.05)',
+  boxShadow: 'var(--shadow-sm)',
 };
 
 export function App() {
@@ -53,6 +54,18 @@ export function App() {
   const [staff, setStaff] = useState<Array<Record<string, unknown>>>([]);
   const [logs, setLogs] = useState<Array<Record<string, unknown>>>([]);
   const [backups, setBackups] = useState<Array<Record<string, unknown>>>([]);
+  const [paymentConfigs, setPaymentConfigs] = useState<{
+    providers: Record<string, { enabled: boolean; mode: string; config: Record<string, unknown> }>;
+    checkoutOptions: { enableUpi: boolean; enableCod: boolean; enableRazorpay: boolean; enableCashfree: boolean };
+  } | null>(null);
+  const [upiDraft, setUpiDraft] = useState({
+    upiId: 'vkshop@upi',
+    merchantName: 'VKSHOP INDIA',
+    expiryMinutes: '20',
+    minInr: '10',
+    maxInr: '100000',
+    instructions: 'Scan QR with any UPI app and submit your 12-digit UTR for verification.',
+  });
   const [freeTier, setFreeTier] = useState<{
     totalProjectCostUsd: number;
     officialFreeLimits: Record<string, number>;
@@ -64,6 +77,9 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [dashboardBusy, setDashboardBusy] = useState(false);
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const loadAuth = async () => {
     setLoading(true);
@@ -83,8 +99,9 @@ export function App() {
 
   const loadDashboardData = async () => {
     if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role)) return;
+    setDashboardBusy(true);
     try {
-      const [ov, cat, prd, inv, ord, vks, wa, notif] = await Promise.all([
+      const [ov, cat, prd, inv, ord, vks, wa, notif, payCfg] = await Promise.all([
         api<Record<string, unknown>>('/api/v1/analytics/overview').catch(() => null),
         api<{ categories: Array<Record<string, unknown>> }>('/api/v1/categories'),
         api<{ items: Array<Record<string, unknown>> }>('/api/v1/products'),
@@ -93,6 +110,7 @@ export function App() {
         api<VkshopAdminSummary>('/api/v1/admin/vkshop-summary').catch(() => null),
         api<{ messages: Array<Record<string, unknown>> }>(`/api/v1/admin/whatsapp/messages?status=${whatsappFilter}`).catch(() => ({ messages: [] })),
         api<{ notifications: Array<Record<string, unknown>> }>('/api/v1/admin/notifications').catch(() => ({ notifications: [] })),
+        api<NonNullable<typeof paymentConfigs>>('/api/v1/admin/payment-configs').catch(() => null),
       ]);
       setOverview(ov);
       setCategories(cat.categories);
@@ -102,6 +120,18 @@ export function App() {
       setVkSummary(vks);
       setWhatsappMsgs(wa.messages);
       setNotifications(notif.notifications);
+      if (payCfg) {
+        setPaymentConfigs(payCfg);
+        const upi = payCfg.providers?.direct_upi?.config ?? {};
+        setUpiDraft({
+          upiId: String(upi.upiId || 'vkshop@upi'),
+          merchantName: String(upi.merchantName || 'VKSHOP INDIA'),
+          expiryMinutes: String(upi.expiryMinutes || 20),
+          minInr: String(Math.round(Number(upi.minAmountPaise || 1000) / 100)),
+          maxInr: String(Math.round(Number(upi.maxAmountPaise || 10000000) / 100)),
+          instructions: String(upi.instructions || 'Scan QR with any UPI app and submit your 12-digit UTR for verification.'),
+        });
+      }
 
       if (user.role === 'super_admin') {
         const [reg, stf, aud, bkp, ft] = await Promise.all([
@@ -119,6 +149,8 @@ export function App() {
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed loading admin data');
+    } finally {
+      setDashboardBusy(false);
     }
   };
 
@@ -152,71 +184,93 @@ export function App() {
     );
   }
 
+  const runAdminTask = async (label: string, fn: () => Promise<void>) => {
+    setActionBusy(label);
+    setError(null);
+    try {
+      await fn();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Action failed');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
   const orderStats = (overview?.orders ?? {}) as Record<string, number>;
   const storageStats = (overview?.storage ?? {}) as Record<string, number>;
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: '250px 1fr', minHeight: '100vh', background: '#f4f7fb' }}>
-      <aside
-        style={{
-          background: 'linear-gradient(180deg, #070b14 0%, #0f172a 60%, #1e1b4b 100%)',
-          color: '#fff',
-          padding: 20,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 8,
-          borderRight: '1px solid rgba(255,255,255,0.08)',
-        }}
-      >
-        <div style={{ marginBottom: 10 }}>
-          <VkLogo size={42} lightText subtitle="Admin Command Center" />
+    <div className="vk-admin-shell">
+      <GlobalLoadingIndicator />
+      <aside className="vk-admin-sidebar">
+        <div className="vk-admin-mobile-bar">
+          <VkLogo size={36} lightText subtitle="Admin Center" />
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              style={{ border: '1px solid rgba(255,255,255,0.2)', background: 'rgba(255,255,255,0.08)', color: '#fff', borderRadius: 8, padding: '6px 10px', fontWeight: 700, cursor: 'pointer', fontSize: 12.5 }}
+            >
+              {mobileMenuOpen ? '✕ Close' : '☰ Menu'}
+            </button>
+          </div>
         </div>
-        <div style={{ fontSize: 12, color: '#cbd5e1', background: 'rgba(255,255,255,0.06)', padding: '8px 10px', borderRadius: 10, marginBottom: 10 }}>
-          <strong>{user.name}</strong>
-          <div style={{ marginTop: 4 }}><StatusBadge status={user.role} /></div>
+        <div style={{ marginBottom: 10, display: mobileMenuOpen ? 'block' : undefined }}>
+          <div className="vk-admin-desktop-logo" style={{ marginBottom: 10 }}>
+            <VkLogo size={42} lightText subtitle="Admin Command Center" />
+          </div>
+          <div style={{ fontSize: 12, color: '#cbd5e1', background: 'rgba(255,255,255,0.06)', padding: '8px 10px', borderRadius: 10 }}>
+            <strong>{user.name}</strong>
+            <div style={{ marginTop: 4 }}><StatusBadge status={user.role} /></div>
+          </div>
         </div>
 
-        {(
-          [
-            ['overview', 'Overview'],
-            ['sellers', `Sellers (${vkSummary?.stores.filter((s) => s.status === 'Pending').length ?? 0} Pending)`],
-            ['commissions', 'Commissions & Reports'],
-            ['whatsapp', `WhatsApp Queue (${vkSummary?.pendingWhatsappCount ?? 0})`],
-            ['banners', 'Banners, Brands & Notices'],
-            ['returns', 'Returns & Complaints'],
-            ['catalog', 'Catalog & Media'],
-            ['inventory', 'Inventory'],
-            ['orders', 'Orders'],
-            ['storage', 'R2 Storage Pool'],
-            ['payments', 'Payments & UPI'],
-            ['sub_admins', 'Sub-Admins & Settings'],
-            ['free_tier', '$0 Free Tier Rules'],
-            ['security', 'Security & Backups'],
-          ] as Array<[AdminTab, string]>
-        ).map(([t, lbl]) => (
-          <button
-            key={t}
-            onClick={() => setTab(t)}
-            style={{
-              textAlign: 'left',
-              padding: '9px 13px',
-              borderRadius: 10,
-              border: 'none',
-              cursor: 'pointer',
-              background:
-                tab === t
-                  ? 'linear-gradient(135deg, #2563eb 0%, #06b6d4 100%)'
-                  : 'transparent',
-              color: '#fff',
-              fontWeight: 700,
-              fontSize: 13,
-            }}
-          >
-            {lbl}
-          </button>
-        ))}
+        <div className={`vk-admin-nav-list ${mobileMenuOpen ? 'vk-mobile-open' : ''}`}>
+          {(
+            [
+              ['overview', 'Overview'],
+              ['sellers', `Sellers (${vkSummary?.stores.filter((s) => s.status === 'Pending').length ?? 0} Pending)`],
+              ['commissions', 'Commissions & Reports'],
+              ['whatsapp', `WhatsApp Queue (${vkSummary?.pendingWhatsappCount ?? 0})`],
+              ['banners', 'Banners, Brands & Notices'],
+              ['returns', 'Returns & Complaints'],
+              ['catalog', 'Catalog & Media'],
+              ['inventory', 'Inventory'],
+              ['orders', 'Orders'],
+              ['storage', 'R2 Storage Pool'],
+              ['payments', 'Payments & UPI'],
+              ['sub_admins', 'Sub-Admins & Settings'],
+              ['free_tier', '$0 Free Tier Rules'],
+              ['security', 'Security & Backups'],
+            ] as Array<[AdminTab, string]>
+          ).map(([t, lbl]) => (
+            <button
+              key={t}
+              onClick={() => {
+                setTab(t);
+                setMobileMenuOpen(false);
+              }}
+              style={{
+                textAlign: 'left',
+                padding: '9px 13px',
+                borderRadius: 10,
+                border: 'none',
+                cursor: 'pointer',
+                background:
+                  tab === t
+                    ? 'linear-gradient(135deg, #2563eb 0%, #06b6d4 100%)'
+                    : 'rgba(255,255,255,0.04)',
+                color: '#fff',
+                fontWeight: 700,
+                fontSize: 13,
+              }}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
 
-        <div style={{ marginTop: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ marginTop: 'auto', display: mobileMenuOpen ? 'flex' : 'flex', flexDirection: 'row', flexWrap: 'wrap', gap: 10, paddingTop: 10, alignItems: 'center' }}>
           <a href="/" style={{ color: '#7dd3fc', fontSize: 13, textDecoration: 'none' }}>Storefront ↗</a>
           <a href="/verifier/" style={{ color: '#f9a8d4', fontSize: 13, textDecoration: 'none' }}>Payment Verifier ↗</a>
           <button
@@ -225,17 +279,22 @@ export function App() {
               clearSessionToken();
               setUser(null);
             }}
-            style={{ padding: 9, borderRadius: 8, border: 'none', cursor: 'pointer', fontWeight: 700 }}
+            style={{ padding: '7px 12px', borderRadius: 8, border: 'none', cursor: 'pointer', fontWeight: 700, marginLeft: 'auto' }}
           >
             Sign Out
           </button>
         </div>
       </aside>
 
-      <main style={{ padding: 24, background: 'var(--bg-primary)', color: 'var(--text-primary)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18 }}>
-          <h1 style={{ margin: 0, fontSize: 22, textTransform: 'capitalize' }}>VKSHOP • {tab.replace('_', ' ')}</h1>
-          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+      <main className="vk-admin-main">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18, flexWrap: 'wrap', gap: 10 }}>
+          <h1 style={{ margin: 0, fontSize: 20, textTransform: 'capitalize' }}>VKSHOP • {tab.replace('_', ' ')}</h1>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            {dashboardBusy && (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 700, color: 'var(--primary)' }}>
+                <span className="vk-spinner vk-spinner-sm" /> Loading...
+              </span>
+            )}
             <button
               type="button"
               onClick={toggleTheme}
@@ -254,6 +313,12 @@ export function App() {
           </div>
         </div>
 
+        {actionBusy && (
+          <div style={{ ...cardStyle, background: 'var(--primary-light)', color: 'var(--primary)', display: 'flex', alignItems: 'center', gap: 10, fontWeight: 700 }}>
+            <span className="vk-spinner vk-spinner-sm" />
+            <span>{actionBusy}</span>
+          </div>
+        )}
         {notice && <div style={{ ...cardStyle, background: '#dcfce7', borderColor: '#86efac', color: '#065f46', fontWeight: 600 }}>{notice}</div>}
         {error && <ErrorPanel message={error} />}
 
@@ -296,10 +361,11 @@ export function App() {
             <div style={cardStyle}>
               <h3>Create Product &amp; Upload Media to R2</h3>
               <form
-                onSubmit={async (e) => {
+                onSubmit={(e) => {
                   e.preventDefault();
-                  const fd = new FormData(e.currentTarget);
-                  try {
+                  const formEl = e.currentTarget;
+                  const fd = new FormData(formEl);
+                  void runAdminTask('Publishing Product & Uploading Media...', async () => {
                     const created = await api<{ id: string }>('/api/v1/admin/products', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
@@ -342,10 +408,9 @@ export function App() {
                       });
                     }
                     setNotice('Product published to Catalog D1 & R2!');
+                    formEl.reset();
                     await loadDashboardData();
-                  } catch (err) {
-                    setError(err instanceof Error ? err.message : 'Create product failed');
-                  }
+                  });
                 }}
               >
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10 }}>
@@ -361,13 +426,15 @@ export function App() {
                   <input name="image" type="file" accept="image/jpeg,image/png,image/webp" />
                 </div>
                 <textarea name="descriptionEn" placeholder="Product description" required style={{ width: '100%', marginTop: 10, padding: 8 }} />
-                <button type="submit" className="vk-btn-grad" style={{ marginTop: 10 }}>Save Product</button>
+                <button type="submit" className="vk-btn-grad" style={{ marginTop: 10 }} disabled={Boolean(actionBusy)}>
+                  {actionBusy ? 'Saving...' : 'Save Product'}
+                </button>
               </form>
             </div>
             <div style={cardStyle}>
               <h3>Active Products ({products.length})</h3>
               {products.map((p) => (
-                <div key={String(p.id)} style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderBottom: '1px solid #e2e8f0' }}>
+                <div key={String(p.id)} style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, padding: '8px 0', borderBottom: '1px solid var(--border-color)' }}>
                   <div><strong>{String(p.title_en)}</strong> <small>({String(p.sku)})</small></div>
                   <div>{formatINR(Number(p.price_paise))} • Stock: {Number(p.availableStock)}</div>
                 </div>
@@ -380,21 +447,25 @@ export function App() {
           <div style={cardStyle}>
             <h2>Warehouse Inventory</h2>
             {inventory.map((row) => (
-              <div key={String(row.id)} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 0', borderBottom: '1px solid #e2e8f0' }}>
+              <div key={String(row.id)} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, padding: '8px 0', borderBottom: '1px solid var(--border-color)' }}>
                 <div><strong>{String(row.sku)}</strong> ({String(row.warehouse_code)} • {String(row.city)})</div>
-                <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                   <span>Available: <strong>{Number(row.available_qty)}</strong> | Reserved: {Number(row.reserved_qty)}</span>
                   <button
                     className="vk-btn-grad"
                     style={{ padding: '6px 12px' }}
-                    onClick={async () => {
-                      await api('/api/v1/admin/inventory/adjust', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ inventoryId: row.id, quantityDelta: 10, reason: 'Admin restock +10' }),
-                      });
-                      await loadDashboardData();
-                    }}
+                    disabled={Boolean(actionBusy)}
+                    onClick={() =>
+                      void runAdminTask(`Restocking ${String(row.sku)}...`, async () => {
+                        await api('/api/v1/admin/inventory/adjust', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ inventoryId: row.id, quantityDelta: 10, reason: 'Admin restock +10' }),
+                        });
+                        setNotice(`Restocked ${String(row.sku)} (+10).`);
+                        await loadDashboardData();
+                      })
+                    }
                   >
                     +10 Stock
                   </button>
@@ -408,27 +479,31 @@ export function App() {
           <div style={cardStyle}>
             <h2>All Orders ({orders.length})</h2>
             {orders.map((o) => (
-              <div key={String(o.id)} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 0', borderBottom: '1px solid #e2e8f0', flexWrap: 'wrap', gap: 8 }}>
+              <div key={String(o.id)} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 0', borderBottom: '1px solid var(--border-color)', flexWrap: 'wrap', gap: 8 }}>
                 <div>
                   <strong>{String(o.order_number)}</strong> — {String(o.customer_name)} ({formatINR(Number(o.total_paise))})
-                  <div style={{ fontSize: 12, color: '#64748b' }}>{formatIST(String(o.created_at))}</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{formatIST(String(o.created_at))}</div>
                 </div>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <StatusBadge status={String(o.payment_channel || o.payment_method).toUpperCase()} />
                   <StatusBadge status={String(o.payment_status)} />
+                  <StatusBadge status={`Admin: ${String(o.admin_verified_status || 'PENDING')}`} />
+                  <StatusBadge status={`Seller: ${String(o.seller_acceptance_status || 'AWAITING_ADMIN')}`} />
                   <StatusBadge status={String(o.order_status)} />
                   <select
                     value={String(o.order_status)}
-                    onChange={async (e) => {
-                      try {
+                    disabled={Boolean(actionBusy)}
+                    onChange={(e) => {
+                      const nextStatus = e.target.value;
+                      void runAdminTask(`Updating ${String(o.order_number)} status...`, async () => {
                         await api(`/api/v1/admin/orders/${o.id}/status`, {
                           method: 'PATCH',
                           headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ status: e.target.value }),
+                          body: JSON.stringify({ status: nextStatus }),
                         });
+                        setNotice(`Order ${String(o.order_number)} updated to ${nextStatus}.`);
                         await loadDashboardData();
-                      } catch (err) {
-                        setError(err instanceof Error ? err.message : 'Status update failed');
-                      }
+                      });
                     }}
                   >
                     {['PAYMENT_PENDING', 'CONFIRMED', 'PACKED', 'SHIPPED', 'DELIVERED', 'CANCELLED'].map((s) => (
@@ -446,21 +521,25 @@ export function App() {
             <div style={cardStyle}>
               <h3>Register Cloudflare Account</h3>
               <form
-                onSubmit={async (e) => {
+                onSubmit={(e) => {
                   e.preventDefault();
-                  const fd = new FormData(e.currentTarget);
-                  await api('/api/v1/admin/storage/accounts', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      accountName: fd.get('accountName'),
-                      cloudflareAccountId: fd.get('cloudflareAccountId'),
-                      credentialRef: fd.get('credentialRef'),
-                      priority: Number(fd.get('priority') || 100),
-                    }),
+                  const formEl = e.currentTarget;
+                  const fd = new FormData(formEl);
+                  void runAdminTask('Registering Cloudflare Account...', async () => {
+                    await api('/api/v1/admin/storage/accounts', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        accountName: fd.get('accountName'),
+                        cloudflareAccountId: fd.get('cloudflareAccountId'),
+                        credentialRef: fd.get('credentialRef'),
+                        priority: Number(fd.get('priority') || 100),
+                      }),
+                    });
+                    setNotice('Cloudflare account added to Resource Registry.');
+                    formEl.reset();
+                    await loadDashboardData();
                   });
-                  setNotice('Cloudflare account added to Resource Registry.');
-                  await loadDashboardData();
                 }}
                 style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
               >
@@ -468,30 +547,34 @@ export function App() {
                 <input name="cloudflareAccountId" placeholder="Cloudflare Account ID" required />
                 <input name="credentialRef" placeholder="Credential Ref (e.g. acc_1)" required />
                 <input name="priority" type="number" defaultValue="100" />
-                <button type="submit" className="vk-btn-grad">Add Account</button>
+                <button type="submit" className="vk-btn-grad" disabled={Boolean(actionBusy)}>Add Account</button>
               </form>
             </div>
 
             <div style={cardStyle}>
               <h3>Register R2 Bucket</h3>
               <form
-                onSubmit={async (e) => {
+                onSubmit={(e) => {
                   e.preventDefault();
-                  const fd = new FormData(e.currentTarget);
-                  await api('/api/v1/admin/storage/buckets', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      accountUuid: fd.get('accountUuid'),
-                      bucketName: fd.get('bucketName'),
-                      endpointUrl: fd.get('endpointUrl'),
-                      credentialRef: fd.get('credentialRef'),
-                      maxCapacityBytes: Number(fd.get('maxMb')) * 1024 * 1024,
-                      priority: Number(fd.get('priority') || 1),
-                    }),
+                  const formEl = e.currentTarget;
+                  const fd = new FormData(formEl);
+                  void runAdminTask('Registering R2 Bucket...', async () => {
+                    await api('/api/v1/admin/storage/buckets', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        accountUuid: fd.get('accountUuid'),
+                        bucketName: fd.get('bucketName'),
+                        endpointUrl: fd.get('endpointUrl'),
+                        credentialRef: fd.get('credentialRef'),
+                        maxCapacityBytes: Number(fd.get('maxMb')) * 1024 * 1024,
+                        priority: Number(fd.get('priority') || 1),
+                      }),
+                    });
+                    setNotice('R2 bucket registered!');
+                    formEl.reset();
+                    await loadDashboardData();
                   });
-                  setNotice('R2 bucket registered!');
-                  await loadDashboardData();
                 }}
                 style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
               >
@@ -503,42 +586,48 @@ export function App() {
                 <input name="credentialRef" placeholder="Credential Ref" required />
                 <input name="maxMb" type="number" defaultValue="1024" placeholder="Max MB" required />
                 <input name="priority" type="number" defaultValue="1" />
-                <button type="submit" className="vk-btn-grad">Add Bucket</button>
+                <button type="submit" className="vk-btn-grad" disabled={Boolean(actionBusy)}>Add Bucket</button>
               </form>
             </div>
 
             <div style={cardStyle}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                 <h3>Registered Buckets ({registry.buckets.length})</h3>
                 <button
-                  onClick={async () => {
-                    const r = await api<{ released: number }>('/api/v1/admin/storage/reservations/cleanup', { method: 'POST' });
-                    setNotice(`Released ${r.released} expired reservations.`);
-                    await loadDashboardData();
-                  }}
+                  disabled={Boolean(actionBusy)}
+                  onClick={() =>
+                    void runAdminTask('Cleaning Up Expired Reservations...', async () => {
+                      const r = await api<{ released: number }>('/api/v1/admin/storage/reservations/cleanup', { method: 'POST' });
+                      setNotice(`Released ${r.released} expired reservations.`);
+                      await loadDashboardData();
+                    })
+                  }
                 >
                   Cleanup Expired Reservations
                 </button>
               </div>
               {registry.buckets.map((b) => (
-                <div key={String(b.id)} style={{ padding: '10px 0', borderBottom: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <div key={String(b.id)} style={{ padding: '10px 0', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                   <div>
                     <strong>{String(b.bucket_name)}</strong> ({String(b.account_name)}) • Priority {Number(b.priority)}
-                    <div style={{ fontSize: 12.5, color: '#64748b' }}>
+                    <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
                       Used: {(Number(b.used_bytes) / 1048576).toFixed(2)} MB | Reserved: {(Number(b.reserved_bytes) / 1048576).toFixed(2)} MB | Max: {(Number(b.max_capacity_bytes) / 1048576).toFixed(0)} MB
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <StatusBadge status={String(b.health_status)} />
                     <button
-                      onClick={async () => {
-                        await api(`/api/v1/admin/storage/buckets/${b.id}`, {
-                          method: 'PATCH',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ isEnabled: !b.is_enabled }),
-                        });
-                        await loadDashboardData();
-                      }}
+                      disabled={Boolean(actionBusy)}
+                      onClick={() =>
+                        void runAdminTask(`Updating Bucket ${String(b.bucket_name)}...`, async () => {
+                          await api(`/api/v1/admin/storage/buckets/${b.id}`, {
+                            method: 'PATCH',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ isEnabled: !b.is_enabled }),
+                          });
+                          await loadDashboardData();
+                        })
+                      }
                     >
                       {b.is_enabled ? 'Disable' : 'Enable'}
                     </button>
@@ -550,39 +639,115 @@ export function App() {
         )}
 
         {tab === 'payments' && (
-          <div style={cardStyle}>
-            <h2>Direct UPI Merchant Configuration</h2>
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                const fd = new FormData(e.currentTarget);
-                await api('/api/v1/admin/payment-configs/upi', {
-                  method: 'PUT',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    upiId: fd.get('upiId'),
-                    merchantName: fd.get('merchantName'),
-                    storeName: 'VKSHOP',
-                    instructions: String(fd.get('instructions')),
-                    expiryMinutes: Number(fd.get('expiryMinutes')),
-                    minAmountPaise: Number(fd.get('minInr')) * 100,
-                    maxAmountPaise: Number(fd.get('maxInr')) * 100,
-                    manualVerificationEnabled: true,
-                  }),
-                });
-                setNotice('UPI merchant settings saved!');
-              }}
-            >
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <input name="upiId" placeholder="merchant@upi" defaultValue="vkshop@upi" required />
-                <input name="merchantName" placeholder="Merchant Name" defaultValue="VKSHOP INDIA" required />
-                <input name="expiryMinutes" type="number" defaultValue="20" required />
-                <input name="minInr" type="number" defaultValue="10" required />
-                <input name="maxInr" type="number" defaultValue="100000" required />
+          <div>
+            <div style={cardStyle}>
+              <h2 style={{ marginTop: 0 }}>Checkout Payment Options (Live ON / OFF Controls)</h2>
+              <p style={{ color: '#64748b', fontSize: 13.5, marginTop: 0 }}>
+                Enable or disable customer checkout payment methods at any time. Changes take effect immediately on the storefront checkout.
+              </p>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
+                {(
+                  [
+                    ['enableUpi', '1. UPI UTR QR Payment', paymentConfigs?.checkoutOptions?.enableUpi ?? true],
+                    ['enableCod', '2. Cash on Delivery (COD)', paymentConfigs?.checkoutOptions?.enableCod ?? true],
+                    ['enableRazorpay', 'Razorpay Gateway', paymentConfigs?.checkoutOptions?.enableRazorpay ?? true],
+                    ['enableCashfree', 'Cashfree Gateway', paymentConfigs?.checkoutOptions?.enableCashfree ?? true],
+                  ] as Array<['enableUpi' | 'enableCod' | 'enableRazorpay' | 'enableCashfree', string, boolean]>
+                ).map(([key, label, isOn]) => (
+                  <div
+                    key={key}
+                    style={{
+                      padding: 14,
+                      borderRadius: 12,
+                      border: '1px solid #cbd5e1',
+                      background: isOn ? '#f0fdf4' : '#fef2f2',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                    }}
+                  >
+                    <div>
+                      <strong style={{ display: 'block', color: '#0f172a' }}>{label}</strong>
+                      <StatusBadge status={isOn ? 'ACTIVE' : 'OFFLINE'} />
+                    </div>
+                    <button
+                      type="button"
+                      className={isOn ? 'vk-btn-solar' : 'vk-btn-grad'}
+                      disabled={Boolean(actionBusy)}
+                      onClick={() =>
+                        void runAdminTask(`Updating ${label}...`, async () => {
+                          await api('/api/v1/admin/checkout-options', {
+                            method: 'PUT',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ [key]: !isOn }),
+                          });
+                          setNotice(`${label} turned ${!isOn ? 'ON' : 'OFF'}!`);
+                          await loadDashboardData();
+                        })
+                      }
+                    >
+                      {isOn ? 'Turn OFF' : 'Turn ON'}
+                    </button>
+                  </div>
+                ))}
               </div>
-              <textarea name="instructions" defaultValue="Scan QR with any UPI app and submit your 12-digit UTR for verification." style={{ width: '100%', marginTop: 10, padding: 8 }} />
-              <button type="submit" className="vk-btn-grad" style={{ marginTop: 10 }}>Save UPI Config</button>
-            </form>
+            </div>
+
+            <div style={cardStyle}>
+              <h2 style={{ marginTop: 0 }}>Admin Live UPI ID &amp; Merchant Configuration</h2>
+              <p style={{ color: '#0369a1', background: '#e0f2fe', padding: '10px 12px', borderRadius: 8, fontSize: 13 }}>
+                All customers across VKSHOP (including Seller products) pay directly to this live Admin UPI ID: <strong><code>{upiDraft.upiId}</code></strong>
+              </p>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void runAdminTask('Saving Live Admin UPI Configuration...', async () => {
+                    await api('/api/v1/admin/payment-configs/upi', {
+                      method: 'PUT',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        upiId: upiDraft.upiId.trim(),
+                        merchantName: upiDraft.merchantName.trim(),
+                        storeName: 'VKSHOP',
+                        instructions: upiDraft.instructions.trim(),
+                        expiryMinutes: Number(upiDraft.expiryMinutes),
+                        minAmountPaise: Math.max(100, Number(upiDraft.minInr) * 100),
+                        maxAmountPaise: Math.max(1000, Number(upiDraft.maxInr) * 100),
+                        manualVerificationEnabled: true,
+                      }),
+                    });
+                    setNotice(`Live Admin UPI ID updated to ${upiDraft.upiId}!`);
+                    await loadDashboardData();
+                  });
+                }}
+              >
+              <div className="vk-grid-2">
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 700 }}>Admin Live UPI ID *</label>
+                    <input value={upiDraft.upiId} onChange={(e) => setUpiDraft((p) => ({ ...p, upiId: e.target.value }))} placeholder="merchant@upi" required style={{ width: '100%', padding: 8 }} />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 700 }}>Merchant Display Name *</label>
+                    <input value={upiDraft.merchantName} onChange={(e) => setUpiDraft((p) => ({ ...p, merchantName: e.target.value }))} placeholder="Merchant Name" required style={{ width: '100%', padding: 8 }} />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 700 }}>QR Expiry (Minutes)</label>
+                    <input type="number" value={upiDraft.expiryMinutes} onChange={(e) => setUpiDraft((p) => ({ ...p, expiryMinutes: e.target.value }))} required style={{ width: '100%', padding: 8 }} />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 700 }}>Min Order (₹)</label>
+                    <input type="number" value={upiDraft.minInr} onChange={(e) => setUpiDraft((p) => ({ ...p, minInr: e.target.value }))} required style={{ width: '100%', padding: 8 }} />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 700 }}>Max Order (₹)</label>
+                    <input type="number" value={upiDraft.maxInr} onChange={(e) => setUpiDraft((p) => ({ ...p, maxInr: e.target.value }))} required style={{ width: '100%', padding: 8 }} />
+                  </div>
+                </div>
+                <textarea value={upiDraft.instructions} onChange={(e) => setUpiDraft((p) => ({ ...p, instructions: e.target.value }))} style={{ width: '100%', marginTop: 10, padding: 8 }} />
+                <button type="submit" className="vk-btn-grad" style={{ marginTop: 10 }}>Save Live UPI ID &amp; Settings</button>
+              </form>
+            </div>
           </div>
         )}
 
@@ -598,11 +763,14 @@ export function App() {
                 </div>
                 <button
                   className="vk-btn-solar"
-                  onClick={async () => {
-                    const res = await api<{ productCount: number }>('/api/v1/admin/catalog/sync-r2', { method: 'POST' });
-                    setNotice(`Rebuilt R2 Catalog JSON snapshot (${res.productCount} products).`);
-                    await loadDashboardData();
-                  }}
+                  disabled={Boolean(actionBusy)}
+                  onClick={() =>
+                    void runAdminTask('Rebuilding R2 Catalog JSON...', async () => {
+                      const res = await api<{ productCount: number }>('/api/v1/admin/catalog/sync-r2', { method: 'POST' });
+                      setNotice(`Rebuilt R2 Catalog JSON snapshot (${res.productCount} products).`);
+                      await loadDashboardData();
+                    })
+                  }
                 >
                   Rebuild R2 Catalog JSON
                 </button>
@@ -633,34 +801,41 @@ export function App() {
         {tab === 'security' && (
           <div>
             <div style={cardStyle}>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
                 <h3>Staff &amp; Payment Verifier Accounts ({staff.length})</h3>
                 <button
                   className="vk-btn-solar"
-                  onClick={async () => {
-                    const res = await api<{ otpauthUri: string; secret: string }>('/api/v1/auth/staff/mfa/setup', { method: 'POST' });
-                    setNotice(`MFA Enabled! Secret: ${res.secret}`);
-                  }}
+                  disabled={Boolean(actionBusy)}
+                  onClick={() =>
+                    void runAdminTask('Enabling MFA on Account...', async () => {
+                      const res = await api<{ otpauthUri: string; secret: string }>('/api/v1/auth/staff/mfa/setup', { method: 'POST' });
+                      setNotice(`MFA Enabled! Secret: ${res.secret}`);
+                    })
+                  }
                 >
                   Enable MFA on My Account
                 </button>
               </div>
               <form
-                onSubmit={async (e) => {
+                onSubmit={(e) => {
                   e.preventDefault();
-                  const fd = new FormData(e.currentTarget);
-                  await api('/api/v1/admin/staff', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      name: fd.get('name'),
-                      email: fd.get('email'),
-                      password: fd.get('password'),
-                      roleCode: fd.get('roleCode'),
-                    }),
+                  const formEl = e.currentTarget;
+                  const fd = new FormData(formEl);
+                  void runAdminTask('Creating Staff Account...', async () => {
+                    await api('/api/v1/admin/staff', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        name: fd.get('name'),
+                        email: fd.get('email'),
+                        password: fd.get('password'),
+                        roleCode: fd.get('roleCode'),
+                      }),
+                    });
+                    setNotice('Staff account created.');
+                    formEl.reset();
+                    await loadDashboardData();
                   });
-                  setNotice('Staff account created.');
-                  await loadDashboardData();
                 }}
                 style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}
               >
@@ -672,10 +847,10 @@ export function App() {
                   <option value="admin">Admin</option>
                   <option value="super_admin">Super Admin</option>
                 </select>
-                <button type="submit" className="vk-btn-grad">Create Staff</button>
+                <button type="submit" className="vk-btn-grad" disabled={Boolean(actionBusy)}>Create Staff</button>
               </form>
               {staff.map((s) => (
-                <div key={String(s.id)} style={{ padding: '6px 0', borderBottom: '1px solid #e2e8f0' }}>
+                <div key={String(s.id)} style={{ padding: '6px 0', borderBottom: '1px solid var(--border-color)' }}>
                   <strong>{String(s.name)}</strong> ({String(s.email)}) — <StatusBadge status={String(s.role_code)} />
                 </div>
               ))}
@@ -686,11 +861,14 @@ export function App() {
                 <h3>Database Backups ({backups.length})</h3>
                 <button
                   className="vk-btn-grad"
-                  onClick={async () => {
-                    const b = await api<{ backupId: string; checksumSha256: string }>('/api/v1/admin/backups/export', { method: 'POST' });
-                    setNotice(`Catalog backup ${b.backupId} exported (SHA-256: ${b.checksumSha256.slice(0, 12)}...)`);
-                    await loadDashboardData();
-                  }}
+                  disabled={Boolean(actionBusy)}
+                  onClick={() =>
+                    void runAdminTask('Exporting Catalog Backup...', async () => {
+                      const b = await api<{ backupId: string; checksumSha256: string }>('/api/v1/admin/backups/export', { method: 'POST' });
+                      setNotice(`Catalog backup ${b.backupId} exported (SHA-256: ${b.checksumSha256.slice(0, 12)}...)`);
+                      await loadDashboardData();
+                    })
+                  }
                 >
                   Export Catalog Backup
                 </button>
@@ -705,7 +883,7 @@ export function App() {
             <div style={cardStyle}>
               <h3>Immutable Security &amp; Audit Logs ({logs.length})</h3>
               {logs.slice(0, 20).map((l) => (
-                <div key={String(l.id)} style={{ fontSize: 12.5, padding: '5px 0', borderBottom: '1px solid #f1f5f9' }}>
+                <div key={String(l.id)} style={{ fontSize: 12.5, padding: '5px 0', borderBottom: '1px solid var(--border-color)' }}>
                   <strong>{String(l.action)}</strong> by {String(l.actor_role)} ({String(l.actor_id)}) • {formatIST(String(l.created_at))}
                 </div>
               ))}

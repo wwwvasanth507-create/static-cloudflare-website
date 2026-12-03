@@ -81,28 +81,36 @@ export async function releaseInventoryReservation(params: {
   orderId: string;
 }): Promise<void> {
   const rows = await params.db
-    .prepare(`SELECT id, inventory_id, quantity FROM stock_reservations WHERE order_id = ? AND status = 'RESERVED'`)
+    .prepare(
+      `SELECT id, inventory_id, quantity, status FROM stock_reservations
+       WHERE order_id = ? AND status IN ('RESERVED', 'COMMITTED')`
+    )
     .bind(params.orderId)
-    .all<{ id: string; inventory_id: string; quantity: number }>();
+    .all<{ id: string; inventory_id: string; quantity: number; status: 'RESERVED' | 'COMMITTED' }>();
 
   for (const row of rows.results ?? []) {
+    const isReserved = row.status === 'RESERVED';
     await params.db.batch([
       params.db
-        .prepare(`UPDATE stock_reservations SET status = 'RELEASED' WHERE id = ? AND status = 'RESERVED'`)
+        .prepare(`UPDATE stock_reservations SET status = 'RELEASED' WHERE id = ? AND status IN ('RESERVED', 'COMMITTED')`)
         .bind(row.id),
       params.db
         .prepare(
-          `UPDATE inventory
-           SET available_qty = available_qty + ?, reserved_qty = MAX(0, reserved_qty - ?)
-           WHERE id = ?`
+          isReserved
+            ? `UPDATE inventory
+               SET available_qty = available_qty + ?, reserved_qty = MAX(0, reserved_qty - ?)
+               WHERE id = ?`
+            : `UPDATE inventory
+               SET available_qty = available_qty + ?
+               WHERE id = ?`
         )
-        .bind(row.quantity, row.quantity, row.inventory_id),
+        .bind(...(isReserved ? [row.quantity, row.quantity, row.inventory_id] : [row.quantity, row.inventory_id])),
       params.db
         .prepare(
           `INSERT INTO stock_movements (id, inventory_id, movement_type, quantity_delta, reference_type, reference_id)
-           VALUES (?, ?, 'RELEASE', ?, 'order', ?)`
+           VALUES (?, ?, ?, ?, 'order', ?)`
         )
-        .bind(`smov_${crypto.randomUUID()}`, row.inventory_id, row.quantity, params.orderId),
+        .bind(`smov_${crypto.randomUUID()}`, row.inventory_id, isReserved ? 'RELEASE' : 'RETURN', row.quantity, params.orderId),
     ]);
   }
 }

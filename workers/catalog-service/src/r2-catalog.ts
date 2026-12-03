@@ -40,6 +40,7 @@ export interface R2CatalogProduct {
   availableStock: number;
   media: Array<{
     id: string;
+    storage_object_id: string;
     bucket_id: string;
     object_key: string;
     media_type: string;
@@ -81,7 +82,7 @@ export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2Catalog
        WHERE p.is_active = 1`
     ).all<R2CatalogProduct>(),
     env.DB_CATALOG.prepare(
-      'SELECT id, product_id, bucket_id, object_key, media_type, mime_type, hls_manifest_key, is_primary FROM product_media ORDER BY is_primary DESC, sort_order ASC'
+      'SELECT id, product_id, storage_object_id, bucket_id, object_key, media_type, mime_type, hls_manifest_key, is_primary FROM product_media ORDER BY is_primary DESC, sort_order ASC'
     ).all<R2CatalogProduct['media'][number] & { product_id: string }>(),
     env.DB_CATALOG.prepare('SELECT * FROM product_variants WHERE is_active = 1').all<Record<string, unknown> & { product_id: string }>(),
     env.DB_CATALOG.prepare('SELECT product_id, attr_key, attr_value FROM product_attributes').all<{
@@ -99,6 +100,7 @@ export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2Catalog
     const arr = mediaMap.get(m.product_id) ?? [];
     arr.push({
       id: m.id,
+      storage_object_id: m.storage_object_id,
       bucket_id: m.bucket_id,
       object_key: m.object_key,
       media_type: m.media_type,
@@ -137,7 +139,7 @@ export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2Catalog
   }));
 
   const snapshot: R2CatalogSnapshot = {
-    version: 2,
+    version: 3,
     generatedAt: new Date().toISOString(),
     source: 'r2_json_snapshot',
     categories: catRes.results ?? [],
@@ -205,7 +207,7 @@ export async function loadCatalogSnapshot(env: VkshopEnv): Promise<{
     recordMetric(env, 'r2ClassB', 1);
     if (r2Obj) {
       const snapshot = JSON.parse(await r2Obj.text()) as R2CatalogSnapshot;
-      if ((snapshot.version ?? 1) >= 2) {
+      if ((snapshot.version ?? 1) >= 3) {
         ISOLATE_SNAPSHOT_CACHE.set(rawCatalogDb, { snapshot, cachedAt: Date.now() });
         recordMetric(env, 'r2CatalogHit', 1);
         return { snapshot, servedFrom: 'r2_json' };

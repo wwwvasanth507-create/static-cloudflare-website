@@ -43,6 +43,24 @@ export interface CredentialResolver {
   (credentialRef: string): S3Credentials | null;
 }
 
+export function normalizeMimeType(claimedMime: string, bytes?: Uint8Array): string {
+  const lower = (claimedMime || '').trim().toLowerCase();
+  if (lower === 'image/jpg' || lower === 'image/pjpeg') return 'image/jpeg';
+  if (lower && MIME_TO_EXT[lower]) return lower;
+  if (bytes && bytes.byteLength >= 12) {
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
+    if (
+      String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) === 'RIFF' &&
+      String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]) === 'WEBP'
+    ) {
+      return 'image/webp';
+    }
+  }
+  return lower;
+}
+
 const MIME_TO_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
@@ -324,7 +342,8 @@ export class R2StorageRouter {
     bytes: Uint8Array;
     hlsManifestKey?: string;
   }): Promise<{ objectId: string; bucketId: string; objectKey: string; checksumSha256: string; sizeBytes: number }> {
-    if (!validateMagicBytes(params.bytes, params.mimeType)) {
+    const mimeType = normalizeMimeType(params.mimeType, params.bytes);
+    if (!validateMagicBytes(params.bytes, mimeType)) {
       throw new AppError(
         `File binary signature does not match claimed MIME type "${params.mimeType}".`,
         400,
@@ -342,7 +361,7 @@ export class R2StorageRouter {
         category: params.category,
         entityType: params.entityType,
         entityId: params.entityId,
-        mimeType: params.mimeType,
+        mimeType,
         sizeBytes: params.bytes.byteLength,
         checksumSha256,
       });
@@ -360,7 +379,7 @@ export class R2StorageRouter {
             method: 'PUT',
             url: this.bucketObjectUrl(bucket, reservation.objectKey),
             body: params.bytes,
-            contentType: params.mimeType,
+            contentType: mimeType,
             credentials: creds,
           });
           const buf = params.bytes.buffer.slice(
@@ -377,7 +396,7 @@ export class R2StorageRouter {
           }
         } else if (this.primaryBinding && bucket.priority === 1) {
           await this.primaryBinding.put(reservation.objectKey, params.bytes, {
-            httpMetadata: { contentType: params.mimeType },
+            httpMetadata: { contentType: mimeType },
           });
         } else {
           throw new Error(`No credentials or R2 binding available for bucket ${bucket.id}`);

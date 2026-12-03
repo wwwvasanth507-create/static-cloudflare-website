@@ -5,6 +5,14 @@ import { syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
 import { resolveSessionSecret } from '../../gateway/src/session-secret.ts';
+import { releaseInventoryReservation } from '../../inventory-service/src/index.ts';
+import {
+  buildOrderInvoiceHtml,
+  buildOrderInvoicePdf,
+  creditSellerForOrder,
+  reconcileSellerCredits,
+  reverseSellerCreditForOrder,
+} from '../../order-service/src/order-helpers.ts';
 import { createStorageRouter } from '../../storage-service/src/index.ts';
 
 function slugify(text: string): string {
@@ -246,41 +254,125 @@ export function createSellerRoutes() {
     return { session, store };
   };
 
+  // Helper for Seller OR Seller's Payment Verifier (Stage-2 order acceptance, details & invoices)
+  const requireStoreOrderActor = async (c: { get: (k: 'session') => GatewayVariables['session']; env: VkshopEnv }) => {
+    const session = c.get('session');
+    if (
+      !session ||
+      !['seller', 'verifier', 'admin', 'super_admin'].includes(session.role)
+    ) {
+      throw new AppError('Seller or Store Verifier authentication required.', 403, 'FORBIDDEN');
+    }
+    const storeId =
+      session.storeId ||
+      (session.role === 'seller' ? session.sub : 'store-vkshop-official');
+    const store = await c.env.DB_CONTROL.prepare('SELECT * FROM store_profiles WHERE id = ?')
+      .bind(storeId)
+      .first<Record<string, unknown>>();
+    if (!store) throw new AppError('Store profile not found.', 404, 'STORE_NOT_FOUND');
+    return { session, store };
+  };
+
   // Seller Dashboard Overview + Store Performance + Weekly Chart
   app.get('/seller/dashboard', async (c) => {
-    const { store } = await requireApprovedSeller(c);
-    const storeId = String(store.id);
+    const { store: initialStore } = await requireApprovedSeller(c);
+    const storeId = String(initialStore.id);
     const weekOffset = Math.max(0, Number(c.req.query('weekOffset') || 0));
 
-    const [productsRes, ordersRes, returnsRes, reviewsRes, questionsRes, noticesRes, verifiersRes, commRes, reportsRes] =
-      await Promise.all([
-        c.env.DB_CATALOG.prepare('SELECT * FROM products WHERE seller_id = ? ORDER BY created_at DESC').bind(storeId).all(),
-        c.env.DB_ORDERS.prepare('SELECT * FROM orders WHERE seller_id = ? ORDER BY created_at DESC LIMIT 100').bind(storeId).all(),
-        c.env.DB_ORDERS.prepare('SELECT * FROM return_requests WHERE seller_id = ? ORDER BY created_at DESC').bind(storeId).all(),
-        c.env.DB_CATALOG.prepare(
-          `SELECT r.*, p.title_en AS product_title FROM product_reviews r
-           JOIN products p ON p.id = r.product_id WHERE p.seller_id = ? ORDER BY r.created_at DESC LIMIT 50`
-        ).bind(storeId).all(),
-        c.env.DB_CATALOG.prepare(
-          `SELECT q.*, p.title_en AS product_title FROM product_questions q
-           JOIN products p ON p.id = q.product_id WHERE p.seller_id = ? ORDER BY q.created_at DESC LIMIT 50`
-        ).bind(storeId).all(),
-        c.env.DB_CONTROL.prepare(
-          'SELECT * FROM seller_notices WHERE seller_id IS NULL OR seller_id = ? ORDER BY created_at DESC LIMIT 20'
-        ).bind(storeId).all(),
-        c.env.DB_CONTROL.prepare(
-          'SELECT id, username, email, name, is_suspended, is_active, created_at FROM seller_verifiers WHERE store_id = ? ORDER BY created_at DESC'
-        ).bind(storeId).all(),
-        c.env.DB_CONTROL.prepare(
-          'SELECT * FROM commission_payments WHERE store_id = ? ORDER BY created_at DESC LIMIT 30'
-        ).bind(storeId).all(),
-        c.env.DB_CONTROL.prepare(
-          'SELECT * FROM commission_reports WHERE store_id = ? ORDER BY created_at DESC LIMIT 30'
-        ).bind(storeId).all(),
-      ]);
+    // Reconcile any uncredited PAID orders before reading store balance & lifetime sales
+    await reconcileSellerCredits(c.env, storeId);
+    const store =
+      (await c.env.DB_CONTROL.prepare('SELECT * FROM store_profiles WHERE id = ?')
+        .bind(storeId)
+        .first<Record<string, unknown>>()) ?? initialStore;
+
+    const [
+      productsRes,
+      mediaRes,
+      ordersRes,
+      awaitingAdminRow,
+      returnsRes,
+      reviewsRes,
+      questionsRes,
+      noticesRes,
+      verifiersRes,
+      commRes,
+      reportsRes,
+    ] = await Promise.all([
+      c.env.DB_CATALOG.prepare('SELECT * FROM products WHERE seller_id = ? AND is_active = 1 ORDER BY created_at DESC').bind(storeId).all(),
+      c.env.DB_CATALOG.prepare(
+        `SELECT pm.id, pm.product_id, pm.storage_object_id, pm.bucket_id, pm.object_key, pm.mime_type, pm.is_primary
+         FROM product_media pm JOIN products p ON p.id = pm.product_id
+         WHERE p.seller_id = ? ORDER BY pm.is_primary DESC, pm.sort_order ASC`
+      ).bind(storeId).all<{
+        id: string;
+        product_id: string;
+        storage_object_id: string;
+        bucket_id: string;
+        object_key: string;
+        mime_type: string;
+        is_primary: number;
+      }>(),
+      c.env.DB_ORDERS.prepare(
+        `SELECT DISTINCT o.*
+         FROM orders o
+         LEFT JOIN order_items oi ON oi.order_id = o.id
+         WHERE (o.seller_id = ? OR oi.seller_id = ?)
+           AND o.admin_verified_status = 'APPROVED'
+         ORDER BY o.created_at DESC LIMIT 100`
+      ).bind(storeId, storeId).all<Record<string, unknown>>(),
+      c.env.DB_ORDERS.prepare(
+        `SELECT COUNT(DISTINCT o.id) AS cnt
+         FROM orders o
+         LEFT JOIN order_items oi ON oi.order_id = o.id
+         WHERE (o.seller_id = ? OR oi.seller_id = ?)
+           AND o.admin_verified_status = 'PENDING'`
+      ).bind(storeId, storeId).first<{ cnt: number }>(),
+      c.env.DB_ORDERS.prepare('SELECT * FROM return_requests WHERE seller_id = ? ORDER BY created_at DESC').bind(storeId).all(),
+      c.env.DB_CATALOG.prepare(
+        `SELECT r.*, p.title_en AS product_title FROM product_reviews r
+         JOIN products p ON p.id = r.product_id WHERE p.seller_id = ? ORDER BY r.created_at DESC LIMIT 50`
+      ).bind(storeId).all(),
+      c.env.DB_CATALOG.prepare(
+        `SELECT q.*, p.title_en AS product_title FROM product_questions q
+         JOIN products p ON p.id = q.product_id WHERE p.seller_id = ? ORDER BY q.created_at DESC LIMIT 50`
+      ).bind(storeId).all(),
+      c.env.DB_CONTROL.prepare(
+        'SELECT * FROM seller_notices WHERE seller_id IS NULL OR seller_id = ? ORDER BY created_at DESC LIMIT 20'
+      ).bind(storeId).all(),
+      c.env.DB_CONTROL.prepare(
+        'SELECT id, username, email, name, is_suspended, is_active, created_at FROM seller_verifiers WHERE store_id = ? ORDER BY created_at DESC'
+      ).bind(storeId).all(),
+      c.env.DB_CONTROL.prepare(
+        'SELECT * FROM commission_payments WHERE store_id = ? ORDER BY created_at DESC LIMIT 30'
+      ).bind(storeId).all(),
+      c.env.DB_CONTROL.prepare(
+        'SELECT * FROM commission_reports WHERE store_id = ? ORDER BY created_at DESC LIMIT 30'
+      ).bind(storeId).all(),
+    ]);
 
     const products = productsRes.results ?? [];
     const orders = ordersRes.results ?? [];
+
+    // Attach order items & UTR reference to live orders
+    for (const o of orders) {
+      const [oiRes, pvRow] = await Promise.all([
+        c.env.DB_ORDERS.prepare('SELECT * FROM order_items WHERE order_id = ?').bind(String(o.id)).all(),
+        c.env.DB_ORDERS.prepare('SELECT utr_number, verifier_name, verified_at FROM payment_verifications WHERE order_id = ?')
+          .bind(String(o.id))
+          .first<{ utr_number: string; verifier_name: string | null; verified_at: string | null }>(),
+      ]);
+      o.items = oiRes.results ?? [];
+      o.utr_number = pvRow?.utr_number ?? null;
+      o.admin_verifier_name = pvRow?.verifier_name ?? null;
+    }
+
+    const mediaMap = new Map<string, Array<Record<string, unknown>>>();
+    for (const m of mediaRes.results ?? []) {
+      const arr = mediaMap.get(m.product_id) ?? [];
+      arr.push(m);
+      mediaMap.set(m.product_id, arr);
+    }
 
     // Stock levels from DB_INVENTORY
     const invRes = await c.env.DB_INVENTORY.prepare(
@@ -290,6 +382,7 @@ export function createSellerRoutes() {
     const productsWithStock = products.map((p) => ({
       ...p,
       availableStock: stockMap.get(String(p.id)) ?? 0,
+      media: mediaMap.get(String(p.id)) ?? [],
     }));
 
     const commissionDuePaise = calculateCommissionDuePaise({
@@ -307,7 +400,7 @@ export function createSellerRoutes() {
     const weeklySalesPaise = [0, 0, 0, 0, 0, 0, 0];
     for (const o of orders) {
       const st = String(o.order_status || '');
-      if (['CANCELLED', 'REFUNDED'].includes(st)) continue;
+      if (['CANCELLED', 'REFUNDED'].includes(st) || o.seller_acceptance_status === 'DECLINED') continue;
       const dt = new Date(String(o.created_at));
       const diffDays = Math.floor((dt.getTime() - startOfWeek.getTime()) / 86400000);
       if (diffDays >= 0 && diffDays < 7) {
@@ -329,6 +422,8 @@ export function createSellerRoutes() {
             totalSalesPaise: Number(store.total_sales_paise ?? 0),
             balancePaise: Number(store.balance_paise ?? 0),
             ordersCount: orders.length,
+            pendingAcceptanceCount: orders.filter((o) => o.seller_acceptance_status === 'PENDING').length,
+            awaitingAdminVerificationCount: awaitingAdminRow?.cnt ?? 0,
             totalViews: products.reduce((s, p) => s + Number(p.views_count ?? 0), 0),
             totalClicks: products.reduce((s, p) => s + Number(p.clicks_count ?? 0), 0),
             commissionDuePaise,
@@ -489,21 +584,203 @@ export function createSellerRoutes() {
     return c.json(okEnvelope({ id, slug, sku }, c.get('requestId')), 201);
   });
 
+  const handleSellerProductUpdate = async (c: {
+    get: (k: 'session' | 'requestId') => unknown;
+    env: VkshopEnv;
+    req: { param: (k: string) => string; json: () => Promise<unknown> };
+    json: (data: unknown, status?: number) => Response;
+  }) => {
+    const { store } = await requireApprovedSeller(c as Parameters<typeof requireApprovedSeller>[0]);
+    const prodId = c.req.param('id');
+    const prod = await c.env.DB_CATALOG.prepare('SELECT * FROM products WHERE id = ? AND seller_id = ?')
+      .bind(prodId, store.id)
+      .first<Record<string, unknown>>();
+    if (!prod) {
+      throw new AppError('Product not found for your store.', 404, 'PRODUCT_NOT_FOUND');
+    }
+
+    const body = (await c.req.json()) as {
+      categoryId?: string;
+      titleEn?: string;
+      titleTa?: string;
+      brand?: string;
+      descriptionEn?: string;
+      descriptionTa?: string;
+      pricePaise?: number;
+      mrpPaise?: number;
+      gstBps?: number;
+      warranty?: string;
+      deliveryDays?: number;
+      isDigital?: boolean;
+      availableCountries?: string[];
+      availableStates?: string[];
+      availableDistricts?: string[];
+      availablePincodes?: string[];
+      availableStock?: number;
+      stockDelta?: number;
+      imageObjectId?: string;
+      bucketId?: string;
+      objectKey?: string;
+      mimeType?: string;
+    };
+
+    const nextPrice =
+      body.pricePaise !== undefined ? Math.max(100, Math.round(body.pricePaise)) : Number(prod.price_paise);
+    const nextMrp =
+      body.mrpPaise !== undefined
+        ? Math.max(nextPrice, Math.round(body.mrpPaise))
+        : Math.max(nextPrice, Number(prod.mrp_paise));
+
+    await c.env.DB_CATALOG.prepare(
+      `UPDATE products SET
+         category_id = COALESCE(?, category_id),
+         title_en = COALESCE(?, title_en),
+         title_ta = COALESCE(?, title_ta),
+         brand = COALESCE(?, brand),
+         description_en = COALESCE(?, description_en),
+         description_ta = COALESCE(?, description_ta),
+         price_paise = ?,
+         mrp_paise = ?,
+         gst_bps = COALESCE(?, gst_bps),
+         warranty = COALESCE(?, warranty),
+         delivery_days = COALESCE(?, delivery_days),
+         is_digital = COALESCE(?, is_digital),
+         available_countries_json = COALESCE(?, available_countries_json),
+         available_states_json = COALESCE(?, available_states_json),
+         available_districts_json = COALESCE(?, available_districts_json),
+         available_pincodes_json = COALESCE(?, available_pincodes_json),
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE id = ? AND seller_id = ?`
+    )
+      .bind(
+        body.categoryId ?? null,
+        body.titleEn?.trim() || null,
+        (body.titleTa ?? body.titleEn)?.trim() || null,
+        body.brand?.trim() || null,
+        body.descriptionEn?.trim() || null,
+        (body.descriptionTa ?? body.descriptionEn)?.trim() || null,
+        nextPrice,
+        nextMrp,
+        body.gstBps ?? null,
+        body.warranty ?? null,
+        body.deliveryDays ?? null,
+        typeof body.isDigital === 'boolean' ? (body.isDigital ? 1 : 0) : null,
+        body.availableCountries ? JSON.stringify(body.availableCountries) : null,
+        body.availableStates ? JSON.stringify(body.availableStates) : null,
+        body.availableDistricts ? JSON.stringify(body.availableDistricts) : null,
+        body.availablePincodes ? JSON.stringify(body.availablePincodes) : null,
+        prodId,
+        store.id
+      )
+      .run();
+
+    // Update live stock if specified
+    if (body.availableStock !== undefined || body.stockDelta !== undefined) {
+      const inv = await c.env.DB_INVENTORY.prepare(
+        'SELECT id, available_qty FROM inventory WHERE product_id = ? LIMIT 1'
+      )
+        .bind(prodId)
+        .first<{ id: string; available_qty: number }>();
+
+      if (inv) {
+        const nextQty =
+          body.availableStock !== undefined
+            ? Math.max(0, Math.round(body.availableStock))
+            : Math.max(0, inv.available_qty + Math.round(body.stockDelta ?? 0));
+        const delta = nextQty - inv.available_qty;
+        await c.env.DB_INVENTORY.batch([
+          c.env.DB_INVENTORY.prepare(
+            `UPDATE inventory SET available_qty = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
+          ).bind(nextQty, inv.id),
+          c.env.DB_INVENTORY.prepare(
+            `INSERT INTO stock_movements (id, inventory_id, movement_type, quantity_delta, reference_type, reference_id)
+             VALUES (?, ?, 'ADJUST', ?, 'seller_edit', ?)`
+          ).bind(`smov_${crypto.randomUUID()}`, inv.id, delta, prodId),
+        ]);
+      } else {
+        const initQty = Math.max(0, Math.round(body.availableStock ?? body.stockDelta ?? 0));
+        await c.env.DB_INVENTORY.prepare(
+          `INSERT OR IGNORE INTO warehouses (id, code, name, city, state) VALUES ('wh-chennai-01', 'MAA-01', 'VKSHOP Chennai Hub', 'Chennai', 'Tamil Nadu')`
+        ).run();
+        await c.env.DB_INVENTORY.prepare(
+          `INSERT INTO inventory (id, product_id, sku, warehouse_id, available_qty) VALUES (?, ?, ?, 'wh-chennai-01', ?)`
+        )
+          .bind(`inv_${crypto.randomUUID()}`, prodId, String(prod.sku), initQty)
+          .run();
+      }
+    }
+
+    // Update/replace product primary image if uploaded
+    if (body.imageObjectId && body.bucketId && body.objectKey) {
+      await c.env.DB_CATALOG.batch([
+        c.env.DB_CATALOG.prepare('UPDATE product_media SET is_primary = 0 WHERE product_id = ?').bind(prodId),
+        c.env.DB_CATALOG.prepare(
+          `INSERT INTO product_media (id, product_id, storage_object_id, bucket_id, object_key, media_type, mime_type, is_primary)
+           VALUES (?, ?, ?, ?, ?, 'image', ?, 1)`
+        ).bind(
+          `med_${crypto.randomUUID()}`,
+          prodId,
+          body.imageObjectId,
+          body.bucketId,
+          body.objectKey,
+          body.mimeType || 'image/jpeg'
+        ),
+      ]);
+    }
+
+    await syncCatalogToR2Snapshot(c.env);
+    return c.json(okEnvelope({ updated: true, productId: prodId }, String(c.get('requestId'))));
+  };
+
+  app.put('/seller/products/:id', handleSellerProductUpdate);
+  app.patch('/seller/products/:id', handleSellerProductUpdate);
+
   app.patch('/seller/products/:id/stock', async (c) => {
     const { store } = await requireApprovedSeller(c);
     const prodId = c.req.param('id');
-    const prod = await c.env.DB_CATALOG.prepare('SELECT id, seller_id FROM products WHERE id = ?')
+    const prod = await c.env.DB_CATALOG.prepare('SELECT id, sku, seller_id FROM products WHERE id = ?')
       .bind(prodId)
-      .first<{ id: string; seller_id: string }>();
+      .first<{ id: string; sku: string; seller_id: string }>();
     if (!prod || prod.seller_id !== store.id) {
       throw new AppError('Product not found for your store.', 404, 'PRODUCT_NOT_FOUND');
     }
-    const { availableQty } = (await c.req.json()) as { availableQty: number };
-    await c.env.DB_INVENTORY.prepare('UPDATE inventory SET available_qty = ? WHERE product_id = ?')
-      .bind(Math.max(0, Math.round(availableQty)), prodId)
-      .run();
+    const body = (await c.req.json()) as { availableQty?: number; delta?: number };
+    const inv = await c.env.DB_INVENTORY.prepare(
+      'SELECT id, available_qty FROM inventory WHERE product_id = ? LIMIT 1'
+    )
+      .bind(prodId)
+      .first<{ id: string; available_qty: number }>();
+
+    let nextQty = 0;
+    if (inv) {
+      nextQty =
+        body.availableQty !== undefined
+          ? Math.max(0, Math.round(body.availableQty))
+          : Math.max(0, inv.available_qty + Math.round(body.delta ?? 0));
+      const delta = nextQty - inv.available_qty;
+      await c.env.DB_INVENTORY.batch([
+        c.env.DB_INVENTORY.prepare(
+          `UPDATE inventory SET available_qty = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
+        ).bind(nextQty, inv.id),
+        c.env.DB_INVENTORY.prepare(
+          `INSERT INTO stock_movements (id, inventory_id, movement_type, quantity_delta, reference_type, reference_id)
+           VALUES (?, ?, 'ADJUST', ?, 'seller_stock', ?)`
+        ).bind(`smov_${crypto.randomUUID()}`, inv.id, delta, prodId),
+      ]);
+    } else {
+      nextQty = Math.max(0, Math.round(body.availableQty ?? body.delta ?? 0));
+      await c.env.DB_INVENTORY.prepare(
+        `INSERT OR IGNORE INTO warehouses (id, code, name, city, state) VALUES ('wh-chennai-01', 'MAA-01', 'VKSHOP Chennai Hub', 'Chennai', 'Tamil Nadu')`
+      ).run();
+      await c.env.DB_INVENTORY.prepare(
+        `INSERT INTO inventory (id, product_id, sku, warehouse_id, available_qty) VALUES (?, ?, ?, 'wh-chennai-01', ?)`
+      )
+        .bind(`inv_${crypto.randomUUID()}`, prodId, prod.sku, nextQty)
+        .run();
+    }
+
     await syncCatalogToR2Snapshot(c.env);
-    return c.json(okEnvelope({ updated: true, availableQty }, c.get('requestId')));
+    return c.json(okEnvelope({ updated: true, availableQty: nextQty }, c.get('requestId')));
   });
 
   app.delete('/seller/products/:id', async (c) => {
@@ -515,6 +792,352 @@ export function createSellerRoutes() {
     if ((res.meta.changes ?? 0) === 0) throw new AppError('Product not found.', 404, 'NOT_FOUND');
     await syncCatalogToR2Snapshot(c.env);
     return c.json(okEnvelope({ deleted: true }, c.get('requestId')));
+  });
+
+  // Seller / Store Verifier: Full Order Details (Customer delivery address, items, timeline, payment/UTR)
+  const handleGetStoreOrderDetail = async (c: {
+    get: (k: 'session' | 'requestId') => unknown;
+    env: VkshopEnv;
+    req: { param: (k: string) => string };
+    json: (data: unknown, status?: number) => Response;
+  }) => {
+    const { store } = await requireStoreOrderActor(c as Parameters<typeof requireStoreOrderActor>[0]);
+    const storeId = String(store.id);
+    const orderId = c.req.param('id');
+    const order = await c.env.DB_ORDERS.prepare('SELECT * FROM orders WHERE id = ? OR order_number = ?')
+      .bind(orderId, orderId)
+      .first<Record<string, unknown>>();
+    if (!order) throw new AppError('Order not found.', 404, 'ORDER_NOT_FOUND');
+
+    const belongsToStore =
+      order.seller_id === storeId ||
+      Boolean(
+        await c.env.DB_ORDERS.prepare('SELECT id FROM order_items WHERE order_id = ? AND seller_id = ? LIMIT 1')
+          .bind(String(order.id), storeId)
+          .first()
+      );
+    if (!belongsToStore) {
+      throw new AppError('Order does not belong to your store.', 403, 'FORBIDDEN');
+    }
+
+    const [itemsRes, historyRes, paymentRow, verifRow] = await Promise.all([
+      c.env.DB_ORDERS.prepare('SELECT * FROM order_items WHERE order_id = ?').bind(String(order.id)).all(),
+      c.env.DB_ORDERS.prepare('SELECT * FROM order_status_history WHERE order_id = ? ORDER BY created_at ASC')
+        .bind(String(order.id))
+        .all(),
+      c.env.DB_ORDERS.prepare('SELECT id, provider, amount_paise, status, upi_uri, created_at FROM payments WHERE order_id = ?')
+        .bind(String(order.id))
+        .first(),
+      c.env.DB_ORDERS.prepare('SELECT * FROM payment_verifications WHERE order_id = ?')
+        .bind(String(order.id))
+        .first(),
+    ]);
+
+    return c.json(
+      okEnvelope(
+        {
+          order,
+          items: itemsRes.results ?? [],
+          history: historyRes.results ?? [],
+          payment: paymentRow,
+          verification: verifRow,
+          store: {
+            id: store.id,
+            store_name: store.store_name,
+            store_address: store.store_address,
+            store_contact: store.store_contact,
+          },
+        },
+        String(c.get('requestId'))
+      )
+    );
+  };
+  app.get('/seller/orders/:id', handleGetStoreOrderDetail);
+  app.get('/verifier/seller-orders/:id', handleGetStoreOrderDetail);
+
+  // Stage 2: Seller OR Seller's Payment Verifier Accepts or Declines Order after Admin Payment Verification
+  const handleStoreOrderDecision = async (c: {
+    get: (k: 'session' | 'requestId') => unknown;
+    env: VkshopEnv;
+    req: { param: (k: string) => string; json: () => Promise<unknown> };
+    json: (data: unknown, status?: number) => Response;
+  }) => {
+    const { store, session } = await requireStoreOrderActor(c as Parameters<typeof requireStoreOrderActor>[0]);
+    const storeId = String(store.id);
+    const orderId = c.req.param('id');
+    const body = (await c.req.json()) as { decision: 'ACCEPT' | 'DECLINE'; reason?: string };
+    if (body.decision !== 'ACCEPT' && body.decision !== 'DECLINE') {
+      throw new AppError('Decision must be ACCEPT or DECLINE.', 400, 'INVALID_DECISION');
+    }
+    if (body.decision === 'DECLINE' && !body.reason?.trim()) {
+      throw new AppError('A reason is required when declining an order.', 400, 'REASON_REQUIRED');
+    }
+
+    const order = await c.env.DB_ORDERS.prepare('SELECT * FROM orders WHERE id = ?')
+      .bind(orderId)
+      .first<Record<string, unknown>>();
+    if (!order) throw new AppError('Order not found.', 404, 'ORDER_NOT_FOUND');
+
+    const belongsToStore =
+      order.seller_id === storeId ||
+      Boolean(
+        await c.env.DB_ORDERS.prepare('SELECT id FROM order_items WHERE order_id = ? AND seller_id = ? LIMIT 1')
+          .bind(orderId, storeId)
+          .first()
+      );
+    if (!belongsToStore && !['admin', 'super_admin'].includes(session.role)) {
+      throw new AppError('Order does not belong to your store.', 403, 'FORBIDDEN');
+    }
+
+    if (order.admin_verified_status !== 'APPROVED') {
+      throw new AppError(
+        'Order cannot be accepted or declined before Admin Payment Verifier confirmation.',
+        409,
+        'ADMIN_VERIFICATION_REQUIRED'
+      );
+    }
+    if (order.seller_acceptance_status !== 'PENDING') {
+      throw new AppError(
+        `Order already finalized by store with status "${String(order.seller_acceptance_status)}".`,
+        409,
+        'ALREADY_DECIDED'
+      );
+    }
+
+    if (body.decision === 'ACCEPT') {
+      const upd = await c.env.DB_ORDERS.prepare(
+        `UPDATE orders
+         SET seller_acceptance_status = 'ACCEPTED',
+             seller_decision_by = ?,
+             seller_decision_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+             seller_decision_reason = ?,
+             order_status = 'CONFIRMED',
+             delivery_stage = 'Confirmed',
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ? AND seller_acceptance_status = 'PENDING'`
+      )
+        .bind(session.sub, body.reason?.trim() || null, orderId)
+        .run();
+      if ((upd.meta.changes ?? 0) === 0) {
+        throw new AppError('Concurrent order decision conflict.', 409, 'RACE_CONFLICT');
+      }
+
+      await c.env.DB_ORDERS.prepare(
+        `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
+         VALUES (?, ?, ?, 'CONFIRMED', ?, ?)`
+      )
+        .bind(
+          `osh_${crypto.randomUUID()}`,
+          orderId,
+          String(order.order_status),
+          session.sub,
+          `Order accepted by ${session.name} (${session.role})`
+        )
+        .run();
+
+      await Promise.all([
+        publishRealtimeEvent(c.env, `customer:${String(order.customer_id)}`, 'ORDER_ACCEPTED', {
+          orderId,
+          orderNumber: order.order_number,
+        }),
+        publishRealtimeEvent(c.env, `seller:${storeId}`, 'ORDER_DECISION_UPDATED', {
+          orderId,
+          decision: 'ACCEPTED',
+        }),
+      ]);
+
+      return c.json(okEnvelope({ orderId, sellerAcceptanceStatus: 'ACCEPTED' }, String(c.get('requestId'))));
+    }
+
+    // DECLINE order: release inventory, reverse seller credit, and refund wallet if customer already paid online
+    const reason = body.reason!.trim();
+    const shouldRefundWallet = order.payment_status === 'PAID' && order.payment_channel !== 'cod';
+    const upd = await c.env.DB_ORDERS.prepare(
+      `UPDATE orders
+       SET seller_acceptance_status = 'DECLINED',
+           seller_decision_by = ?,
+           seller_decision_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+           seller_decision_reason = ?,
+           order_status = 'CANCELLED',
+           delivery_stage = 'Declined by Seller',
+           payment_status = CASE WHEN ? = 1 THEN 'REFUNDED' ELSE payment_status END,
+           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE id = ? AND seller_acceptance_status = 'PENDING'`
+    )
+      .bind(session.sub, reason, shouldRefundWallet ? 1 : 0, orderId)
+      .run();
+    if ((upd.meta.changes ?? 0) === 0) {
+      throw new AppError('Concurrent order decision conflict.', 409, 'RACE_CONFLICT');
+    }
+
+    await c.env.DB_ORDERS.prepare(
+      `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
+       VALUES (?, ?, ?, 'CANCELLED', ?, ?)`
+    )
+      .bind(
+        `osh_${crypto.randomUUID()}`,
+        orderId,
+        String(order.order_status),
+        session.sub,
+        `Order declined by ${session.name} (${session.role}): ${reason}`
+      )
+      .run();
+
+    await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId });
+    await reverseSellerCreditForOrder(c.env, orderId);
+
+    if (shouldRefundWallet) {
+      await c.env.DB_ORDERS.prepare("UPDATE payments SET status = 'REFUNDED' WHERE order_id = ?").bind(orderId).run();
+      await c.env.DB_CUSTOMERS.prepare(
+        `INSERT INTO wallet_transactions (id, customer_id, amount_paise, tx_type, description, order_id)
+         VALUES (?, ?, ?, 'credit', ?, ?)`
+      )
+        .bind(
+          `wtx_${crypto.randomUUID()}`,
+          String(order.customer_id),
+          Number(order.total_paise || 0),
+          `Refund: Seller declined order #${String(order.order_number)} (${reason})`,
+          orderId
+        )
+        .run();
+    }
+
+    await Promise.all([
+      publishRealtimeEvent(c.env, `customer:${String(order.customer_id)}`, 'ORDER_DECLINED', {
+        orderId,
+        orderNumber: order.order_number,
+        reason,
+      }),
+      publishRealtimeEvent(c.env, `seller:${storeId}`, 'ORDER_DECISION_UPDATED', {
+        orderId,
+        decision: 'DECLINED',
+      }),
+      publishRealtimeEvent(c.env, 'admin:all', 'SELLER_DECLINED_ORDER', {
+        orderId,
+        orderNumber: order.order_number,
+        storeId,
+        reason,
+      }),
+    ]);
+
+    return c.json(okEnvelope({ orderId, sellerAcceptanceStatus: 'DECLINED', refundedToWallet: shouldRefundWallet }, String(c.get('requestId'))));
+  };
+  app.post('/seller/orders/:id/decision', handleStoreOrderDecision);
+  app.post('/verifier/seller-orders/:id/decision', handleStoreOrderDecision);
+
+  // Download Order Invoice (PDF or HTML) for Seller / Store Verifier
+  app.get('/seller/orders/:id/invoice', async (c) => {
+    const { store } = await requireStoreOrderActor(c);
+    const storeId = String(store.id);
+    const orderId = c.req.param('id');
+    const order = await c.env.DB_ORDERS.prepare('SELECT * FROM orders WHERE id = ? OR order_number = ?')
+      .bind(orderId, orderId)
+      .first<Record<string, unknown>>();
+    if (!order) throw new AppError('Order not found.', 404, 'ORDER_NOT_FOUND');
+
+    const belongsToStore =
+      order.seller_id === storeId ||
+      Boolean(
+        await c.env.DB_ORDERS.prepare('SELECT id FROM order_items WHERE order_id = ? AND seller_id = ? LIMIT 1')
+          .bind(String(order.id), storeId)
+          .first()
+      );
+    if (!belongsToStore) throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+
+    const [itemsRes, verifRow] = await Promise.all([
+      c.env.DB_ORDERS.prepare('SELECT * FROM order_items WHERE order_id = ?').bind(String(order.id)).all(),
+      c.env.DB_ORDERS.prepare('SELECT utr_number FROM payment_verifications WHERE order_id = ?')
+        .bind(String(order.id))
+        .first(),
+    ]);
+
+    const format = (c.req.query('format') || 'pdf').toLowerCase();
+    const orderNum = String(order.order_number || order.id);
+    const invoiceInput = { order, items: itemsRes.results ?? [], store, verification: verifRow };
+
+    if (format === 'html') {
+      const html = buildOrderInvoiceHtml(invoiceInput);
+      return new Response(html, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Disposition': `attachment; filename="VKSHOP-Invoice-${orderNum}.html"`,
+        },
+      });
+    }
+
+    const pdfBytes = buildOrderInvoicePdf(invoiceInput);
+    const pdfBuf = pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength) as ArrayBuffer;
+    return new Response(pdfBuf, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="VKSHOP-Invoice-${orderNum}.pdf"`,
+      },
+    });
+  });
+
+  // Custom-date Print CID Dispatch Sheets endpoint
+  app.get('/seller/cid-sheets', async (c) => {
+    const { store } = await requireApprovedSeller(c);
+    const storeId = String(store.id);
+    const fromDate = (c.req.query('from') || '').trim();
+    const toDate = (c.req.query('to') || '').trim();
+    const statusFilter = (c.req.query('status') || '').trim();
+
+    const conditions: string[] = [
+      '(o.seller_id = ? OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id AND oi.seller_id = ?))',
+      "o.admin_verified_status = 'APPROVED'",
+      "o.seller_acceptance_status != 'DECLINED'",
+      "o.order_status NOT IN ('CANCELLED', 'REFUNDED')",
+    ];
+    const binds: unknown[] = [storeId, storeId];
+
+    // IST (+05:30) day boundaries converted to ISO UTC
+    if (/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) {
+      const fromUtc = new Date(`${fromDate}T00:00:00+05:30`).toISOString();
+      conditions.push('o.created_at >= ?');
+      binds.push(fromUtc);
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+      const toUtc = new Date(`${toDate}T23:59:59.999+05:30`).toISOString();
+      conditions.push('o.created_at <= ?');
+      binds.push(toUtc);
+    }
+    if (statusFilter && statusFilter !== 'ALL') {
+      conditions.push('o.order_status = ?');
+      binds.push(statusFilter);
+    }
+
+    const rows = await c.env.DB_ORDERS.prepare(
+      `SELECT o.* FROM orders o WHERE ${conditions.join(' AND ')} ORDER BY o.created_at DESC LIMIT 250`
+    )
+      .bind(...binds)
+      .all<Record<string, unknown>>();
+
+    const orders = rows.results ?? [];
+    for (const o of orders) {
+      const oi = await c.env.DB_ORDERS.prepare(
+        'SELECT title_snapshot, sku, quantity, line_total_paise FROM order_items WHERE order_id = ?'
+      )
+        .bind(String(o.id))
+        .all();
+      o.items = oi.results ?? [];
+    }
+
+    return c.json(
+      okEnvelope(
+        {
+          orders,
+          store: {
+            store_name: store.store_name,
+            store_address: store.store_address,
+            store_contact: store.store_contact,
+          },
+        },
+        c.get('requestId')
+      )
+    );
   });
 
   // Seller Order Stage Advancement
@@ -533,23 +1156,87 @@ export function createSellerRoutes() {
       'Out For Delivery': 'SHIPPED',
       Delivered: 'DELIVERED',
     };
-    const ord = await c.env.DB_ORDERS.prepare('SELECT id, seller_id, order_status FROM orders WHERE id = ?')
+    const ord = await c.env.DB_ORDERS.prepare(
+      'SELECT id, seller_id, customer_id, order_status, payment_channel, admin_verified_status, seller_acceptance_status FROM orders WHERE id = ?'
+    )
       .bind(orderId)
-      .first<{ id: string; seller_id: string; order_status: string }>();
-    if (!ord || (ord.seller_id !== store.id && session.role === 'seller')) {
+      .first<{
+        id: string;
+        seller_id: string;
+        customer_id: string;
+        order_status: string;
+        payment_channel: string;
+        admin_verified_status: string;
+        seller_acceptance_status: string;
+      }>();
+    if (!ord) throw new AppError('Order not found for your store.', 404, 'ORDER_NOT_FOUND');
+    const ownsOrder =
+      ord.seller_id === store.id ||
+      Boolean(
+        await c.env.DB_ORDERS.prepare('SELECT id FROM order_items WHERE order_id = ? AND seller_id = ? LIMIT 1')
+          .bind(orderId, store.id)
+          .first()
+      );
+    if (!ownsOrder && session.role === 'seller') {
       throw new AppError('Order not found for your store.', 404, 'ORDER_NOT_FOUND');
     }
-    await c.env.DB_ORDERS.batch([
+    if (ord.admin_verified_status !== 'APPROVED') {
+      throw new AppError('Order must be verified by Admin Payment Verifier first.', 409, 'ADMIN_VERIFICATION_REQUIRED');
+    }
+    if (ord.seller_acceptance_status !== 'ACCEPTED') {
+      throw new AppError('Please Accept the order before advancing fulfillment stage.', 409, 'SELLER_ACCEPTANCE_REQUIRED');
+    }
+
+    const markCodPaid = body.stage === 'Delivered' && ord.payment_channel === 'cod';
+    const stmts: D1PreparedStatement[] = [
       c.env.DB_ORDERS.prepare(
-        `UPDATE orders SET delivery_stage = ?, order_status = ?, tracking_number = COALESCE(?, tracking_number),
-         courier_partner = COALESCE(?, courier_partner), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        `UPDATE orders
+         SET delivery_stage = ?,
+             order_status = ?,
+             payment_status = CASE WHEN ? = 1 THEN 'PAID' ELSE payment_status END,
+             tracking_number = COALESCE(?, tracking_number),
+             courier_partner = COALESCE(?, courier_partner),
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = ?`
-      ).bind(body.stage, mapOrderStatus[body.stage] ?? ord.order_status, body.trackingNumber ?? null, body.courierPartner ?? null, orderId),
+      ).bind(
+        body.stage,
+        mapOrderStatus[body.stage] ?? ord.order_status,
+        markCodPaid ? 1 : 0,
+        body.trackingNumber ?? null,
+        body.courierPartner ?? null,
+        orderId
+      ),
       c.env.DB_ORDERS.prepare(
         `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
          VALUES (?, ?, ?, ?, ?, ?)`
-      ).bind(`osh_${crypto.randomUUID()}`, orderId, ord.order_status, mapOrderStatus[body.stage] ?? body.stage, session.sub, `Seller updated stage to ${body.stage}`),
-    ]);
+      ).bind(
+        `osh_${crypto.randomUUID()}`,
+        orderId,
+        ord.order_status,
+        mapOrderStatus[body.stage] ?? body.stage,
+        session.sub,
+        `Seller updated stage to ${body.stage}`
+      ),
+    ];
+    if (markCodPaid) {
+      stmts.push(
+        c.env.DB_ORDERS.prepare(
+          `UPDATE payments SET status = 'PAID', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE order_id = ?`
+        ).bind(orderId)
+      );
+    }
+    await c.env.DB_ORDERS.batch(stmts);
+
+    if (markCodPaid) {
+      await creditSellerForOrder(c.env, orderId);
+    }
+
+    await publishRealtimeEvent(c.env, `customer:${ord.customer_id}`, 'ORDER_STATUS_UPDATED', {
+      orderId,
+      stage: body.stage,
+      status: mapOrderStatus[body.stage] ?? ord.order_status,
+    });
+
     return c.json(okEnvelope({ updated: true, stage: body.stage }, c.get('requestId')));
   });
 

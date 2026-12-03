@@ -23,7 +23,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 1.25rem;
+  gap: 0.9rem;
+  flex-wrap: wrap;
 }
 
 .vk-brand {
@@ -277,9 +278,9 @@
 
 .vk-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
-  gap: 1.35rem;
-  margin-bottom: 2.75rem;
+  grid-template-columns: repeat(auto-fill, minmax(min(230px, 100%), 1fr));
+  gap: 1.25rem;
+  margin-bottom: 2.5rem;
 }
 
 .vk-card {
@@ -430,8 +431,8 @@
 /* Dashboard Layout (Seller, Customer, Admin sidebars) */
 .vk-dashboard-layout {
   display: grid;
-  grid-template-columns: 260px 1fr;
-  gap: 1.75rem;
+  grid-template-columns: 260px minmax(0, 1fr);
+  gap: 1.5rem;
   align-items: start;
 }
 
@@ -469,9 +470,9 @@
 
 .vk-stats-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-  gap: 1.15rem;
-  margin-bottom: 1.75rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
+  gap: 0.9rem;
+  margin-bottom: 1.5rem;
 }
 
 .vk-stat-card {
@@ -530,19 +531,174 @@
   color: var(--primary);
 }
 
-@media (max-width: 900px) {
+@media (max-width: 960px) {
+  .vk-nav {
+    padding: 0.6rem 0.85rem;
+    gap: 0.65rem;
+  }
+  .vk-search-wrap {
+    order: 3;
+    flex: 1 1 100%;
+    max-width: none;
+  }
+  .vk-main {
+    padding: 1rem 0.85rem 3rem;
+  }
   .vk-dashboard-layout {
     grid-template-columns: 1fr;
+    gap: 1rem;
   }
   .vk-dashboard-sidebar {
     position: static;
+    padding: 0.85rem;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 6px;
+    align-items: center;
+    -webkit-overflow-scrolling: touch;
+  }
+  .vk-dashboard-sidebar > div:first-child {
+    display: none;
+  }
+  .vk-sidebar-btn {
+    width: auto;
+    flex-shrink: 0;
+    white-space: nowrap;
+    margin-bottom: 0;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.82rem;
+    border: 1px solid var(--border-color);
   }
   .vk-hero-slider {
     flex-direction: column;
     text-align: center;
-    padding: 1.75rem 1.25rem;
+    padding: 1.5rem 1rem;
+    min-height: 220px;
+  }
+  .vk-hero-slider h2 {
+    font-size: 1.55rem;
   }
   .vk-search-group select {
     display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .vk-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem;
+  }
+  .vk-card {
+    padding: 0.65rem;
+  }
+  .vk-card-title {
+    font-size: 0.85rem;
+  }
+  .vk-price {
+    font-size: 1rem;
+  }
+  .vk-panel {
+    padding: 0.95rem;
+  }
+  .vk-nav-btn {
+    padding: 0.4rem 0.5rem;
+    font-size: 0.8rem;
+  }
+  .vk-cat-card {
+    flex: 0 0 124px;
+    padding: 0.85rem 0.65rem;
+  }
+}
+
+@media (max-width: 350px) {
+  .vk-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Crisp Print Styles for CID Dispatch Labels & Invoices */
+.vk-cid-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 14px;
+}
+
+.vk-cid-label {
+  background: #ffffff;
+  color: #0f172a;
+  border: 2px solid #0f172a;
+  border-radius: 10px;
+  padding: 16px;
+  break-inside: avoid;
+  page-break-inside: avoid;
+  box-shadow: var(--shadow-sm);
+}
+
+.vk-cid-label-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  border-bottom: 2px solid #0f172a;
+  padding-bottom: 8px;
+  margin-bottom: 10px;
+  gap: 8px;
+}
+
+.vk-cid-pin-box {
+  border: 2px solid #0f172a;
+  padding: 4px 10px;
+  font-weight: 900;
+  font-size: 16px;
+  letter-spacing: 0.08em;
+  background: #f8fafc;
+  color: #0f172a;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  .vk-header,
+  .vk-dashboard-sidebar,
+  .vk-footer,
+  .gemini-ai-floating-btn,
+  .gemini-ai-drawer,
+  .no-print {
+    display: none !important;
+  }
+  .vk-main {
+    max-width: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  .vk-dashboard-layout {
+    display: block !important;
+  }
+  .vk-panel {
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+  .vk-cid-grid {
+    display: grid !important;
+    grid-template-columns: 1fr 1fr !important;
+    gap: 10mm !important;
+  }
+  .vk-cid-label {
+    border: 2px solid #000000 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+    border-radius: 4px !important;
+    padding: 10px !important;
+    font-size: 11.5pt !important;
   }
 }
