@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge } from '@vkshop/ui';
+import { ErrorPanel, LoadingPanel, StatusBadge, vkApiFetch } from '@vkshop/ui';
 
 type SellerTab =
   | 'overview'
@@ -15,12 +15,7 @@ type SellerTab =
   | 'feedback'
   | 'settings';
 
-async function api<T>(url: string, opts?: RequestInit): Promise<T> {
-  const res = await fetch(url, { credentials: 'include', ...opts });
-  const json = (await res.json()) as { ok: boolean; data: T; error?: { message: string } };
-  if (!res.ok || !json.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
-  return json.data;
-}
+const api = vkApiFetch;
 
 export function SellerPortal({
   categories,

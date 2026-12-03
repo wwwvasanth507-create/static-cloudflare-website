@@ -7,8 +7,10 @@ import {
   StatusBadge,
   UnifiedAuthPage,
   VkLogo,
+  clearSessionToken,
   useI18n,
   useTheme,
+  vkApiFetch,
 } from '@vkshop/ui';
 import { SellerPortal } from './SellerPortal.tsx';
 
@@ -92,14 +94,7 @@ const POLICY_COPY: Record<string, { title: string; body: string }> = {
   },
 };
 
-async function apiFetch<T>(url: string, opts?: RequestInit): Promise<T> {
-  const res = await fetch(url, { credentials: 'include', ...opts });
-  const json = (await res.json()) as { ok: boolean; data: T; error?: { message: string } };
-  if (!res.ok || !json.ok) {
-    throw new Error(json.error?.message || `HTTP ${res.status}`);
-  }
-  return json.data;
-}
+const apiFetch = vkApiFetch;
 
 export function App() {
   const { lang, setLang, t } = useI18n();
@@ -483,7 +478,8 @@ export function App() {
   };
 
   const handleLogout = async () => {
-    await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'include' });
+    await apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
+    clearSessionToken();
     setUser(null);
     setOrders([]);
     setWishlistIds([]);

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, useTheme } from '@vkshop/ui';
+import { ErrorPanel, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, useTheme, vkApiFetch } from '@vkshop/ui';
 import { VkshopAdminTabs, type VkshopAdminSummary } from './VkshopAdminTabs.tsx';
 
 type AdminTab =
@@ -19,12 +19,7 @@ type AdminTab =
   | 'free_tier'
   | 'security';
 
-async function api<T>(url: string, opts?: RequestInit): Promise<T> {
-  const res = await fetch(url, { credentials: 'include', ...opts });
-  const json = (await res.json()) as { ok: boolean; data: T; error?: { message: string } };
-  if (!res.ok || !json.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
-  return json.data;
-}
+const api = vkApiFetch;
 
 const cardStyle: React.CSSProperties = {
   background: '#ffffff',
@@ -227,6 +222,7 @@ export function App() {
           <button
             onClick={async () => {
               await api('/api/v1/auth/logout', { method: 'POST' });
+              clearSessionToken();
               setUser(null);
             }}
             style={{ padding: 9, borderRadius: 8, border: 'none', cursor: 'pointer', fontWeight: 700 }}

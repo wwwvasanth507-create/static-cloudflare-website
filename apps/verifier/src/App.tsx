@@ -1,13 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo } from '@vkshop/ui';
+import { ErrorPanel, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, vkApiFetch } from '@vkshop/ui';
 
-async function api<T>(url: string, opts?: RequestInit): Promise<T> {
-  const res = await fetch(url, { credentials: 'include', ...opts });
-  const json = (await res.json()) as { ok: boolean; data: T; error?: { message: string } };
-  if (!res.ok || !json.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
-  return json.data;
-}
+const api = vkApiFetch;
 
 interface VerificationRow {
   id: string;
@@ -163,6 +158,7 @@ export function App() {
             <button
               onClick={async () => {
                 await api('/api/v1/auth/logout', { method: 'POST' });
+                clearSessionToken();
                 setUser(null);
               }}
               style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #334155', background: '#1e293b', color: '#fff', cursor: 'pointer', fontWeight: 700 }}

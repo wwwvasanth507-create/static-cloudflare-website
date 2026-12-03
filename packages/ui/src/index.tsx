@@ -81,6 +81,43 @@ export function useTheme() {
   return useContext(ThemeContext);
 }
 
+export function getSessionToken(): string | null {
+  try {
+    return sessionStorage.getItem('vkshop_token');
+  } catch {
+    return null;
+  }
+}
+
+export function saveSessionToken(token: string | null | undefined): void {
+  if (!token) return;
+  try {
+    sessionStorage.setItem('vkshop_token', token);
+  } catch {
+    // ignore
+  }
+}
+
+export function clearSessionToken(): void {
+  try {
+    sessionStorage.removeItem('vkshop_token');
+  } catch {
+    // ignore
+  }
+}
+
+export async function vkApiFetch<T>(url: string, opts?: RequestInit): Promise<T> {
+  const token = getSessionToken();
+  const headers = new Headers(opts?.headers);
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  const res = await fetch(url, { credentials: 'include', ...opts, headers });
+  const json = (await res.json()) as { ok: boolean; data: T; error?: { message: string } };
+  if (!res.ok || !json.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
+  return json.data;
+}
+
 export function getLogoUrl(): string {
   const base =
     typeof import.meta !== 'undefined' && (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL
@@ -468,6 +505,7 @@ export function UnifiedAuthPage({
         if (json.error?.code === 'MFA_REQUIRED') setNeedMfa(true);
         throw new Error(json.error?.message || 'Sign in failed');
       }
+      saveSessionToken(json.data.token);
       onAuthenticated(json.data);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign in failed');
@@ -504,6 +542,7 @@ export function UnifiedAuthPage({
         if (!res.ok || !json.ok || !json.data) {
           throw new Error(json.error?.message || 'Seller registration failed');
         }
+        saveSessionToken(json.data.token);
         onAuthenticated({
           user: {
             id: json.data.storeId,
@@ -552,6 +591,7 @@ export function UnifiedAuthPage({
       if (!res.ok || !json.ok || !json.data) {
         throw new Error(json.error?.message || 'Registration failed');
       }
+      saveSessionToken(json.data.token);
       onAuthenticated({
         user: {
           id: json.data.user.id,
@@ -593,6 +633,7 @@ export function UnifiedAuthPage({
       if (!res.ok || !json.ok || !json.data) {
         throw new Error(json.error?.message || 'Bootstrap failed');
       }
+      saveSessionToken(json.data.token);
       onAuthenticated({
         user: json.data.user,
         token: json.data.token,
