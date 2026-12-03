@@ -109,6 +109,9 @@ export class SqliteD1Database implements D1Database {
     try {
       const results: D1Result<T>[] = [];
       for (const stmt of statements) {
+        if (!(stmt instanceof SqlitePreparedStatement)) {
+          throw new TypeError('D1_TYPE_ERROR: batch() requires native D1PreparedStatement instances');
+        }
         const res = await stmt.run<T>();
         results.push(res);
       }

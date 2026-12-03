@@ -10,6 +10,7 @@ import type { VkshopEnv } from './env.ts';
 
 const USAGE_R2_KEY = '_system/free-tier-usage.json';
 const RAW_DB_KEY = Symbol('rawD1Database');
+const RAW_STMT_KEY = Symbol('rawD1Statement');
 
 export function unwrapD1(db: D1Database): D1Database {
   return (db as unknown as { [RAW_DB_KEY]?: D1Database })[RAW_DB_KEY] ?? db;
@@ -281,7 +282,7 @@ export function wrapD1WithGuard(
 ): D1Database {
   const wrapStmt = (stmt: D1PreparedStatement, sql: string): D1PreparedStatement => {
     const isMutation = /^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)/i.test(sql);
-    return {
+    const wrappedStmt = {
       bind(...values: unknown[]) {
         return wrapStmt(stmt.bind(...values), sql);
       },
@@ -314,6 +315,8 @@ export function wrapD1WithGuard(
       },
       raw: stmt.raw.bind(stmt),
     } as D1PreparedStatement;
+    (wrappedStmt as unknown as Record<symbol, D1PreparedStatement>)[RAW_STMT_KEY] = stmt;
+    return wrappedStmt;
   };
 
   const wrapped: D1Database = {
@@ -324,7 +327,10 @@ export function wrapD1WithGuard(
       if (!options.bypassWriteCap) {
         await assertD1WriteAllowed(env, Math.max(1, statements.length));
       }
-      const results = await db.batch<T>(statements);
+      const rawStatements = statements.map(
+        (s) => (s as unknown as { [RAW_STMT_KEY]?: D1PreparedStatement })[RAW_STMT_KEY] ?? s
+      );
+      const results = await db.batch<T>(rawStatements);
       let written = 0;
       for (const r of results) {
         written += Math.max(1, Number(r.meta?.rows_written || r.meta?.changes || 1));
@@ -336,7 +342,7 @@ export function wrapD1WithGuard(
       return db.exec(query);
     },
     withSession: db.withSession?.bind(db),
-    dump: db.dump.bind(db),
+    dump: db.dump?.bind(db),
   };
   (wrapped as unknown as Record<symbol, D1Database>)[RAW_DB_KEY] = unwrapD1(db);
   return wrapped;
