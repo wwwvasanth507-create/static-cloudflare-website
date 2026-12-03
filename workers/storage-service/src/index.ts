@@ -1,5 +1,5 @@
 import { hasPermission } from '@vkshop/auth';
-import { AppError, okEnvelope } from '@vkshop/shared';
+import { AppError, STRICT_R2_BUCKET_CAP_BYTES, okEnvelope } from '@vkshop/shared';
 import { R2StorageRouter, type StorageCategory, type S3Credentials } from '@vkshop/storage';
 import { accountRegisterSchema, bucketRegisterSchema, storageReserveSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
@@ -271,10 +271,10 @@ export function createStorageRoutes() {
     const body = accountRegisterSchema.parse(await c.req.json());
     const id = `acc_${crypto.randomUUID()}`;
     await c.env.DB_CONTROL.prepare(
-      `INSERT INTO cloudflare_accounts (id, account_name, cloudflare_account_id, credential_ref, priority)
-       VALUES (?, ?, ?, ?, ?)`
+      `INSERT INTO cloudflare_accounts (id, account_name, cloudflare_account_id, credential_ref, worker_url, priority)
+       VALUES (?, ?, ?, ?, ?, ?)`
     )
-      .bind(id, body.accountName, body.cloudflareAccountId, body.credentialRef, body.priority)
+      .bind(id, body.accountName, body.cloudflareAccountId, body.credentialRef, body.workerUrl || null, body.priority)
       .run();
     return c.json(okEnvelope({ id, ...body }, c.get('requestId')), 201);
   });
@@ -285,6 +285,28 @@ export function createStorageRoutes() {
       throw new AppError('Super Admin required.', 403, 'FORBIDDEN');
     }
     const body = bucketRegisterSchema.parse(await c.req.json());
+    if (body.maxCapacityBytes > STRICT_R2_BUCKET_CAP_BYTES) {
+      throw new AppError(
+        `Strict $0 Free-Tier policy: Each R2 bucket cannot exceed 9.5 GB (${STRICT_R2_BUCKET_CAP_BYTES} bytes).`,
+        400,
+        'R2_BUCKET_FREE_CAP_EXCEEDED'
+      );
+    }
+
+    // Strict rule: 1 shared R2 bucket (9.5 GB max) per Cloudflare account
+    const existingForAccount = await c.env.DB_CONTROL.prepare(
+      'SELECT id, bucket_name FROM storage_buckets WHERE account_uuid = ? LIMIT 1'
+    )
+      .bind(body.accountUuid)
+      .first<{ id: string; bucket_name: string }>();
+    if (existingForAccount) {
+      throw new AppError(
+        `Strict policy: Cloudflare account already owns R2 bucket "${existingForAccount.bucket_name}". Only 1 R2 bucket (max 9.5 GB) is allowed per Cloudflare account — register another Cloudflare account to connect another +9.5 GB bucket.`,
+        409,
+        'ACCOUNT_ONE_BUCKET_ONLY'
+      );
+    }
+
     const id = `bkt_${crypto.randomUUID()}`;
     await c.env.DB_CONTROL.prepare(
       `INSERT INTO storage_buckets
@@ -317,6 +339,13 @@ export function createStorageRoutes() {
       isEnabled?: boolean;
       healthStatus?: 'healthy' | 'degraded' | 'offline';
     };
+    if (typeof body.maxCapacityBytes === 'number' && body.maxCapacityBytes > STRICT_R2_BUCKET_CAP_BYTES) {
+      throw new AppError(
+        `Strict $0 Free-Tier policy: Each R2 bucket cannot exceed 9.5 GB (${STRICT_R2_BUCKET_CAP_BYTES} bytes).`,
+        400,
+        'R2_BUCKET_FREE_CAP_EXCEEDED'
+      );
+    }
     await c.env.DB_CONTROL.prepare(
       `UPDATE storage_buckets
        SET max_capacity_bytes = COALESCE(?, max_capacity_bytes),

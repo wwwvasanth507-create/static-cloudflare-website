@@ -25,6 +25,7 @@ export interface VkshopEnv {
   CASHFREE_ENV?: string;
   R2_ACCESS_KEY_IDS?: string;
   R2_SECRET_ACCESS_KEYS?: string;
+  CF_API_TOKENS?: string;
   [key: string]: unknown;
 }
 

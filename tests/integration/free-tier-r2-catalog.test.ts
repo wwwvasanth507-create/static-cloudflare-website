@@ -61,7 +61,7 @@ describe('$0 Free-Tier Guardrails & R2 JSON Catalog Offloading', () => {
     });
     const { data: adminAuth } = (await boot.json()) as { data: { token: string } };
 
-    // Register account + bucket with 15 MB used
+    // Register account + bucket with 25 MB used (exceeds 10 MB/account x 2 accounts = 20 MB pooled cap below)
     await env.DB_CONTROL.batch([
       env.DB_CONTROL.prepare(
         `INSERT INTO cloudflare_accounts (id, account_name, cloudflare_account_id, credential_ref, priority)
@@ -69,11 +69,11 @@ describe('$0 Free-Tier Guardrails & R2 JSON Catalog Offloading', () => {
       ),
       env.DB_CONTROL.prepare(
         `INSERT INTO storage_buckets (id, account_uuid, bucket_name, endpoint_url, credential_ref, max_capacity_bytes, used_bytes, priority)
-         VALUES ('bkt-1', 'acc-1', 'vkshop-b1', 'https://cf-acc-1.r2.cloudflarestorage.com', 'cred_1', 1073741824, 15728640, 1)`
+         VALUES ('bkt-1', 'acc-1', 'vkshop-b1', 'https://cf-acc-1.r2.cloudflarestorage.com', 'cred_1', 1073741824, 26214400, 1)`
       ),
     ]);
 
-    // Super Admin sets tight $0 R2 storage cap of 10 MB -> new upload must be blocked with 507
+    // Super Admin sets tight $0 per-account R2 cap of 10 MB (20 MB pooled across primary + acc-1) -> 25 MB used must block with 507
     const capRes = await request('/api/v1/admin/free-tier-rules', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminAuth.token}` },

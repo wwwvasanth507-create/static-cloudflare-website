@@ -1,4 +1,11 @@
 import { z } from 'zod';
+import {
+  OFFICIAL_CLOUDFLARE_FREE_LIMITS,
+  STRICT_D1_FREE_DAILY_READS,
+  STRICT_D1_FREE_DAILY_WRITES,
+  STRICT_D1_FREE_STORAGE_BYTES,
+  STRICT_R2_BUCKET_CAP_BYTES,
+} from '@vkshop/shared';
 
 export const customerRegisterSchema = z.object({
   fullName: z.string().trim().min(2).max(100),
@@ -150,6 +157,7 @@ export const accountRegisterSchema = z.object({
   accountName: z.string().trim().min(2).max(80),
   cloudflareAccountId: z.string().trim().min(6).max(80),
   credentialRef: z.string().trim().min(2).max(80),
+  workerUrl: z.string().url().optional().or(z.literal('')),
   priority: z.number().int().min(1).max(1000).default(100),
 });
 
@@ -158,9 +166,49 @@ export const bucketRegisterSchema = z.object({
   bucketName: z.string().trim().min(3).max(63),
   endpointUrl: z.string().url(),
   credentialRef: z.string().trim().min(2).max(80),
-  maxCapacityBytes: z.number().int().min(1024 * 1024),
+  maxCapacityBytes: z
+    .number()
+    .int()
+    .min(1024 * 1024, 'Minimum bucket capacity is 1 MB')
+    .max(STRICT_R2_BUCKET_CAP_BYTES, `Strict $0 limit: R2 bucket capacity cannot exceed 9.5 GB (${STRICT_R2_BUCKET_CAP_BYTES} bytes)`)
+    .default(STRICT_R2_BUCKET_CAP_BYTES),
   priority: z.number().int().min(1).max(1000).default(100),
   isPrivate: z.boolean().default(true),
+});
+
+export const d1ShardRegisterSchema = z.object({
+  accountUuid: z.string().min(1),
+  domainName: z.enum(['control', 'customers', 'catalog', 'orders', 'inventory', 'analytics']),
+  d1DatabaseId: z.string().trim().min(8).max(80),
+  bindingName: z.string().trim().min(2).max(64).default('REMOTE_HTTP_D1'),
+  isPrimary: z.boolean().default(false),
+  priority: z.number().int().min(1).max(1000).default(100),
+  maxRowsReadDaily: z
+    .number()
+    .int()
+    .min(1000)
+    .max(OFFICIAL_CLOUDFLARE_FREE_LIMITS.d1DailyRowsRead)
+    .default(STRICT_D1_FREE_DAILY_READS),
+  maxRowsWrittenDaily: z
+    .number()
+    .int()
+    .min(500)
+    .max(OFFICIAL_CLOUDFLARE_FREE_LIMITS.d1DailyRowsWritten)
+    .default(STRICT_D1_FREE_DAILY_WRITES),
+  maxStorageBytes: z
+    .number()
+    .int()
+    .min(1024 * 1024)
+    .max(OFFICIAL_CLOUDFLARE_FREE_LIMITS.d1TotalStorageBytes)
+    .default(STRICT_D1_FREE_STORAGE_BYTES),
+});
+
+export const workerNodeRegisterSchema = z.object({
+  accountUuid: z.string().min(1),
+  serviceName: z.string().trim().min(2).max(80),
+  workerEndpoint: z.string().url(),
+  credentialRef: z.string().trim().min(2).max(80),
+  priority: z.number().int().min(1).max(1000).default(100),
 });
 
 export const adminCreateSchema = z.object({

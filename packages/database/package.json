@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./sqlite-d1": "./src/sqlite-d1.ts"
+    "./sqlite-d1": "./src/sqlite-d1.ts",
+    "./remote-d1": "./src/remote-d1.ts"
   }
 }

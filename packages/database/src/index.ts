@@ -237,3 +237,5 @@ export async function verifyAndRestoreSnapshot(params: {
 
   return { verified: true, restoredRows };
 }
+
+export * from './remote-d1.ts';

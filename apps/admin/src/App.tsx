@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
 import { ErrorPanel, GlobalLoadingIndicator, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, useTheme, vkApiFetch } from '@vkshop/ui';
 import { VkshopAdminTabs, type VkshopAdminSummary } from './VkshopAdminTabs.tsx';
+import { MultiCloudInfraTab, type InfraOverview } from './MultiCloudInfraTab.tsx';
 
 type AdminTab =
   | 'overview'
@@ -41,6 +42,7 @@ export function App() {
   const [whatsappMsgs, setWhatsappMsgs] = useState<Array<Record<string, unknown>>>([]);
   const [whatsappFilter, setWhatsappFilter] = useState('PENDING');
   const [notifications, setNotifications] = useState<Array<Record<string, unknown>>>([]);
+  const [infra, setInfra] = useState<InfraOverview | null>(null);
   const [registry, setRegistry] = useState<{
     accounts: Array<Record<string, unknown>>;
     buckets: Array<Record<string, unknown>>;
@@ -134,14 +136,16 @@ export function App() {
       }
 
       if (user.role === 'super_admin') {
-        const [reg, stf, aud, bkp, ft] = await Promise.all([
+        const [reg, inf, stf, aud, bkp, ft] = await Promise.all([
           api<NonNullable<typeof registry>>('/api/v1/admin/storage/registry'),
+          api<InfraOverview>('/api/v1/admin/infra/overview').catch(() => null),
           api<{ staff: Array<Record<string, unknown>> }>('/api/v1/admin/staff'),
           api<{ logs: Array<Record<string, unknown>> }>('/api/v1/admin/audit-logs'),
           api<{ backups: Array<Record<string, unknown>> }>('/api/v1/admin/backups'),
           api<NonNullable<typeof freeTier>>('/api/v1/admin/free-tier-status'),
         ]);
         setRegistry(reg);
+        if (inf) setInfra(inf);
         setStaff(stf.staff);
         setLogs(aud.logs);
         setBackups(bkp.backups);
@@ -237,7 +241,7 @@ export function App() {
               ['catalog', 'Catalog & Media'],
               ['inventory', 'Inventory'],
               ['orders', 'Orders'],
-              ['storage', 'R2 Storage Pool'],
+              ['storage', 'Accounts, D1 & R2 (9.5 GB)'],
               ['payments', 'Payments & UPI'],
               ['sub_admins', 'Sub-Admins & Settings'],
               ['free_tier', '$0 Free Tier Rules'],
@@ -516,126 +520,15 @@ export function App() {
           </div>
         )}
 
-        {tab === 'storage' && registry && (
-          <div>
-            <div style={cardStyle}>
-              <h3>Register Cloudflare Account</h3>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const formEl = e.currentTarget;
-                  const fd = new FormData(formEl);
-                  void runAdminTask('Registering Cloudflare Account...', async () => {
-                    await api('/api/v1/admin/storage/accounts', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        accountName: fd.get('accountName'),
-                        cloudflareAccountId: fd.get('cloudflareAccountId'),
-                        credentialRef: fd.get('credentialRef'),
-                        priority: Number(fd.get('priority') || 100),
-                      }),
-                    });
-                    setNotice('Cloudflare account added to Resource Registry.');
-                    formEl.reset();
-                    await loadDashboardData();
-                  });
-                }}
-                style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
-              >
-                <input name="accountName" placeholder="Account Name" required />
-                <input name="cloudflareAccountId" placeholder="Cloudflare Account ID" required />
-                <input name="credentialRef" placeholder="Credential Ref (e.g. acc_1)" required />
-                <input name="priority" type="number" defaultValue="100" />
-                <button type="submit" className="vk-btn-grad" disabled={Boolean(actionBusy)}>Add Account</button>
-              </form>
-            </div>
-
-            <div style={cardStyle}>
-              <h3>Register R2 Bucket</h3>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const formEl = e.currentTarget;
-                  const fd = new FormData(formEl);
-                  void runAdminTask('Registering R2 Bucket...', async () => {
-                    await api('/api/v1/admin/storage/buckets', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        accountUuid: fd.get('accountUuid'),
-                        bucketName: fd.get('bucketName'),
-                        endpointUrl: fd.get('endpointUrl'),
-                        credentialRef: fd.get('credentialRef'),
-                        maxCapacityBytes: Number(fd.get('maxMb')) * 1024 * 1024,
-                        priority: Number(fd.get('priority') || 1),
-                      }),
-                    });
-                    setNotice('R2 bucket registered!');
-                    formEl.reset();
-                    await loadDashboardData();
-                  });
-                }}
-                style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
-              >
-                <select name="accountUuid" required>
-                  {registry.accounts.map((a) => <option key={String(a.id)} value={String(a.id)}>{String(a.account_name)}</option>)}
-                </select>
-                <input name="bucketName" placeholder="Bucket Name" required />
-                <input name="endpointUrl" placeholder="https://<account_id>.r2.cloudflarestorage.com" required />
-                <input name="credentialRef" placeholder="Credential Ref" required />
-                <input name="maxMb" type="number" defaultValue="1024" placeholder="Max MB" required />
-                <input name="priority" type="number" defaultValue="1" />
-                <button type="submit" className="vk-btn-grad" disabled={Boolean(actionBusy)}>Add Bucket</button>
-              </form>
-            </div>
-
-            <div style={cardStyle}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                <h3>Registered Buckets ({registry.buckets.length})</h3>
-                <button
-                  disabled={Boolean(actionBusy)}
-                  onClick={() =>
-                    void runAdminTask('Cleaning Up Expired Reservations...', async () => {
-                      const r = await api<{ released: number }>('/api/v1/admin/storage/reservations/cleanup', { method: 'POST' });
-                      setNotice(`Released ${r.released} expired reservations.`);
-                      await loadDashboardData();
-                    })
-                  }
-                >
-                  Cleanup Expired Reservations
-                </button>
-              </div>
-              {registry.buckets.map((b) => (
-                <div key={String(b.id)} style={{ padding: '10px 0', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                  <div>
-                    <strong>{String(b.bucket_name)}</strong> ({String(b.account_name)}) • Priority {Number(b.priority)}
-                    <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                      Used: {(Number(b.used_bytes) / 1048576).toFixed(2)} MB | Reserved: {(Number(b.reserved_bytes) / 1048576).toFixed(2)} MB | Max: {(Number(b.max_capacity_bytes) / 1048576).toFixed(0)} MB
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <StatusBadge status={String(b.health_status)} />
-                    <button
-                      disabled={Boolean(actionBusy)}
-                      onClick={() =>
-                        void runAdminTask(`Updating Bucket ${String(b.bucket_name)}...`, async () => {
-                          await api(`/api/v1/admin/storage/buckets/${b.id}`, {
-                            method: 'PATCH',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ isEnabled: !b.is_enabled }),
-                          });
-                          await loadDashboardData();
-                        })
-                      }
-                    >
-                      {b.is_enabled ? 'Disable' : 'Enable'}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+        {tab === 'storage' && (
+          <MultiCloudInfraTab
+            infra={infra}
+            actionBusy={actionBusy}
+            runAdminTask={runAdminTask}
+            api={api}
+            onRefresh={loadDashboardData}
+            setNotice={(msg) => setNotice(msg)}
+          />
         )}
 
         {tab === 'payments' && (

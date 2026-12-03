@@ -198,12 +198,24 @@ export async function assertR2UploadAllowed(env: VkshopEnv, incomingBytes: numbe
 
   try {
     const totals = await env.DB_CONTROL.prepare(
-      'SELECT COALESCE(SUM(used_bytes + reserved_bytes), 0) AS total_bytes FROM storage_buckets'
-    ).first<{ total_bytes: number }>();
+      `SELECT COALESCE(SUM(used_bytes + reserved_bytes), 0) AS total_bytes,
+              COALESCE(SUM(CASE WHEN is_enabled = 1 THEN MIN(max_capacity_bytes, ?) ELSE 0 END), 0) AS pooled_cap_bytes,
+              COUNT(DISTINCT CASE WHEN is_enabled = 1 THEN account_uuid END) AS active_accounts
+       FROM storage_buckets`
+    )
+      .bind(OFFICIAL_CLOUDFLARE_FREE_LIMITS.r2StorageBytes)
+      .first<{ total_bytes: number; pooled_cap_bytes: number; active_accounts: number }>();
     const currentTotal = Number(totals?.total_bytes ?? 0);
-    if (currentTotal + incomingBytes > rules.r2StorageBytesCap) {
+    const activeAccounts = Math.max(1, Number(totals?.active_accounts ?? 1));
+    const perAccountRuleCap = Number(rules.r2StorageBytesCap);
+    const effectivePoolCap =
+      Number(totals?.pooled_cap_bytes ?? 0) > 0
+        ? Math.min(Number(totals!.pooled_cap_bytes), activeAccounts * perAccountRuleCap)
+        : perAccountRuleCap;
+
+    if (currentTotal + incomingBytes > effectivePoolCap) {
       throw new AppError(
-        `R2 total free storage cap (${(rules.r2StorageBytesCap / 1024 ** 3).toFixed(1)} GB / 10 GB) would be exceeded. Upload rejected to maintain $0 cost.`,
+        `R2 pooled free storage cap (${(effectivePoolCap / 1024 ** 3).toFixed(2)} GB across ${activeAccounts} account(s), max 9.5 GB/account) would be exceeded. Add another Cloudflare account (+9.5 GB) to expand at $0 cost.`,
         507,
         'FREE_TIER_R2_STORAGE_LIMIT'
       );

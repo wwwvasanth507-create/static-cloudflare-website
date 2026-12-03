@@ -23,6 +23,15 @@ export interface CloudflareFreeTierRules {
 const MB = 1024 * 1024;
 const GB = 1024 * MB;
 
+/** Strict multi-account R2 & D1 free-tier per-account / per-resource ceilings ($0 plan) */
+export const STRICT_R2_BUCKET_CAP_BYTES = Math.floor(9.5 * GB); // 9.5 GB (10,200,547,328 bytes) max per Cloudflare account/bucket
+export const STRICT_R2_BUCKET_CAP_MB = Math.floor(STRICT_R2_BUCKET_CAP_BYTES / MB); // 9,728 MB
+export const STRICT_R2_MAX_BUCKETS_PER_ACCOUNT = 1; // Strictly 1 shared R2 bucket per Cloudflare account
+export const STRICT_D1_MAX_DATABASES_PER_ACCOUNT = 10;
+export const STRICT_D1_FREE_DAILY_READS = 4_500_000;
+export const STRICT_D1_FREE_DAILY_WRITES = 85_000;
+export const STRICT_D1_FREE_STORAGE_BYTES = Math.floor(4.5 * GB);
+
 export const OFFICIAL_CLOUDFLARE_FREE_LIMITS = {
   d1Databases: 10,
   d1DailyRowsRead: 5_000_000,

@@ -14,6 +14,7 @@ import { createOrderRoutes } from '../../order-service/src/index.ts';
 import { createPaymentRoutes } from '../../payment-service/src/index.ts';
 import { createSellerRoutes } from '../../seller-service/src/index.ts';
 import { createStorageRoutes } from '../../storage-service/src/index.ts';
+import { createInfraRoutes } from '../../infra-service/src/index.ts';
 import type { GatewayVariables, VkshopEnv } from './env.ts';
 import {
   assertAndRecordWorkerRequest,
@@ -53,7 +54,7 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
   const task = (async () => {
     try {
       const [ctrlOk, custOk, catOk, ordOk] = await Promise.all([
-        isShardUpToDate(env.DB_CONTROL, '0004_sessions'),
+        isShardUpToDate(env.DB_CONTROL, '0005_multi_account_infra'),
         isShardUpToDate(env.DB_CUSTOMERS, '0002_vkshop_features'),
         isShardUpToDate(env.DB_CATALOG, '0003_vkshop_features'),
         isShardUpToDate(env.DB_ORDERS, '0004_order_workflow'),
@@ -69,7 +70,7 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
           applyMigrations(env.DB_ANALYTICS, BUNDLED_MIGRATIONS.analytics),
         ]);
 
-        // Register primary R2 bucket binding if freshly provisioned
+        // Register primary account, 9.5 GB R2 bucket, and 6 bound primary D1 shards
         if (env.R2_PRIMARY) {
           await env.DB_CONTROL.batch([
             env.DB_CONTROL.prepare(
@@ -79,7 +80,16 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
             env.DB_CONTROL.prepare(
               `INSERT OR IGNORE INTO storage_buckets
                (id, account_uuid, bucket_name, endpoint_url, credential_ref, max_capacity_bytes, priority)
-               VALUES ('bkt-primary', 'acc-primary', 'vkshop-media-primary', 'https://r2.internal', 'primary_binding', 5368709120, 1)`
+               VALUES ('bkt-primary', 'acc-primary', 'vkshop-media-primary', 'https://r2.internal', 'primary_binding', 10200547328, 1)`
+            ),
+            env.DB_CONTROL.prepare(
+              `INSERT OR IGNORE INTO database_shards (id, account_uuid, domain_name, d1_database_id, binding_name, is_primary, verified_primary, priority, is_external_api, is_enabled)
+               VALUES ('shard-control-primary', 'acc-primary', 'control', 'vkshop-control-binding', 'DB_CONTROL', 1, 1, 1, 0, 1),
+                      ('shard-customers-primary', 'acc-primary', 'customers', 'vkshop-customers-binding', 'DB_CUSTOMERS', 1, 1, 1, 0, 1),
+                      ('shard-catalog-primary', 'acc-primary', 'catalog', 'vkshop-catalog-binding', 'DB_CATALOG', 1, 1, 1, 0, 1),
+                      ('shard-orders-primary', 'acc-primary', 'orders', 'vkshop-orders-binding', 'DB_ORDERS', 1, 1, 1, 0, 1),
+                      ('shard-inventory-primary', 'acc-primary', 'inventory', 'vkshop-inventory-binding', 'DB_INVENTORY', 1, 1, 1, 0, 1),
+                      ('shard-analytics-primary', 'acc-primary', 'analytics', 'vkshop-analytics-binding', 'DB_ANALYTICS', 1, 1, 1, 0, 1)`
             ),
           ]);
         }
@@ -462,6 +472,7 @@ export function createGatewayApp() {
   v1.route('/', createPaymentRoutes());
   v1.route('/', createSellerRoutes());
   v1.route('/', createAdminRoutes());
+  v1.route('/', createInfraRoutes());
   app.route('/api/v1', v1);
 
   // Authenticated WebSocket Real-Time Hub
