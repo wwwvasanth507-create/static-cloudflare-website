@@ -616,6 +616,97 @@ export class R2StorageRouter {
       credentials: creds,
     });
   }
+
+  /**
+   * Permanently deletes objects from R2 (primary binding or external S3/R2 buckets) and reclaims storage_objects / bucket used_bytes.
+   */
+  async deleteStoredObjects(params: { objectIds?: string[]; objectKeys?: string[] }): Promise<{ deletedCount: number; freedBytes: number }> {
+    const ids = Array.from(new Set((params.objectIds ?? []).filter(Boolean)));
+    const keys = Array.from(new Set((params.objectKeys ?? []).filter(Boolean)));
+    if (ids.length === 0 && keys.length === 0) return { deletedCount: 0, freedBytes: 0 };
+
+    const foundRows: Array<{ id: string; bucket_id: string; object_key: string; size_bytes: number }> = [];
+    for (const id of ids) {
+      const row = await this.controlDb
+        .prepare('SELECT id, bucket_id, object_key, size_bytes FROM storage_objects WHERE id = ?')
+        .bind(id)
+        .first<{ id: string; bucket_id: string; object_key: string; size_bytes: number }>();
+      if (row) foundRows.push(row);
+    }
+    for (const key of keys) {
+      if (foundRows.some((r) => r.object_key === key || r.id === key)) continue;
+      const row = await this.controlDb
+        .prepare('SELECT id, bucket_id, object_key, size_bytes FROM storage_objects WHERE object_key = ? OR id = ?')
+        .bind(key, key)
+        .first<{ id: string; bucket_id: string; object_key: string; size_bytes: number }>();
+      if (row) foundRows.push(row);
+    }
+
+    const bucketCache = new Map<string, StorageBucketRow | null>();
+    const freedByBucket = new Map<string, number>();
+    let deletedCount = 0;
+    let freedBytes = 0;
+
+    for (const obj of foundRows) {
+      let bucket = bucketCache.get(obj.bucket_id);
+      if (bucket === undefined) {
+        bucket = await this.controlDb
+          .prepare('SELECT * FROM storage_buckets WHERE id = ?')
+          .bind(obj.bucket_id)
+          .first<StorageBucketRow>();
+        bucketCache.set(obj.bucket_id, bucket ?? null);
+      }
+
+      try {
+        const creds = bucket ? this.resolveCredentials(bucket.credential_ref) : null;
+        if (creds && bucket) {
+          const signed = await signS3Request({
+            method: 'DELETE',
+            url: this.bucketObjectUrl(bucket, obj.object_key),
+            credentials: creds,
+          });
+          await this.fetchFn(signed.url, { method: 'DELETE', headers: signed.headers }).catch(() => {});
+        } else if (this.primaryBinding) {
+          await this.primaryBinding.delete(obj.object_key).catch(() => {});
+        }
+      } catch {
+        // Proceed with metadata cleanup even if R2 object was already absent
+      }
+
+      const sz = Math.max(0, Number(obj.size_bytes ?? 0));
+      freedBytes += sz;
+      freedByBucket.set(obj.bucket_id, (freedByBucket.get(obj.bucket_id) ?? 0) + sz);
+      deletedCount += 1;
+    }
+
+    // Also attempt raw key deletion on primary R2 if not tracked in storage_objects
+    if (this.primaryBinding) {
+      for (const rawKey of keys) {
+        if (!foundRows.some((r) => r.object_key === rawKey || r.id === rawKey)) {
+          await this.primaryBinding.delete(rawKey).catch(() => {});
+        }
+      }
+    }
+
+    const stmts: D1PreparedStatement[] = [];
+    for (const obj of foundRows) {
+      stmts.push(this.controlDb.prepare('DELETE FROM storage_objects WHERE id = ?').bind(obj.id));
+    }
+    for (const [bId, bBytes] of freedByBucket.entries()) {
+      if (bBytes > 0) {
+        stmts.push(
+          this.controlDb
+            .prepare('UPDATE storage_buckets SET used_bytes = MAX(0, used_bytes - ?) WHERE id = ?')
+            .bind(bBytes, bId)
+        );
+      }
+    }
+    if (stmts.length > 0) {
+      await this.controlDb.batch(stmts);
+    }
+
+    return { deletedCount, freedBytes };
+  }
 }
 
 export * from './sigv4.ts';

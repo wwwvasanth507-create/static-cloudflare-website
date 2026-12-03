@@ -16,6 +16,8 @@ import {
   releaseInventoryReservation,
 } from '../../inventory-service/src/index.ts';
 import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
+import { enqueueLiveWhatsAppActivity } from '../../notification-service/src/whatsapp.ts';
+import { scheduleCatalogSync } from '../../catalog-service/src/r2-catalog.ts';
 import { creditSellerForOrder, reverseSellerCreditForOrder } from '../../order-service/src/order-helpers.ts';
 
 async function markPaymentPaidAtomically(params: {
@@ -576,14 +578,25 @@ export function createPaymentRoutes() {
       ).bind(payment.order_id),
     ]);
 
-    await publishRealtimeEvent(c.env, 'verifier', 'NEW_PENDING_VERIFICATION', {
-      verificationId: verifId,
-      orderId: payment.order_id,
-      orderNumber: payment.order_number,
-      amountPaise: payment.amount_paise,
-      utrNumber: normalizedUtr,
-      customerName: session.name,
-    });
+    await Promise.all([
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'PAYMENT_SUBMITTED',
+        orderId: payment.order_id,
+        orderNumber: payment.order_number,
+        customerId: session.sub,
+        customerName: session.name,
+        messageText: `VKSHOP Payment Submitted: Reference/UTR ${normalizedUtr} (${formatINR(payment.amount_paise)}) for order ${payment.order_number} is now awaiting verification.`,
+        metadata: { utrNumber: normalizedUtr, amountPaise: payment.amount_paise },
+      }),
+      publishRealtimeEvent(c.env, 'verifier', 'NEW_PENDING_VERIFICATION', {
+        verificationId: verifId,
+        orderId: payment.order_id,
+        orderNumber: payment.order_number,
+        amountPaise: payment.amount_paise,
+        utrNumber: normalizedUtr,
+        customerName: session.name,
+      }),
+    ]);
 
     return c.json(
       okEnvelope(
@@ -806,10 +819,10 @@ export function createPaymentRoutes() {
     }
 
     const ordInfo = await c.env.DB_ORDERS.prepare(
-      'SELECT id, order_number, payment_channel, seller_id, total_paise FROM orders WHERE id = ?'
+      'SELECT id, order_number, customer_name, payment_channel, seller_id, total_paise FROM orders WHERE id = ?'
     )
       .bind(verif.order_id)
-      .first<{ id: string; order_number: string; payment_channel: string; seller_id: string | null; total_paise: number }>();
+      .first<{ id: string; order_number: string; customer_name: string; payment_channel: string; seller_id: string | null; total_paise: number }>();
 
     if (nextStatus === 'APPROVED') {
       if (ordInfo?.payment_channel === 'cod') {
@@ -849,7 +862,7 @@ export function createPaymentRoutes() {
         });
       }
 
-      // Notify Seller & Seller Verifier live that order is ready for acceptance
+      // Notify Seller & Customer + Live WhatsApp activity
       const sellerIdsRes = await c.env.DB_ORDERS.prepare(
         'SELECT DISTINCT COALESCE(seller_id, ?) AS sid FROM order_items WHERE order_id = ?'
       )
@@ -857,8 +870,25 @@ export function createPaymentRoutes() {
         .all<{ sid: string }>();
       const targets = new Set((sellerIdsRes.results ?? []).map((r) => r.sid));
       if (ordInfo?.seller_id) targets.add(ordInfo.seller_id);
+      const notifyPromises: Array<Promise<void>> = [
+        enqueueLiveWhatsAppActivity(c.env, {
+          eventType: 'PAYMENT_APPROVED',
+          orderId: verif.order_id,
+          orderNumber: ordInfo?.order_number || verif.order_id,
+          customerId: verif.customer_id,
+          customerName: ordInfo?.customer_name || 'Customer',
+          sellerId: ordInfo?.seller_id ?? null,
+          messageText: `Great news ${ordInfo?.customer_name || ''}! Payment for order ${ordInfo?.order_number || verif.order_id} (${formatINR(ordInfo?.total_paise || 0)}) is APPROVED by ${session.name} and confirmed with seller.`,
+          metadata: { utrNumber: verif.utr_number, verifier: session.name },
+        }).then(() => {}),
+        publishRealtimeEvent(c.env, `customer:${verif.customer_id}`, 'ORDER_STATUS_UPDATED', {
+          orderId: verif.order_id,
+          status: 'CONFIRMED',
+          paymentStatus: ordInfo?.payment_channel === 'cod' ? 'PENDING' : 'PAID',
+        }),
+      ];
       for (const sid of targets) {
-        await Promise.all([
+        notifyPromises.push(
           publishRealtimeEvent(c.env, `seller:${sid}`, 'ORDER_MOVED_TO_SELLER', {
             orderId: verif.order_id,
             orderNumber: ordInfo?.order_number,
@@ -868,10 +898,12 @@ export function createPaymentRoutes() {
             orderId: verif.order_id,
             orderNumber: ordInfo?.order_number,
             totalPaise: ordInfo?.total_paise,
-          }),
-        ]);
+          })
+        );
       }
+      await Promise.all(notifyPromises);
     } else if (nextStatus === 'REJECTED' || nextStatus === 'DISPUTED') {
+      const rejectReason = body.reason!.trim();
       await c.env.DB_ORDERS.batch([
         c.env.DB_ORDERS.prepare('UPDATE payments SET status = ? WHERE id = ?').bind(nextStatus, verif.payment_id),
         c.env.DB_ORDERS.prepare(
@@ -881,21 +913,49 @@ export function createPaymentRoutes() {
                admin_verified_by = ?,
                admin_verified_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                seller_acceptance_status = 'DECLINED',
+               seller_decision_reason = ?,
                order_status = CASE WHEN ? = 'REJECTED' THEN 'CANCELLED' ELSE order_status END,
                delivery_stage = CASE WHEN ? = 'REJECTED' THEN 'Payment Rejected' ELSE delivery_stage END,
                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
            WHERE id = ?`
-        ).bind(nextStatus, nextStatus, session.sub, nextStatus, nextStatus, verif.order_id),
+        ).bind(nextStatus, nextStatus, session.sub, rejectReason, nextStatus, nextStatus, verif.order_id),
+        c.env.DB_ORDERS.prepare(
+          `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
+           VALUES (?, ?, 'PAYMENT_PENDING', ?, ?, ?)`
+        ).bind(
+          `osh_${crypto.randomUUID()}`,
+          verif.order_id,
+          nextStatus === 'REJECTED' ? 'PAYMENT_REJECTED' : 'PAYMENT_DISPUTED',
+          session.sub,
+          `Payment ${nextStatus.toLowerCase()} by ${session.name}: ${rejectReason}`
+        ),
       ]);
       if (nextStatus === 'REJECTED') {
         await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId: verif.order_id });
         await reverseSellerCreditForOrder(c.env, verif.order_id);
       }
-      await publishRealtimeEvent(c.env, `customer:${verif.customer_id}`, 'PAYMENT_REJECTED', {
-        orderId: verif.order_id,
-        status: nextStatus,
-        reason: body.reason,
-      });
+      await Promise.all([
+        enqueueLiveWhatsAppActivity(c.env, {
+          eventType: 'PAYMENT_REJECTED',
+          orderId: verif.order_id,
+          orderNumber: ordInfo?.order_number || verif.order_id,
+          customerId: verif.customer_id,
+          customerName: ordInfo?.customer_name || 'Customer',
+          sellerId: ordInfo?.seller_id ?? null,
+          messageText: `VKSHOP Payment ${nextStatus}: Order ${ordInfo?.order_number || verif.order_id} was ${nextStatus.toLowerCase()}. Reason: ${rejectReason}`,
+          metadata: { reason: rejectReason, status: nextStatus },
+          notifyAdminBell: {
+            title: `Payment ${nextStatus}`,
+            message: `Order ${ordInfo?.order_number || verif.order_id} ${nextStatus}: ${rejectReason}`,
+            notifType: 'payment_rejected',
+          },
+        }),
+        publishRealtimeEvent(c.env, `customer:${verif.customer_id}`, 'PAYMENT_REJECTED', {
+          orderId: verif.order_id,
+          status: nextStatus,
+          reason: rejectReason,
+        }),
+      ]);
     }
 
     // Immutable audit record in Control DB
@@ -1021,6 +1081,10 @@ export function createPaymentRoutes() {
       ).bind(`aud_${crypto.randomUUID()}`, session.sub, session.role, JSON.stringify(body))
     );
     await c.env.DB_CONTROL.batch(stmts);
+    await Promise.all([
+      scheduleCatalogSync(c.env),
+      publishRealtimeEvent(c.env, 'public', 'PLATFORM_FEATURES_UPDATED', nextFeatures),
+    ]);
 
     return c.json(
       okEnvelope(

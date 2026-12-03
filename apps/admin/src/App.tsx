@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, GlobalLoadingIndicator, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, useTheme, vkApiFetch } from '@vkshop/ui';
+import { ErrorPanel, GlobalLoadingIndicator, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, getSessionToken, useTheme, vkApiFetch } from '@vkshop/ui';
 import { VkshopAdminTabs, type VkshopAdminSummary } from './VkshopAdminTabs.tsx';
 import { MultiCloudInfraTab, type InfraOverview } from './MultiCloudInfraTab.tsx';
 
@@ -40,7 +40,7 @@ export function App() {
   const [overview, setOverview] = useState<Record<string, unknown> | null>(null);
   const [vkSummary, setVkSummary] = useState<VkshopAdminSummary | null>(null);
   const [whatsappMsgs, setWhatsappMsgs] = useState<Array<Record<string, unknown>>>([]);
-  const [whatsappFilter, setWhatsappFilter] = useState('PENDING');
+  const [whatsappFilter, setWhatsappFilter] = useState('ALL');
   const [notifications, setNotifications] = useState<Array<Record<string, unknown>>>([]);
   const [infra, setInfra] = useState<InfraOverview | null>(null);
   const [registry, setRegistry] = useState<{
@@ -165,6 +165,36 @@ export function App() {
   useEffect(() => {
     if (user) void loadDashboardData();
   }, [user, whatsappFilter]);
+
+  // Live Admin WebSocket listener for new orders, WhatsApp activities, returns & store events
+  useEffect(() => {
+    if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role)) return;
+    const token = getSessionToken();
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/ws/realtime${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+    let ws: WebSocket | null = null;
+    let alive = true;
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.onmessage = (ev) => {
+        if (!alive) return;
+        try {
+          const msg = JSON.parse(String(ev.data)) as { event?: string };
+          if (msg.event && ['WHATSAPP_ACTIVITY', 'WHATSAPP_CLAIMED', 'WHATSAPP_UPDATED', 'NEW_ORDER', 'RETURN_REQUESTED', 'STORE_DELETED', 'SELLER_APPLIED', 'PLATFORM_FEATURES_UPDATED'].includes(msg.event)) {
+            void loadDashboardData();
+          }
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      // fallback polling remains available
+    }
+    return () => {
+      alive = false;
+      ws?.close();
+    };
+  }, [user]);
 
   if (loading) return <LoadingPanel label="Loading VKSHOP Super Admin Console..." />;
 

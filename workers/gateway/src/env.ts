@@ -26,6 +26,9 @@ export interface VkshopEnv {
   R2_ACCESS_KEY_IDS?: string;
   R2_SECRET_ACCESS_KEYS?: string;
   CF_API_TOKENS?: string;
+  WHATSAPP_CLOUD_TOKEN?: string;
+  WHATSAPP_PHONE_NUMBER_ID?: string;
+  WHATSAPP_WEBHOOK_URL?: string;
   [key: string]: unknown;
 }
 

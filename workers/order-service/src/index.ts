@@ -2,17 +2,15 @@ import { hasPermission } from '@vkshop/auth';
 import { enqueueOutboxEvent } from '@vkshop/database';
 import {
   AppError,
-  buildWhatsAppDeepLink,
   calculateOrderPricing,
   formatINR,
-  formatInternationalPhone,
   isProductAvailableInAddress,
   okEnvelope,
   type CouponRule,
 } from '@vkshop/shared';
-import { cartMutateSchema, checkoutCreateSchema } from '@vkshop/validation';
+import { cartMergeSchema, cartMutateSchema, checkoutCreateSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
-import { syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
+import { loadCatalogSnapshot, scheduleCatalogSync } from '../../catalog-service/src/r2-catalog.ts';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import {
   buildOrderInvoiceHtml,
@@ -25,6 +23,7 @@ import {
   reserveInventoryForOrder,
 } from '../../inventory-service/src/index.ts';
 import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
+import { enqueueLiveWhatsAppActivity } from '../../notification-service/src/whatsapp.ts';
 
 async function getOrCreateCartId(db: D1Database, customerId: string): Promise<string> {
   const existing = await db
@@ -37,35 +36,63 @@ async function getOrCreateCartId(db: D1Database, customerId: string): Promise<st
   return id;
 }
 
-export function createOrderRoutes() {
-  const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
-
-  // Persistent Cart APIs
-  app.get('/cart', async (c) => {
-    const session = c.get('session');
-    if (!session) throw new AppError('Sign in required to access cart.', 401, 'UNAUTHORIZED');
-    const cartId = await getOrCreateCartId(c.env.DB_ORDERS, session.sub);
-    const itemsRes = await c.env.DB_ORDERS.prepare('SELECT * FROM cart_items WHERE cart_id = ?')
+async function buildEnrichedDbCart(env: VkshopEnv, customerId: string) {
+  const cartId = await getOrCreateCartId(env.DB_ORDERS, customerId);
+  const [cartRow, itemsRes, catSnap] = await Promise.all([
+    env.DB_ORDERS.prepare('SELECT updated_at FROM carts WHERE id = ?').bind(cartId).first<{ updated_at: string }>(),
+    env.DB_ORDERS.prepare('SELECT * FROM cart_items WHERE cart_id = ? ORDER BY created_at ASC')
       .bind(cartId)
-      .all<{ id: string; product_id: string; variant_id: string | null; quantity: number }>();
+      .all<{ id: string; product_id: string; variant_id: string | null; quantity: number; created_at: string }>(),
+    loadCatalogSnapshot(env),
+  ]);
 
-    const enriched = [];
-    for (const row of itemsRes.results ?? []) {
-      const prod = await c.env.DB_CATALOG.prepare(
-        'SELECT id, sku, title_en, title_ta, brand, price_paise, mrp_paise, gst_bps FROM products WHERE id = ? AND is_active = 1'
+  const prodMap = new Map(catSnap.snapshot.products.map((p) => [p.id, p]));
+  const enriched = [];
+  for (const row of itemsRes.results ?? []) {
+    let prod: Record<string, unknown> | undefined = prodMap.get(row.product_id) as unknown as Record<string, unknown> | undefined;
+    if (!prod) {
+      const dbProd = await env.DB_CATALOG.prepare(
+        'SELECT id, sku, slug, title_en, title_ta, brand, seller_id, seller_name, price_paise, mrp_paise, gst_bps FROM products WHERE id = ? AND is_active = 1'
       )
         .bind(row.product_id)
         .first<Record<string, unknown>>();
-      if (!prod) continue;
-      enriched.push({
-        cartItemId: row.id,
-        productId: row.product_id,
-        variantId: row.variant_id,
-        quantity: row.quantity,
-        product: prod,
-      });
+      if (!dbProd) continue;
+      prod = { ...dbProd, media: [], variants: [], availableStock: 10 };
     }
-    return c.json(okEnvelope({ cartId, items: enriched }, c.get('requestId')));
+    if (row.variant_id && Array.isArray(prod.variants)) {
+      const v = (prod.variants as Array<{ id: string; variant_name?: string; price_paise?: number; mrp_paise?: number }>).find(
+        (x) => x.id === row.variant_id
+      );
+      if (v && typeof v.price_paise === 'number') {
+        prod = {
+          ...prod,
+          price_paise: v.price_paise,
+          mrp_paise: v.mrp_paise ?? prod.mrp_paise,
+          selectedVariantName: v.variant_name,
+        };
+      }
+    }
+    enriched.push({
+      cartItemId: row.id,
+      productId: row.product_id,
+      variantId: row.variant_id,
+      quantity: row.quantity,
+      product: prod,
+    });
+  }
+  return { cartId, updatedAt: cartRow?.updated_at ?? new Date().toISOString(), items: enriched };
+}
+
+export function createOrderRoutes() {
+  const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
+
+  // Persistent Cross-Device Live Cart APIs (0 Catalog D1 reads via R2 JSON snapshot!)
+  app.get('/cart', async (c) => {
+    const session = c.get('session');
+    if (!session) throw new AppError('Sign in required to access cart.', 401, 'UNAUTHORIZED');
+    const data = await buildEnrichedDbCart(c.env, session.sub);
+    c.header('Cache-Control', 'no-store');
+    return c.json(okEnvelope(data, c.get('requestId')));
   });
 
   app.post('/cart/items', async (c) => {
@@ -80,30 +107,167 @@ export function createOrderRoutes() {
       .bind(cartId, body.productId, body.variantId ?? '')
       .first<{ id: string; quantity: number }>();
 
-    if (existing) {
-      await c.env.DB_ORDERS.prepare('UPDATE cart_items SET quantity = ? WHERE id = ?')
-        .bind(body.quantity, existing.id)
-        .run();
-      return c.json(okEnvelope({ cartItemId: existing.id, quantity: body.quantity }, c.get('requestId')));
+    const nextQty = existing
+      ? body.mode === 'add'
+        ? Math.min(50, existing.quantity + body.quantity)
+        : body.quantity
+      : body.quantity;
+
+    let cartItemId = existing?.id ?? `ci_${crypto.randomUUID()}`;
+    await c.env.DB_ORDERS.batch([
+      existing
+        ? c.env.DB_ORDERS.prepare('UPDATE cart_items SET quantity = ? WHERE id = ?').bind(nextQty, existing.id)
+        : c.env.DB_ORDERS.prepare(
+            'INSERT INTO cart_items (id, cart_id, product_id, variant_id, quantity) VALUES (?, ?, ?, ?, ?)'
+          ).bind(cartItemId, cartId, body.productId, body.variantId ?? null, nextQty),
+      c.env.DB_ORDERS.prepare("UPDATE carts SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").bind(cartId),
+    ]);
+
+    const { snapshot } = await loadCatalogSnapshot(c.env);
+    const prod = snapshot.products.find((p) => p.id === body.productId);
+    const updatedCart = await buildEnrichedDbCart(c.env, session.sub);
+
+    const waPromise = enqueueLiveWhatsAppActivity(c.env, {
+      eventType: existing && body.mode !== 'add' ? 'UPDATED_CART' : 'ADDED_TO_CART',
+      orderId: cartId,
+      orderNumber: `CART-${body.productId.slice(0, 8).toUpperCase()}`,
+      customerId: session.sub,
+      customerName: session.name,
+      sellerId: prod?.seller_id ?? null,
+      messageText: `Hi ${session.name}, "${prod?.title_en || body.productId}" (Qty: ${nextQty}) is saved live in your VKSHOP cart across all your signed-in devices!`,
+      metadata: { productId: body.productId, quantity: nextQty },
+    });
+    const rtPromise = publishRealtimeEvent(c.env, `customer:${session.sub}`, 'CART_UPDATED', {
+      cartId,
+      action: existing ? 'UPDATED' : 'ADDED',
+      productId: body.productId,
+      quantity: nextQty,
+      updatedAt: updatedCart.updatedAt,
+    });
+    await Promise.all([waPromise, rtPromise]);
+
+    return c.json(
+      okEnvelope({ cartItemId, quantity: nextQty, cart: updatedCart }, c.get('requestId')),
+      existing ? 200 : 201
+    );
+  });
+
+  app.patch('/cart/items/:id', async (c) => {
+    const session = c.get('session');
+    if (!session) throw new AppError('Sign in required.', 401, 'UNAUTHORIZED');
+    const itemIdOrProdId = c.req.param('id');
+    const { quantity } = (await c.req.json()) as { quantity: number };
+    const cartId = await getOrCreateCartId(c.env.DB_ORDERS, session.sub);
+
+    if (Number(quantity) <= 0) {
+      await c.env.DB_ORDERS.batch([
+        c.env.DB_ORDERS.prepare('DELETE FROM cart_items WHERE (id = ? OR product_id = ?) AND cart_id = ?')
+          .bind(itemIdOrProdId, itemIdOrProdId, cartId),
+        c.env.DB_ORDERS.prepare("UPDATE carts SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").bind(cartId),
+      ]);
+      const updatedCart = await buildEnrichedDbCart(c.env, session.sub);
+      await Promise.all([
+        enqueueLiveWhatsAppActivity(c.env, {
+          eventType: 'REMOVED_FROM_CART',
+          orderId: cartId,
+          orderNumber: 'CART-UPDATE',
+          customerId: session.sub,
+          customerName: session.name,
+          messageText: `Hi ${session.name}, an item was removed from your VKSHOP cart. Remaining items: ${updatedCart.items.length}.`,
+        }),
+        publishRealtimeEvent(c.env, `customer:${session.sub}`, 'CART_UPDATED', { cartId, action: 'REMOVED' }),
+      ]);
+      return c.json(okEnvelope({ removed: true, cart: updatedCart }, c.get('requestId')));
     }
 
-    const id = `ci_${crypto.randomUUID()}`;
-    await c.env.DB_ORDERS.prepare(
-      'INSERT INTO cart_items (id, cart_id, product_id, variant_id, quantity) VALUES (?, ?, ?, ?, ?)'
-    )
-      .bind(id, cartId, body.productId, body.variantId ?? null, body.quantity)
+    const q = Math.min(50, Math.max(1, Math.round(Number(quantity))));
+    await c.env.DB_ORDERS.batch([
+      c.env.DB_ORDERS.prepare('UPDATE cart_items SET quantity = ? WHERE (id = ? OR product_id = ?) AND cart_id = ?')
+        .bind(q, itemIdOrProdId, itemIdOrProdId, cartId),
+      c.env.DB_ORDERS.prepare("UPDATE carts SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").bind(cartId),
+    ]);
+    const updatedCart = await buildEnrichedDbCart(c.env, session.sub);
+    await Promise.all([
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'UPDATED_CART',
+        orderId: cartId,
+        orderNumber: 'CART-UPDATE',
+        customerId: session.sub,
+        customerName: session.name,
+        messageText: `Hi ${session.name}, your VKSHOP cart item quantity was updated to ${q} and synced across your devices.`,
+      }),
+      publishRealtimeEvent(c.env, `customer:${session.sub}`, 'CART_UPDATED', { cartId, action: 'UPDATED', quantity: q }),
+    ]);
+    return c.json(okEnvelope({ updated: true, quantity: q, cart: updatedCart }, c.get('requestId')));
+  });
+
+  app.post('/cart/merge', async (c) => {
+    const session = c.get('session');
+    if (!session) throw new AppError('Sign in required.', 401, 'UNAUTHORIZED');
+    const body = cartMergeSchema.parse(await c.req.json());
+    const cartId = await getOrCreateCartId(c.env.DB_ORDERS, session.sub);
+
+    for (const item of body.items) {
+      const existing = await c.env.DB_ORDERS.prepare(
+        'SELECT id, quantity FROM cart_items WHERE cart_id = ? AND product_id = ? AND IFNULL(variant_id, \'\') = ?'
+      )
+        .bind(cartId, item.productId, item.variantId ?? '')
+        .first<{ id: string; quantity: number }>();
+      if (existing) {
+        await c.env.DB_ORDERS.prepare('UPDATE cart_items SET quantity = ? WHERE id = ?')
+          .bind(Math.min(50, Math.max(existing.quantity, item.quantity)), existing.id)
+          .run();
+      } else {
+        await c.env.DB_ORDERS.prepare(
+          'INSERT INTO cart_items (id, cart_id, product_id, variant_id, quantity) VALUES (?, ?, ?, ?, ?)'
+        )
+          .bind(`ci_${crypto.randomUUID()}`, cartId, item.productId, item.variantId ?? null, item.quantity)
+          .run();
+      }
+    }
+    await c.env.DB_ORDERS.prepare("UPDATE carts SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
+      .bind(cartId)
       .run();
-    return c.json(okEnvelope({ cartItemId: id, quantity: body.quantity }, c.get('requestId')), 201);
+    const updatedCart = await buildEnrichedDbCart(c.env, session.sub);
+    await publishRealtimeEvent(c.env, `customer:${session.sub}`, 'CART_UPDATED', { cartId, action: 'MERGED' });
+    return c.json(okEnvelope(updatedCart, c.get('requestId')));
   });
 
   app.delete('/cart/items/:id', async (c) => {
     const session = c.get('session');
     if (!session) throw new AppError('Sign in required.', 401, 'UNAUTHORIZED');
     const cartId = await getOrCreateCartId(c.env.DB_ORDERS, session.sub);
-    await c.env.DB_ORDERS.prepare('DELETE FROM cart_items WHERE id = ? AND cart_id = ?')
-      .bind(c.req.param('id'), cartId)
-      .run();
-    return c.json(okEnvelope({ removed: true }, c.get('requestId')));
+    const idOrProd = c.req.param('id');
+    await c.env.DB_ORDERS.batch([
+      c.env.DB_ORDERS.prepare('DELETE FROM cart_items WHERE (id = ? OR product_id = ?) AND cart_id = ?')
+        .bind(idOrProd, idOrProd, cartId),
+      c.env.DB_ORDERS.prepare("UPDATE carts SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").bind(cartId),
+    ]);
+    const updatedCart = await buildEnrichedDbCart(c.env, session.sub);
+    await Promise.all([
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'REMOVED_FROM_CART',
+        orderId: cartId,
+        orderNumber: 'CART-REMOVE',
+        customerId: session.sub,
+        customerName: session.name,
+        messageText: `Hi ${session.name}, item removed from your VKSHOP cart. Items in cart: ${updatedCart.items.length}.`,
+      }),
+      publishRealtimeEvent(c.env, `customer:${session.sub}`, 'CART_UPDATED', { cartId, action: 'REMOVED' }),
+    ]);
+    return c.json(okEnvelope({ removed: true, cart: updatedCart }, c.get('requestId')));
+  });
+
+  app.delete('/cart', async (c) => {
+    const session = c.get('session');
+    if (!session) throw new AppError('Sign in required.', 401, 'UNAUTHORIZED');
+    const cartId = await getOrCreateCartId(c.env.DB_ORDERS, session.sub);
+    await c.env.DB_ORDERS.batch([
+      c.env.DB_ORDERS.prepare('DELETE FROM cart_items WHERE cart_id = ?').bind(cartId),
+      c.env.DB_ORDERS.prepare("UPDATE carts SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").bind(cartId),
+    ]);
+    await publishRealtimeEvent(c.env, `customer:${session.sub}`, 'CART_UPDATED', { cartId, action: 'CLEARED' });
+    return c.json(okEnvelope({ cleared: true }, c.get('requestId')));
   });
 
   // Checkout — Server-side integer paise calculation + Inventory reservation + Transactional Order & Payment write
@@ -505,25 +669,22 @@ export function createOrderRoutes() {
       // Enqueue Live Multi-Admin WhatsApp Message + Admin Bell Notification
       const waPhone = shippingAddress.contactNumber ?? shippingAddress.phone ?? '';
       const waText = `Namaste ${session.name}! Your VKSHOP order ${orderNumber} (${formatINR(pricing.totalPaise)}) has been received via ${body.paymentMethod.toUpperCase()}. Track ID: ${trackingNumber}. Thank you for shopping with VKSHOP!`;
-      await c.env.DB_CONTROL.batch([
-        c.env.DB_CONTROL.prepare(
-          `INSERT INTO whatsapp_messages (id, order_id, order_number, customer_name, customer_phone, formatted_phone, message_text, deep_link)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          `wa_${crypto.randomUUID()}`,
-          orderId,
-          orderNumber,
-          session.name,
-          waPhone,
-          formatInternationalPhone(waPhone),
-          waText,
-          buildWhatsAppDeepLink(waPhone, waText)
-        ),
-        c.env.DB_CONTROL.prepare(
-          `INSERT INTO admin_notifications (id, title, message, notif_type, related_id)
-           VALUES (?, 'New Order Received', ?, 'order_created', ?)`
-        ).bind(`notif_${crypto.randomUUID()}`, `Order ${orderNumber} (${formatINR(pricing.totalPaise)}) placed by ${session.name}`, orderId),
-      ]);
+      await enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'ORDER_PLACED',
+        orderId,
+        orderNumber,
+        customerId: session.sub,
+        customerName: session.name,
+        customerPhone: waPhone,
+        sellerId: primarySellerId,
+        messageText: waText,
+        metadata: { totalPaise: pricing.totalPaise, paymentMethod: body.paymentMethod, trackingNumber },
+        notifyAdminBell: {
+          title: 'New Order Received',
+          message: `Order ${orderNumber} (${formatINR(pricing.totalPaise)}) placed by ${session.name}`,
+          notifType: 'order_created',
+        },
+      });
 
       await enqueueOutboxEvent(c.env.DB_ORDERS, {
         aggregateType: 'order',
@@ -532,15 +693,25 @@ export function createOrderRoutes() {
         payload: { orderId, orderNumber, totalPaise: pricing.totalPaise, paymentMethod: body.paymentMethod },
       });
 
-      // Clear DB cart items for customer
+      // Clear DB cart items for customer & notify all connected customer devices live
       const cartRow = await c.env.DB_ORDERS.prepare('SELECT id FROM carts WHERE customer_id = ?')
         .bind(session.sub)
         .first<{ id: string }>();
       if (cartRow) {
-        await c.env.DB_ORDERS.prepare('DELETE FROM cart_items WHERE cart_id = ?').bind(cartRow.id).run();
+        await c.env.DB_ORDERS.batch([
+          c.env.DB_ORDERS.prepare('DELETE FROM cart_items WHERE cart_id = ?').bind(cartRow.id),
+          c.env.DB_ORDERS.prepare("UPDATE carts SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").bind(cartRow.id),
+        ]);
       }
-      await syncCatalogToR2Snapshot(c.env);
+      let execCtx: { waitUntil?: (p: Promise<unknown>) => void } | null = null;
+      try {
+        execCtx = c.executionCtx;
+      } catch {
+        execCtx = null;
+      }
       await Promise.all([
+        scheduleCatalogSync(c.env, execCtx),
+        publishRealtimeEvent(c.env, `customer:${session.sub}`, 'CART_UPDATED', { action: 'CHECKOUT_CLEARED' }),
         publishRealtimeEvent(c.env, 'admin:all', 'NEW_ORDER', {
           orderId,
           orderNumber,
@@ -586,7 +757,17 @@ export function createOrderRoutes() {
     const session = c.get('session');
     if (!session) throw new AppError('Authentication required.', 401, 'UNAUTHORIZED');
     const res = await c.env.DB_ORDERS.prepare(
-      'SELECT * FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 50'
+      `SELECT o.*,
+              pv.decision_reason AS payment_rejection_reason,
+              pv.verification_status AS payment_verification_status,
+              (SELECT rr.status FROM return_requests rr WHERE rr.order_id = o.id ORDER BY rr.created_at DESC LIMIT 1) AS return_status,
+              (SELECT rr.reason FROM return_requests rr WHERE rr.order_id = o.id ORDER BY rr.created_at DESC LIMIT 1) AS return_reason,
+              (SELECT rr.admin_note FROM return_requests rr WHERE rr.order_id = o.id ORDER BY rr.created_at DESC LIMIT 1) AS return_admin_note,
+              (SELECT osh.note FROM order_status_history osh WHERE osh.order_id = o.id ORDER BY osh.created_at DESC LIMIT 1) AS latest_status_note
+       FROM orders o
+       LEFT JOIN payment_verifications pv ON pv.order_id = o.id
+       WHERE o.customer_id = ?
+       ORDER BY o.created_at DESC LIMIT 50`
     )
       .bind(session.sub)
       .all();
@@ -606,19 +787,29 @@ export function createOrderRoutes() {
       throw new AppError('Forbidden.', 403, 'FORBIDDEN');
     }
 
-    const [items, history, payments] = await Promise.all([
+    const [items, history, payments, verifRow, returnRows] = await Promise.all([
       c.env.DB_ORDERS.prepare('SELECT * FROM order_items WHERE order_id = ?').bind(order.id).all(),
       c.env.DB_ORDERS.prepare('SELECT * FROM order_status_history WHERE order_id = ? ORDER BY created_at ASC').bind(order.id).all(),
       c.env.DB_ORDERS.prepare('SELECT id, provider, amount_paise, status, upi_uri, expires_at, created_at FROM payments WHERE order_id = ?').bind(order.id).all(),
+      c.env.DB_ORDERS.prepare('SELECT id, utr_number, verification_status, verifier_name, decision_reason, submitted_at, verified_at FROM payment_verifications WHERE order_id = ?')
+        .bind(order.id)
+        .first<Record<string, unknown>>(),
+      c.env.DB_ORDERS.prepare('SELECT * FROM return_requests WHERE order_id = ? ORDER BY created_at DESC').bind(order.id).all(),
     ]);
 
     return c.json(
       okEnvelope(
         {
-          order,
+          order: {
+            ...order,
+            payment_rejection_reason: verifRow?.decision_reason ?? null,
+            payment_verification_status: verifRow?.verification_status ?? null,
+          },
           items: items.results ?? [],
           history: history.results ?? [],
           payments: payments.results ?? [],
+          verification: verifRow,
+          returnRequests: returnRows.results ?? [],
         },
         c.get('requestId')
       )
@@ -628,9 +819,11 @@ export function createOrderRoutes() {
   app.post('/orders/:id/cancel', async (c) => {
     const session = c.get('session');
     if (!session) throw new AppError('Authentication required.', 401, 'UNAUTHORIZED');
+    const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+    const reason = body.reason?.trim() || 'Cancelled by requester';
     const order = await c.env.DB_ORDERS.prepare('SELECT * FROM orders WHERE id = ?')
       .bind(c.req.param('id'))
-      .first<{ id: string; customer_id: string; order_status: string }>();
+      .first<{ id: string; order_number: string; customer_id: string; customer_name: string; seller_id: string | null; order_status: string }>();
     if (!order) throw new AppError('Order not found.', 404, 'ORDER_NOT_FOUND');
     if (order.customer_id !== session.sub && !hasPermission(session.role, 'orders:update')) {
       throw new AppError('Forbidden.', 403, 'FORBIDDEN');
@@ -641,17 +834,34 @@ export function createOrderRoutes() {
 
     await c.env.DB_ORDERS.batch([
       c.env.DB_ORDERS.prepare(
-        `UPDATE orders SET order_status = 'CANCELLED', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
-      ).bind(order.id),
+        `UPDATE orders SET order_status = 'CANCELLED', delivery_stage = 'Cancelled', seller_decision_reason = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
+      ).bind(reason, order.id),
       c.env.DB_ORDERS.prepare(
         `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
-         VALUES (?, ?, ?, 'CANCELLED', ?, 'Cancelled by requester')`
-      ).bind(`osh_${crypto.randomUUID()}`, order.id, order.order_status, session.sub),
+         VALUES (?, ?, ?, 'CANCELLED', ?, ?)`
+      ).bind(`osh_${crypto.randomUUID()}`, order.id, order.order_status, session.sub, reason),
     ]);
     await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId: order.id });
     await reverseSellerCreditForOrder(c.env, order.id);
-    await syncCatalogToR2Snapshot(c.env);
-    return c.json(okEnvelope({ cancelled: true, orderId: order.id }, c.get('requestId')));
+    await Promise.all([
+      scheduleCatalogSync(c.env),
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'CANCELLED',
+        orderId: order.id,
+        orderNumber: order.order_number,
+        customerId: order.customer_id,
+        customerName: order.customer_name,
+        sellerId: order.seller_id,
+        messageText: `VKSHOP Alert: Order ${order.order_number} has been CANCELLED. Reason: ${reason}`,
+        metadata: { reason },
+      }),
+      publishRealtimeEvent(c.env, `customer:${order.customer_id}`, 'ORDER_STATUS_UPDATED', {
+        orderId: order.id,
+        status: 'CANCELLED',
+        reason,
+      }),
+    ]);
+    return c.json(okEnvelope({ cancelled: true, orderId: order.id, reason }, c.get('requestId')));
   });
 
   app.post('/orders/:id/return', async (c) => {
@@ -665,9 +875,9 @@ export function createOrderRoutes() {
       throw new AppError('Return system is currently disabled by Admin.', 403, 'RETURNS_DISABLED');
     }
     const orderId = c.req.param('id');
-    const order = await c.env.DB_ORDERS.prepare('SELECT id, customer_id, seller_id FROM orders WHERE id = ?')
+    const order = await c.env.DB_ORDERS.prepare('SELECT id, order_number, customer_id, customer_name, seller_id FROM orders WHERE id = ?')
       .bind(orderId)
-      .first<{ id: string; customer_id: string; seller_id: string | null }>();
+      .first<{ id: string; order_number: string; customer_id: string; customer_name: string; seller_id: string | null }>();
     if (!order || order.customer_id !== session.sub) {
       throw new AppError('Order not found.', 404, 'ORDER_NOT_FOUND');
     }
@@ -679,7 +889,30 @@ export function createOrderRoutes() {
         `INSERT INTO return_requests (id, order_id, order_item_id, customer_id, seller_id, reason)
          VALUES (?, ?, ?, ?, ?, ?)`
       ).bind(retId, order.id, orderItemId || order.id, session.sub, order.seller_id ?? 'store-vkshop-official', reason.trim()),
-      c.env.DB_ORDERS.prepare("UPDATE orders SET delivery_stage = 'Returned' WHERE id = ?").bind(order.id),
+      c.env.DB_ORDERS.prepare("UPDATE orders SET delivery_stage = 'Return Requested', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").bind(order.id),
+      c.env.DB_ORDERS.prepare(
+        `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
+         VALUES (?, ?, 'DELIVERED', 'RETURN_REQUESTED', ?, ?)`
+      ).bind(`osh_${crypto.randomUUID()}`, order.id, session.sub, `Return requested: ${reason.trim()}`),
+    ]);
+    await Promise.all([
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'RETURN_REQUESTED',
+        orderId: order.id,
+        orderNumber: order.order_number,
+        customerId: order.customer_id,
+        customerName: order.customer_name,
+        sellerId: order.seller_id,
+        messageText: `VKSHOP Return Requested for order ${order.order_number}. Reason: ${reason.trim()}.`,
+        metadata: { returnId: retId, reason: reason.trim() },
+        notifyAdminBell: {
+          title: 'New Return Request',
+          message: `Order ${order.order_number} return requested: ${reason.trim()}`,
+          notifType: 'return_requested',
+        },
+      }),
+      publishRealtimeEvent(c.env, 'admin:all', 'RETURN_REQUESTED', { orderId: order.id, returnId: retId }),
+      publishRealtimeEvent(c.env, `customer:${order.customer_id}`, 'ORDER_STATUS_UPDATED', { orderId: order.id, status: 'RETURN_REQUESTED' }),
     ]);
     return c.json(okEnvelope({ id: retId, status: 'Pending' }, c.get('requestId')), 201);
   });
@@ -695,12 +928,14 @@ export function createOrderRoutes() {
     if (order.customer_id !== session.sub && !hasPermission(session.role, 'orders:read')) {
       throw new AppError('Forbidden.', 403, 'FORBIDDEN');
     }
-    const [itemsRes, storeRow, verifRow] = await Promise.all([
+    const [itemsRes, storeRow, verifRow, historyRes, returnRes] = await Promise.all([
       c.env.DB_ORDERS.prepare('SELECT * FROM order_items WHERE order_id = ?').bind(order.id).all(),
       c.env.DB_CONTROL.prepare('SELECT id, store_name, store_address, store_contact FROM store_profiles WHERE id = ?')
         .bind(String(order.seller_id || 'store-vkshop-official'))
         .first<Record<string, unknown>>(),
-      c.env.DB_ORDERS.prepare('SELECT utr_number FROM payment_verifications WHERE order_id = ?').bind(order.id).first(),
+      c.env.DB_ORDERS.prepare('SELECT utr_number, verification_status, decision_reason FROM payment_verifications WHERE order_id = ?').bind(order.id).first(),
+      c.env.DB_ORDERS.prepare('SELECT * FROM order_status_history WHERE order_id = ? ORDER BY created_at ASC').bind(order.id).all(),
+      c.env.DB_ORDERS.prepare('SELECT * FROM return_requests WHERE order_id = ? ORDER BY created_at DESC').bind(order.id).all(),
     ]);
     const format = (c.req.query('format') || 'pdf').toLowerCase();
     const orderNum = String(order.order_number || order.id);
@@ -709,6 +944,8 @@ export function createOrderRoutes() {
       items: itemsRes.results ?? [],
       store: storeRow,
       verification: verifRow,
+      history: historyRes.results ?? [],
+      returnRequests: returnRes.results ?? [],
     };
     if (format === 'html') {
       const html = buildOrderInvoiceHtml(input);
@@ -716,6 +953,7 @@ export function createOrderRoutes() {
         status: 200,
         headers: {
           'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'private, no-store, no-cache',
           'Content-Disposition': `attachment; filename="VKSHOP-Invoice-${orderNum}.html"`,
         },
       });
@@ -726,6 +964,7 @@ export function createOrderRoutes() {
       status: 200,
       headers: {
         'Content-Type': 'application/pdf',
+        'Cache-Control': 'private, no-store, no-cache',
         'Content-Disposition': `attachment; filename="VKSHOP-Invoice-${orderNum}.pdf"`,
       },
     });
@@ -737,17 +976,21 @@ export function createOrderRoutes() {
       throw new AppError('Forbidden.', 403, 'FORBIDDEN');
     }
     const body = (await c.req.json()) as { status: string; note?: string };
-    const allowed = ['CONFIRMED', 'PACKED', 'SHIPPED', 'DELIVERED', 'CANCELLED', 'REFUNDED'];
+    const allowed = ['CONFIRMED', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED', 'REFUNDED'];
     if (!allowed.includes(body.status)) {
       throw new AppError('Invalid order status.', 400, 'INVALID_STATUS');
     }
     const order = await c.env.DB_ORDERS.prepare(
-      'SELECT id, customer_id, order_status, payment_status, payment_channel, admin_verified_status FROM orders WHERE id = ?'
+      'SELECT id, order_number, customer_id, customer_name, seller_id, tracking_number, order_status, payment_status, payment_channel, admin_verified_status FROM orders WHERE id = ?'
     )
       .bind(c.req.param('id'))
       .first<{
         id: string;
+        order_number: string;
         customer_id: string;
+        customer_name: string;
+        seller_id: string | null;
+        tracking_number: string | null;
         order_status: string;
         payment_status: string;
         payment_channel: string;
@@ -756,7 +999,7 @@ export function createOrderRoutes() {
     if (!order) throw new AppError('Order not found.', 404, 'ORDER_NOT_FOUND');
 
     const isCodVerified = order.payment_channel === 'cod' && order.admin_verified_status === 'APPROVED';
-    if (['CONFIRMED', 'PACKED', 'SHIPPED', 'DELIVERED'].includes(body.status) && order.payment_status !== 'PAID' && !isCodVerified) {
+    if (['CONFIRMED', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED'].includes(body.status) && order.payment_status !== 'PAID' && !isCodVerified) {
       throw new AppError(
         'Cannot advance order fulfillment before authoritative payment verification (PAID).',
         409,
@@ -768,19 +1011,22 @@ export function createOrderRoutes() {
       CONFIRMED: 'Confirmed',
       PACKED: 'Packed',
       SHIPPED: 'Shipped',
+      OUT_FOR_DELIVERY: 'Out For Delivery',
       DELIVERED: 'Delivered',
       CANCELLED: 'Cancelled',
       REFUNDED: 'Refunded',
     };
+    const dbStatus = body.status === 'OUT_FOR_DELIVERY' ? 'SHIPPED' : body.status;
     const markCodPaid = body.status === 'DELIVERED' && order.payment_channel === 'cod';
     const stmts: D1PreparedStatement[] = [
       c.env.DB_ORDERS.prepare(
         `UPDATE orders
          SET order_status = ?, delivery_stage = ?,
+             seller_decision_reason = CASE WHEN ? = 'CANCELLED' AND ? IS NOT NULL THEN ? ELSE seller_decision_reason END,
              payment_status = CASE WHEN ? = 1 THEN 'PAID' ELSE payment_status END,
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = ?`
-      ).bind(body.status, stageMap[body.status] ?? body.status, markCodPaid ? 1 : 0, order.id),
+      ).bind(dbStatus, stageMap[body.status] ?? body.status, body.status, body.note ?? null, body.note ?? null, markCodPaid ? 1 : 0, order.id),
       c.env.DB_ORDERS.prepare(
         `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
          VALUES (?, ?, ?, ?, ?, ?)`
@@ -802,12 +1048,31 @@ export function createOrderRoutes() {
       await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId: order.id });
     }
 
-    await publishRealtimeEvent(c.env, `customer:${order.customer_id}`, 'ORDER_STATUS_UPDATED', {
-      orderId: order.id,
-      status: body.status,
-    });
+    const statusMsg =
+      body.status === 'CANCELLED' || body.status === 'REFUNDED'
+        ? `VKSHOP Update: Order ${order.order_number} is ${stageMap[body.status]}.${body.note ? ` Reason: ${body.note}` : ''}`
+        : `VKSHOP Live Update: Order ${order.order_number} is now ${stageMap[body.status]}! Tracking: ${order.tracking_number || 'Pending'}${body.note ? ` (${body.note})` : ''}`;
 
-    return c.json(okEnvelope({ orderId: order.id, status: body.status }, c.get('requestId')));
+    await Promise.all([
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: body.status,
+        orderId: order.id,
+        orderNumber: order.order_number,
+        customerId: order.customer_id,
+        customerName: order.customer_name,
+        sellerId: order.seller_id,
+        messageText: statusMsg,
+        metadata: { status: body.status, reason: body.note ?? null },
+      }),
+      publishRealtimeEvent(c.env, `customer:${order.customer_id}`, 'ORDER_STATUS_UPDATED', {
+        orderId: order.id,
+        status: dbStatus,
+        stage: stageMap[body.status],
+        reason: body.note ?? null,
+      }),
+    ]);
+
+    return c.json(okEnvelope({ orderId: order.id, status: dbStatus, stage: stageMap[body.status] }, c.get('requestId')));
   });
 
   app.get('/admin/orders', async (c) => {

@@ -54,7 +54,7 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
   const task = (async () => {
     try {
       const [ctrlOk, custOk, catOk, ordOk] = await Promise.all([
-        isShardUpToDate(env.DB_CONTROL, '0005_multi_account_infra'),
+        isShardUpToDate(env.DB_CONTROL, '0006_live_whatsapp_cart_sync'),
         isShardUpToDate(env.DB_CUSTOMERS, '0002_vkshop_features'),
         isShardUpToDate(env.DB_CATALOG, '0003_vkshop_features'),
         isShardUpToDate(env.DB_ORDERS, '0004_order_workflow'),
@@ -69,30 +69,30 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
           applyMigrations(env.DB_INVENTORY, BUNDLED_MIGRATIONS.inventory),
           applyMigrations(env.DB_ANALYTICS, BUNDLED_MIGRATIONS.analytics),
         ]);
+      }
 
-        // Register primary account, 9.5 GB R2 bucket, and 6 bound primary D1 shards
-        if (env.R2_PRIMARY) {
-          await env.DB_CONTROL.batch([
-            env.DB_CONTROL.prepare(
-              `INSERT OR IGNORE INTO cloudflare_accounts (id, account_name, cloudflare_account_id, credential_ref, priority)
-               VALUES ('acc-primary', 'Primary Cloudflare Account', 'primary-worker-account', 'primary_binding', 1)`
-            ),
-            env.DB_CONTROL.prepare(
-              `INSERT OR IGNORE INTO storage_buckets
-               (id, account_uuid, bucket_name, endpoint_url, credential_ref, max_capacity_bytes, priority)
-               VALUES ('bkt-primary', 'acc-primary', 'vkshop-media-primary', 'https://r2.internal', 'primary_binding', 10200547328, 1)`
-            ),
-            env.DB_CONTROL.prepare(
-              `INSERT OR IGNORE INTO database_shards (id, account_uuid, domain_name, d1_database_id, binding_name, is_primary, verified_primary, priority, is_external_api, is_enabled)
-               VALUES ('shard-control-primary', 'acc-primary', 'control', 'vkshop-control-binding', 'DB_CONTROL', 1, 1, 1, 0, 1),
-                      ('shard-customers-primary', 'acc-primary', 'customers', 'vkshop-customers-binding', 'DB_CUSTOMERS', 1, 1, 1, 0, 1),
-                      ('shard-catalog-primary', 'acc-primary', 'catalog', 'vkshop-catalog-binding', 'DB_CATALOG', 1, 1, 1, 0, 1),
-                      ('shard-orders-primary', 'acc-primary', 'orders', 'vkshop-orders-binding', 'DB_ORDERS', 1, 1, 1, 0, 1),
-                      ('shard-inventory-primary', 'acc-primary', 'inventory', 'vkshop-inventory-binding', 'DB_INVENTORY', 1, 1, 1, 0, 1),
-                      ('shard-analytics-primary', 'acc-primary', 'analytics', 'vkshop-analytics-binding', 'DB_ANALYTICS', 1, 1, 1, 0, 1)`
-            ),
-          ]);
-        }
+      // Register primary account, 9.5 GB R2 bucket, and 6 bound primary D1 shards even if migrations were pre-applied
+      if (env.R2_PRIMARY) {
+        await env.DB_CONTROL.batch([
+          env.DB_CONTROL.prepare(
+            `INSERT OR IGNORE INTO cloudflare_accounts (id, account_name, cloudflare_account_id, credential_ref, priority)
+             VALUES ('acc-primary', 'Primary Cloudflare Account', 'primary-worker-account', 'primary_binding', 1)`
+          ),
+          env.DB_CONTROL.prepare(
+            `INSERT OR IGNORE INTO storage_buckets
+             (id, account_uuid, bucket_name, endpoint_url, credential_ref, max_capacity_bytes, priority)
+             VALUES ('bkt-primary', 'acc-primary', 'vkshop-media-primary', 'https://r2.internal', 'primary_binding', 10200547328, 1)`
+          ),
+          env.DB_CONTROL.prepare(
+            `INSERT OR IGNORE INTO database_shards (id, account_uuid, domain_name, d1_database_id, binding_name, is_primary, verified_primary, priority, is_external_api, is_enabled)
+             VALUES ('shard-control-primary', 'acc-primary', 'control', 'vkshop-control-binding', 'DB_CONTROL', 1, 1, 1, 0, 1),
+                    ('shard-customers-primary', 'acc-primary', 'customers', 'vkshop-customers-binding', 'DB_CUSTOMERS', 1, 1, 1, 0, 1),
+                    ('shard-catalog-primary', 'acc-primary', 'catalog', 'vkshop-catalog-binding', 'DB_CATALOG', 1, 1, 1, 0, 1),
+                    ('shard-orders-primary', 'acc-primary', 'orders', 'vkshop-orders-binding', 'DB_ORDERS', 1, 1, 1, 0, 1),
+                    ('shard-inventory-primary', 'acc-primary', 'inventory', 'vkshop-inventory-binding', 'DB_INVENTORY', 1, 1, 1, 0, 1),
+                    ('shard-analytics-primary', 'acc-primary', 'analytics', 'vkshop-analytics-binding', 'DB_ANALYTICS', 1, 1, 1, 0, 1)`
+          ),
+        ]);
       }
       INITIALIZED_CONTROLS.add(env.DB_CONTROL);
     } finally {
@@ -189,7 +189,12 @@ export function createGatewayApp() {
     };
 
     await next();
-    await flushCountersToR2({ ...c.env, DB_CONTROL: rawControl });
+    const flushPromise = flushCountersToR2({ ...c.env, DB_CONTROL: rawControl });
+    try {
+      c.executionCtx.waitUntil(flushPromise);
+    } catch {
+      await flushPromise;
+    }
   });
 
   // Rate limiting on sensitive auth & payment endpoints (0 KV writes)
@@ -202,12 +207,12 @@ export function createGatewayApp() {
     await next();
   });
 
-  // Session Hydration Middleware (checks JWT signature AND active DB session revocation)
+  // Session Hydration Middleware (skips DB & crypto completely when no token is attached!)
   app.use('/api/v1/*', async (c, next) => {
     const token = extractBearerOrCookie(c.req.raw);
-    const secret = await resolveSessionSecret(c.env);
-    if (token && secret) {
-      const claims = await verifySessionToken(token, secret);
+    if (token) {
+      const secret = await resolveSessionSecret(c.env);
+      const claims = secret ? await verifySessionToken(token, secret) : null;
       if (claims) {
         const tokenHash = await sha256Hex(token);
         if (claims.kind === 'staff') {

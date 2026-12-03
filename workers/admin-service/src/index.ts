@@ -1,9 +1,16 @@
 import { hashPassword, hasPermission } from '@vkshop/auth';
-import { AppError, calculateCommissionDuePaise, lockInCommissionRateChange, okEnvelope } from '@vkshop/shared';
+import { AppError, calculateCommissionDuePaise, formatINR, lockInCommissionRateChange, okEnvelope } from '@vkshop/shared';
 import { Hono } from 'hono';
-import { syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
+import { scheduleCatalogSync, syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
+import {
+  WHATSAPP_ACTIVITY_EVENTS,
+  enqueueLiveWhatsAppActivity,
+  getWhatsAppActivityConfig,
+  invalidateWhatsAppConfigCache,
+} from '../../notification-service/src/whatsapp.ts';
+import { createStorageRouter } from '../../storage-service/src/index.ts';
 
 function slugify(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
@@ -123,25 +130,223 @@ export function createAdminRoutes() {
          VALUES (?, ?, ?, 'SELLER_APPROVED', 'store_profile', ?, '{}')`
       ).bind(`aud_${crypto.randomUUID()}`, actor.sub, actor.role, storeId),
     ]);
-    await publishRealtimeEvent(c.env, `seller:${storeId}`, 'SELLER_APPROVED', { storeId });
+    await Promise.all([
+      syncCatalogToR2Snapshot(c.env),
+      publishRealtimeEvent(c.env, `seller:${storeId}`, 'SELLER_APPROVED', { storeId }),
+      publishRealtimeEvent(c.env, 'public', 'STORES_UPDATED', { storeId, status: 'Approved' }),
+    ]);
     return c.json(okEnvelope({ storeId, status: 'Approved' }, c.get('requestId')));
   });
 
   app.post('/admin/sellers/:id/reject', async (c) => {
     const actor = requireAdminPerm(c.get('session'), 'sellers:*');
     const storeId = c.req.param('id');
-    const body = (await c.req.json().catch(() => ({}))) as { reason?: string; status?: 'Rejected' | 'Suspended' };
-    const status = body.status === 'Suspended' ? 'Suspended' : 'Rejected';
+    const body = (await c.req.json().catch(() => ({}))) as { reason?: string; status?: 'Rejected' | 'Suspended' | 'Approved' };
+    const status = body.status === 'Suspended' ? 'Suspended' : body.status === 'Approved' ? 'Approved' : 'Rejected';
     await c.env.DB_CONTROL.batch([
       c.env.DB_CONTROL.prepare(
         `UPDATE store_profiles SET status = ?, rejection_reason = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
-      ).bind(status, body.reason ?? 'Rejected by Admin', storeId),
+      ).bind(status, status === 'Approved' ? null : (body.reason ?? 'Rejected by Admin'), storeId),
       c.env.DB_CONTROL.prepare(
         `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
          VALUES (?, ?, ?, 'SELLER_REJECTED', 'store_profile', ?, ?)`
       ).bind(`aud_${crypto.randomUUID()}`, actor.sub, actor.role, storeId, JSON.stringify({ status, reason: body.reason })),
     ]);
+    await Promise.all([
+      syncCatalogToR2Snapshot(c.env),
+      publishRealtimeEvent(c.env, 'public', 'STORES_UPDATED', { storeId, status }),
+    ]);
     return c.json(okEnvelope({ storeId, status }, c.get('requestId')));
+  });
+
+  // Super Admin: Permanently Delete a Store and ALL Store Products, Media (R2), Orders, Inventory & Records Across All DBs
+  app.delete('/admin/sellers/:id', async (c) => {
+    const actor = requireAdminPerm(c.get('session'), 'sellers:*', true);
+    const storeId = c.req.param('id');
+    if (storeId === 'store-vkshop-official') {
+      throw new AppError('Official VKSHOP flagship store cannot be permanently deleted.', 400, 'PROTECTED_STORE');
+    }
+
+    const store = await c.env.DB_CONTROL.prepare('SELECT * FROM store_profiles WHERE id = ?')
+      .bind(storeId)
+      .first<Record<string, unknown>>();
+    if (!store) throw new AppError('Store not found.', 404, 'STORE_NOT_FOUND');
+
+    // 1. Gather all store products, product media, orders, and store-level R2 asset keys
+    const [prodRows, cpRows, crRows, verifRows, orderRows, itemOrderRows] = await Promise.all([
+      c.env.DB_CATALOG.prepare('SELECT id, sku FROM products WHERE seller_id = ?')
+        .bind(storeId)
+        .all<{ id: string; sku: string }>(),
+      c.env.DB_CONTROL.prepare('SELECT screenshot_key FROM commission_payments WHERE store_id = ?')
+        .bind(storeId)
+        .all<{ screenshot_key: string | null }>(),
+      c.env.DB_CONTROL.prepare('SELECT proof_file_key FROM commission_reports WHERE store_id = ?')
+        .bind(storeId)
+        .all<{ proof_file_key: string | null }>(),
+      c.env.DB_CONTROL.prepare('SELECT id FROM seller_verifiers WHERE store_id = ?')
+        .bind(storeId)
+        .all<{ id: string }>(),
+      c.env.DB_ORDERS.prepare('SELECT id FROM orders WHERE seller_id = ?')
+        .bind(storeId)
+        .all<{ id: string }>(),
+      c.env.DB_ORDERS.prepare('SELECT DISTINCT order_id FROM order_items WHERE seller_id = ?')
+        .bind(storeId)
+        .all<{ order_id: string }>(),
+    ]);
+
+    const productIds = (prodRows.results ?? []).map((p) => p.id);
+    const orderIds = Array.from(
+      new Set([
+        ...(orderRows.results ?? []).map((o) => o.id),
+        ...(itemOrderRows.results ?? []).map((o) => o.order_id),
+      ])
+    );
+
+    const r2ObjectIds = new Set<string>();
+    const r2ObjectKeys = new Set<string>();
+
+    for (const k of ['logo_key', 'banner_key', 'aadhaar_front_key', 'aadhaar_back_key', 'photo_key', 'signature_key', 'qr_code_key']) {
+      const val = String(store[k] || '').trim();
+      if (val) {
+        r2ObjectIds.add(val);
+        r2ObjectKeys.add(val);
+      }
+    }
+    for (const r of cpRows.results ?? []) {
+      if (r.screenshot_key) {
+        r2ObjectIds.add(r.screenshot_key);
+        r2ObjectKeys.add(r.screenshot_key);
+      }
+    }
+    for (const r of crRows.results ?? []) {
+      if (r.proof_file_key) {
+        r2ObjectIds.add(r.proof_file_key);
+        r2ObjectKeys.add(r.proof_file_key);
+      }
+    }
+
+    for (const pid of productIds) {
+      const mediaRes = await c.env.DB_CATALOG.prepare(
+        'SELECT storage_object_id, object_key FROM product_media WHERE product_id = ?'
+      )
+        .bind(pid)
+        .all<{ storage_object_id: string; object_key: string }>();
+      for (const m of mediaRes.results ?? []) {
+        if (m.storage_object_id) r2ObjectIds.add(m.storage_object_id);
+        if (m.object_key) r2ObjectKeys.add(m.object_key);
+      }
+    }
+
+    for (const oid of orderIds) {
+      const invRes = await c.env.DB_ORDERS.prepare(
+        'SELECT storage_object_id, object_key FROM invoices WHERE order_id = ?'
+      )
+        .bind(oid)
+        .all<{ storage_object_id: string | null; object_key: string | null }>();
+      for (const inv of invRes.results ?? []) {
+        if (inv.storage_object_id) r2ObjectIds.add(inv.storage_object_id);
+        if (inv.object_key) r2ObjectKeys.add(inv.object_key);
+      }
+    }
+
+    // Also include any remaining storage_objects uploaded by the store or tied to its entities
+    const extraStorageRes = await c.env.DB_CONTROL.prepare(
+      'SELECT id, object_key FROM storage_objects WHERE entity_id = ? OR uploaded_by = ?'
+    )
+      .bind(storeId, storeId)
+      .all<{ id: string; object_key: string }>();
+    for (const sObj of extraStorageRes.results ?? []) {
+      r2ObjectIds.add(sObj.id);
+      r2ObjectKeys.add(sObj.object_key);
+    }
+
+    // 2. Permanently delete R2 objects across primary/external buckets & reclaim capacity
+    const storageRouter = createStorageRouter(c.env);
+    const r2Cleanup = await storageRouter.deleteStoredObjects({
+      objectIds: Array.from(r2ObjectIds),
+      objectKeys: Array.from(r2ObjectKeys),
+    });
+
+    // 3. Permanently purge all store & product records across Inventory, Orders, Customers, Catalog & Control DBs
+    const invStmts: D1PreparedStatement[] = [];
+    const ordStmts: D1PreparedStatement[] = [];
+    const custStmts: D1PreparedStatement[] = [];
+
+    for (const pid of productIds) {
+      invStmts.push(c.env.DB_INVENTORY.prepare('DELETE FROM inventory WHERE product_id = ?').bind(pid));
+      ordStmts.push(c.env.DB_ORDERS.prepare('DELETE FROM cart_items WHERE product_id = ?').bind(pid));
+      custStmts.push(
+        c.env.DB_CUSTOMERS.prepare('DELETE FROM customer_wishlists WHERE product_id = ?').bind(pid),
+        c.env.DB_CUSTOMERS.prepare('DELETE FROM recently_viewed WHERE product_id = ?').bind(pid)
+      );
+    }
+
+    ordStmts.push(
+      c.env.DB_ORDERS.prepare('DELETE FROM return_requests WHERE seller_id = ?').bind(storeId),
+      c.env.DB_ORDERS.prepare('DELETE FROM order_items WHERE seller_id = ?').bind(storeId),
+      c.env.DB_ORDERS.prepare('DELETE FROM orders WHERE seller_id = ?').bind(storeId)
+    );
+    for (const oid of orderIds) {
+      invStmts.push(c.env.DB_INVENTORY.prepare('DELETE FROM stock_reservations WHERE order_id = ?').bind(oid));
+    }
+
+    const ctrlStmts: D1PreparedStatement[] = [
+      c.env.DB_CONTROL.prepare('DELETE FROM portal_sessions WHERE actor_id = ?').bind(storeId),
+      c.env.DB_CONTROL.prepare('DELETE FROM whatsapp_messages WHERE seller_id = ?').bind(storeId),
+      c.env.DB_CONTROL.prepare('DELETE FROM complaints WHERE seller_id = ?').bind(storeId),
+      c.env.DB_CONTROL.prepare('DELETE FROM seller_notices WHERE seller_id = ?').bind(storeId),
+      c.env.DB_CONTROL.prepare('DELETE FROM seller_feedbacks WHERE store_id = ?').bind(storeId),
+      c.env.DB_CONTROL.prepare('DELETE FROM commission_reports WHERE store_id = ?').bind(storeId),
+      c.env.DB_CONTROL.prepare('DELETE FROM commission_payments WHERE store_id = ?').bind(storeId),
+      c.env.DB_CONTROL.prepare('DELETE FROM seller_verifiers WHERE store_id = ?').bind(storeId),
+      c.env.DB_CONTROL.prepare('DELETE FROM store_profiles WHERE id = ?').bind(storeId),
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
+         VALUES (?, ?, ?, 'STORE_PERMANENTLY_DELETED', 'store_profile', ?, ?)`
+      ).bind(
+        `aud_${crypto.randomUUID()}`,
+        actor.sub,
+        actor.role,
+        storeId,
+        JSON.stringify({
+          storeName: store.store_name,
+          deletedProducts: productIds.length,
+          deletedR2Objects: r2Cleanup.deletedCount,
+          freedBytes: r2Cleanup.freedBytes,
+        })
+      ),
+    ];
+    for (const v of verifRows.results ?? []) {
+      ctrlStmts.unshift(c.env.DB_CONTROL.prepare('DELETE FROM portal_sessions WHERE actor_id = ?').bind(v.id));
+    }
+
+    await Promise.all([
+      invStmts.length > 0 ? c.env.DB_INVENTORY.batch(invStmts) : Promise.resolve(),
+      ordStmts.length > 0 ? c.env.DB_ORDERS.batch(ordStmts) : Promise.resolve(),
+      custStmts.length > 0 ? c.env.DB_CUSTOMERS.batch(custStmts) : Promise.resolve(),
+      c.env.DB_CATALOG.prepare('DELETE FROM products WHERE seller_id = ?').bind(storeId).run(),
+      c.env.DB_CONTROL.batch(ctrlStmts),
+    ]);
+
+    await Promise.all([
+      syncCatalogToR2Snapshot(c.env),
+      publishRealtimeEvent(c.env, 'public', 'STORE_DELETED', { storeId, deletedProducts: productIds.length }),
+      publishRealtimeEvent(c.env, 'admin:all', 'STORE_DELETED', { storeId, storeName: store.store_name }),
+    ]);
+
+    return c.json(
+      okEnvelope(
+        {
+          deleted: true,
+          storeId,
+          storeName: store.store_name,
+          deletedProducts: productIds.length,
+          deletedR2Objects: r2Cleanup.deletedCount,
+          freedBytes: r2Cleanup.freedBytes,
+        },
+        c.get('requestId')
+      )
+    );
   });
 
   // Individual Store Commission Rate Update (uses exact VKShop lock_in_commission_rate_change!)
@@ -329,20 +534,26 @@ export function createAdminRoutes() {
 
   // Returns Approval (credits customer Wallet!) & Complaints Warning
   app.post('/admin/returns/:id/:action', async (c) => {
-    requireAdminPerm(c.get('session'), 'orders:update');
+    const actor = requireAdminPerm(c.get('session'), 'orders:update');
     const id = c.req.param('id');
     const action = c.req.param('action');
+    const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
     const rr = await c.env.DB_ORDERS.prepare('SELECT * FROM return_requests WHERE id = ?')
       .bind(id)
-      .first<{ id: string; order_id: string; customer_id: string; status: string }>();
+      .first<{ id: string; order_id: string; customer_id: string; seller_id: string | null; status: string }>();
     if (!rr) throw new AppError('Return request not found.', 404, 'NOT_FOUND');
+    const ord = await c.env.DB_ORDERS.prepare('SELECT order_number, customer_name, total_paise FROM orders WHERE id = ?')
+      .bind(rr.order_id)
+      .first<{ order_number: string; customer_name: string; total_paise: number }>();
+
     if (action === 'approve') {
-      const ord = await c.env.DB_ORDERS.prepare('SELECT total_paise FROM orders WHERE id = ?')
-        .bind(rr.order_id)
-        .first<{ total_paise: number }>();
       await c.env.DB_ORDERS.batch([
-        c.env.DB_ORDERS.prepare("UPDATE return_requests SET status = 'Refunded', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").bind(id),
-        c.env.DB_ORDERS.prepare("UPDATE orders SET order_status = 'REFUNDED', payment_status = 'REFUNDED', delivery_stage = 'Refunded' WHERE id = ?").bind(rr.order_id),
+        c.env.DB_ORDERS.prepare("UPDATE return_requests SET status = 'Refunded', admin_note = 'Approved & refunded to wallet', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").bind(id),
+        c.env.DB_ORDERS.prepare("UPDATE orders SET order_status = 'REFUNDED', payment_status = 'REFUNDED', delivery_stage = 'Refunded', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").bind(rr.order_id),
+        c.env.DB_ORDERS.prepare(
+          `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
+           VALUES (?, ?, 'RETURN_REQUESTED', 'REFUNDED', ?, ?)`
+        ).bind(`osh_${crypto.randomUUID()}`, rr.order_id, actor.sub, `Return approved & ${formatINR(ord?.total_paise ?? 0)} refunded to wallet`),
       ]);
       if (ord) {
         await c.env.DB_CUSTOMERS.prepare(
@@ -352,10 +563,43 @@ export function createAdminRoutes() {
           .bind(`wtx_${crypto.randomUUID()}`, rr.customer_id, ord.total_paise, rr.order_id)
           .run();
       }
+      await Promise.all([
+        enqueueLiveWhatsAppActivity(c.env, {
+          eventType: 'REFUNDED',
+          orderId: rr.order_id,
+          orderNumber: ord?.order_number || rr.order_id,
+          customerId: rr.customer_id,
+          customerName: ord?.customer_name || 'Customer',
+          sellerId: rr.seller_id,
+          messageText: `VKSHOP Refund Processed: Your return for order ${ord?.order_number || rr.order_id} is APPROVED and ${formatINR(ord?.total_paise || 0)} has been credited to your VKSHOP Wallet.`,
+        }),
+        publishRealtimeEvent(c.env, `customer:${rr.customer_id}`, 'ORDER_STATUS_UPDATED', { orderId: rr.order_id, status: 'REFUNDED' }),
+      ]);
       return c.json(okEnvelope({ status: 'Refunded' }, c.get('requestId')));
     }
-    await c.env.DB_ORDERS.prepare("UPDATE return_requests SET status = 'Rejected' WHERE id = ?").bind(id).run();
-    return c.json(okEnvelope({ status: 'Rejected' }, c.get('requestId')));
+    const rejectReason = body.reason?.trim() || 'Return request rejected by Admin';
+    await c.env.DB_ORDERS.batch([
+      c.env.DB_ORDERS.prepare("UPDATE return_requests SET status = 'Rejected', admin_note = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
+        .bind(rejectReason, id),
+      c.env.DB_ORDERS.prepare(
+        `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
+         VALUES (?, ?, 'RETURN_REQUESTED', 'RETURN_REJECTED', ?, ?)`
+      ).bind(`osh_${crypto.randomUUID()}`, rr.order_id, actor.sub, rejectReason),
+    ]);
+    await Promise.all([
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'RETURN_REJECTED',
+        orderId: rr.order_id,
+        orderNumber: ord?.order_number || rr.order_id,
+        customerId: rr.customer_id,
+        customerName: ord?.customer_name || 'Customer',
+        sellerId: rr.seller_id,
+        messageText: `VKSHOP Return Update: Your return request for order ${ord?.order_number || rr.order_id} was rejected. Reason: ${rejectReason}`,
+        metadata: { reason: rejectReason },
+      }),
+      publishRealtimeEvent(c.env, `customer:${rr.customer_id}`, 'ORDER_STATUS_UPDATED', { orderId: rr.order_id, status: 'RETURN_REJECTED', reason: rejectReason }),
+    ]);
+    return c.json(okEnvelope({ status: 'Rejected', reason: rejectReason }, c.get('requestId')));
   });
 
   app.post('/admin/complaints/:id/warn', async (c) => {
@@ -379,19 +623,63 @@ export function createAdminRoutes() {
     return c.json(okEnvelope({ warned: true }, c.get('requestId')));
   });
 
-  // Live Multi-Admin WhatsApp Order Notification Queue (Optimistic Version Lock!)
+  // Live Multi-Admin WhatsApp Activity Queue & Configuration (All Activities & States!)
   app.get('/admin/whatsapp/messages', async (c) => {
     requireAdminPerm(c.get('session'), 'whatsapp:*');
     const status = (c.req.query('status') || 'PENDING').toUpperCase();
-    const [msgsRes, countsRes] = await Promise.all([
-      c.env.DB_CONTROL.prepare('SELECT * FROM whatsapp_messages WHERE status = ? ORDER BY created_at DESC LIMIT 100')
-        .bind(status)
+    const eventType = (c.req.query('eventType') || '').toUpperCase();
+    const conditions: string[] = [];
+    const binds: unknown[] = [];
+    if (status !== 'ALL') {
+      conditions.push('status = ?');
+      binds.push(status);
+    }
+    if (eventType && eventType !== 'ALL') {
+      conditions.push('event_type = ?');
+      binds.push(eventType);
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const [msgsRes, countsRes, cfg] = await Promise.all([
+      c.env.DB_CONTROL.prepare(`SELECT * FROM whatsapp_messages ${where} ORDER BY created_at DESC LIMIT 120`)
+        .bind(...binds)
         .all(),
       c.env.DB_CONTROL.prepare('SELECT status, COUNT(*) AS cnt FROM whatsapp_messages GROUP BY status').all<{ status: string; cnt: number }>(),
+      getWhatsAppActivityConfig(c.env),
     ]);
     const counts: Record<string, number> = { PENDING: 0, SENDING: 0, SENT: 0, FAILED: 0, CANCELLED: 0 };
     for (const r of countsRes.results ?? []) counts[r.status] = r.cnt;
-    return c.json(okEnvelope({ messages: msgsRes.results ?? [], counts }, c.get('requestId')));
+    return c.json(okEnvelope({ messages: msgsRes.results ?? [], counts, config: cfg, availableEvents: WHATSAPP_ACTIVITY_EVENTS }, c.get('requestId')));
+  });
+
+  app.get('/admin/whatsapp/config', async (c) => {
+    requireAdminPerm(c.get('session'), 'whatsapp:*');
+    const config = await getWhatsAppActivityConfig(c.env);
+    return c.json(okEnvelope({ config, availableEvents: WHATSAPP_ACTIVITY_EVENTS }, c.get('requestId')));
+  });
+
+  app.put('/admin/whatsapp/config', async (c) => {
+    const actor = requireAdminPerm(c.get('session'), 'whatsapp:*');
+    const body = (await c.req.json()) as {
+      enabled?: boolean;
+      autoCloudDispatch?: boolean;
+      events?: Record<string, boolean>;
+    };
+    const current = await getWhatsAppActivityConfig(c.env);
+    const next = {
+      enabled: body.enabled ?? current.enabled,
+      autoCloudDispatch: body.autoCloudDispatch ?? current.autoCloudDispatch,
+      events: { ...current.events, ...(body.events ?? {}) },
+    };
+    await c.env.DB_CONTROL.prepare(
+      `INSERT INTO system_settings (setting_key, setting_value_json, updated_by)
+       VALUES ('whatsapp_activity_config', ?, ?)
+       ON CONFLICT(setting_key) DO UPDATE SET setting_value_json = excluded.setting_value_json, updated_by = excluded.updated_by, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+    )
+      .bind(JSON.stringify(next), actor.sub)
+      .run();
+    invalidateWhatsAppConfigCache(c.env);
+    await publishRealtimeEvent(c.env, 'admin:all', 'WHATSAPP_CONFIG_UPDATED', next);
+    return c.json(okEnvelope({ saved: true, config: next }, c.get('requestId')));
   });
 
   app.post('/admin/whatsapp/claim/:id', async (c) => {
@@ -542,6 +830,11 @@ export function createAdminRoutes() {
       );
     }
     await c.env.DB_CONTROL.batch(stmts);
+    await Promise.all([
+      scheduleCatalogSync(c.env),
+      publishRealtimeEvent(c.env, 'public', 'PLATFORM_FEATURES_UPDATED', merged),
+      publishRealtimeEvent(c.env, 'admin:all', 'PLATFORM_FEATURES_UPDATED', merged),
+    ]);
     return c.json(okEnvelope({ saved: true, platformFeatures: merged }, c.get('requestId')));
   });
 

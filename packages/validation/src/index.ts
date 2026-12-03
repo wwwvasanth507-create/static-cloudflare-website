@@ -87,6 +87,19 @@ export const cartMutateSchema = z.object({
   productId: z.string().min(1),
   variantId: z.string().optional().nullable(),
   quantity: z.number().int().min(1).max(50),
+  mode: z.enum(['add', 'set']).optional(),
+});
+
+export const cartMergeSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        productId: z.string().min(1),
+        variantId: z.string().optional().nullable(),
+        quantity: z.number().int().min(1).max(50),
+      })
+    )
+    .max(50),
 });
 
 export const checkoutCreateSchema = z.object({

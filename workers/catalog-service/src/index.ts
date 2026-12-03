@@ -13,9 +13,43 @@ import {
 export function createCatalogRoutes() {
   const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
 
+  // Combined Storefront Bootstrap from Edge Cache / R2 JSON (1 fast HTTP call, 0 D1 reads steady state!)
+  app.get('/storefront/bootstrap', async (c) => {
+    const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
+    c.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+    return c.json(
+      okEnvelope(
+        {
+          categories: snapshot.categories,
+          brands: snapshot.brands ?? [],
+          banners: snapshot.banners ?? [],
+          stores: snapshot.stores ?? [],
+          products: snapshot.products ?? [],
+          platformFeatures: snapshot.platformFeatures ?? { enableReturns: true },
+          paymentMethods: snapshot.paymentMethods ?? [],
+          servedFrom,
+          snapshotGeneratedAt: snapshot.generatedAt,
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  app.get('/site-features', async (c) => {
+    const row = await c.env.DB_CONTROL.prepare(
+      "SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'"
+    ).first<{ setting_value_json: string }>();
+    const platformFeatures = row?.setting_value_json
+      ? (JSON.parse(row.setting_value_json) as Record<string, unknown>)
+      : { enableReturns: true };
+    c.header('Cache-Control', 'no-store');
+    return c.json(okEnvelope({ platformFeatures }, c.get('requestId')));
+  });
+
   // Categories, Brands & Banners served from Edge Cache / R2 JSON Snapshot (0 D1 reads on steady state)
   app.get('/categories', async (c) => {
     const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
+    c.header('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
     return c.json(
       okEnvelope(
         {
@@ -34,7 +68,7 @@ export function createCatalogRoutes() {
     const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
     if (!q) return c.json(okEnvelope({ suggestions: [], servedFrom }, c.get('requestId')));
     const matches = snapshot.products
-      .filter((p) => `${p.title_en} ${p.title_ta} ${p.brand} ${p.category_name_en} ${p.sku}`.toLowerCase().includes(q))
+      .filter((p) => `${p.title_en} ${p.title_ta} ${p.brand} ${p.category_name_en} ${p.sku} ${p.seller_name ?? ''}`.toLowerCase().includes(q))
       .slice(0, 8)
       .map((p) => ({
         id: p.id,
@@ -53,15 +87,17 @@ export function createCatalogRoutes() {
     const result = queryR2SnapshotProducts(snapshot, {
       q: c.req.query('q') ?? undefined,
       category: c.req.query('category') ?? undefined,
+      sellerId: c.req.query('sellerId') ?? undefined,
       featured: c.req.query('featured') === '1' || c.req.query('featured') === 'true',
       trending: c.req.query('trending') === '1' || c.req.query('trending') === 'true',
       minPrice: Number(c.req.query('minPrice') || 0) || undefined,
       maxPrice: Number(c.req.query('maxPrice') || 0) || undefined,
       sort: c.req.query('sort') ?? 'featured',
       page: Number(c.req.query('page') || 1),
-      limit: Number(c.req.query('limit') || 24),
+      limit: Number(c.req.query('limit') || 48),
     });
 
+    c.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
     return c.json(
       okEnvelope(
         { ...result, servedFrom, snapshotGeneratedAt: snapshot.generatedAt },

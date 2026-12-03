@@ -835,9 +835,23 @@ export function createAuthAndCustomerRoutes() {
         c.env.DB_CUSTOMERS.prepare('SELECT product_id, viewed_at FROM recently_viewed WHERE customer_id = ? ORDER BY viewed_at DESC LIMIT 10')
           .bind(session.sub)
           .all(),
-        c.env.DB_ORDERS.prepare('SELECT * FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 50')
+        c.env.DB_ORDERS.prepare(
+          `SELECT o.*,
+                  pv.decision_reason AS payment_rejection_reason,
+                  pv.verification_status AS payment_verification_status,
+                  pv.verifier_name AS payment_verifier_name,
+                  (SELECT rr.status FROM return_requests rr WHERE rr.order_id = o.id ORDER BY rr.created_at DESC LIMIT 1) AS return_status,
+                  (SELECT rr.reason FROM return_requests rr WHERE rr.order_id = o.id ORDER BY rr.created_at DESC LIMIT 1) AS return_reason,
+                  (SELECT rr.admin_note FROM return_requests rr WHERE rr.order_id = o.id ORDER BY rr.created_at DESC LIMIT 1) AS return_admin_note,
+                  (SELECT osh.note FROM order_status_history osh WHERE osh.order_id = o.id ORDER BY osh.created_at DESC LIMIT 1) AS latest_status_note
+           FROM orders o
+           LEFT JOIN payment_verifications pv ON pv.order_id = o.id
+           WHERE o.customer_id = ?
+           ORDER BY o.created_at DESC
+           LIMIT 50`
+        )
           .bind(session.sub)
-          .all(),
+          .all<Record<string, unknown>>(),
         c.env.DB_CONTROL.prepare('SELECT * FROM complaints WHERE customer_id = ? ORDER BY created_at DESC LIMIT 30')
           .bind(session.sub)
           .all(),

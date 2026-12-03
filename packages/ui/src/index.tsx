@@ -248,8 +248,8 @@ export function VkPreloader() {
     } catch {
       // ignore
     }
-    const t1 = setTimeout(() => setFading(true), 1050);
-    const t2 = setTimeout(() => setVisible(false), 1500);
+    const t1 = setTimeout(() => setFading(true), 140);
+    const t2 = setTimeout(() => setVisible(false), 300);
     return () => {
       clearTimeout(t1);
       clearTimeout(t2);

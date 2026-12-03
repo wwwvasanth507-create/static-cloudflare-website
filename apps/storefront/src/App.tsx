@@ -28,6 +28,7 @@ type Page =
   | 'wishlist'
   | 'profile'
   | 'stores'
+  | 'store'
   | 'seller'
   | 'auth'
   | 'policy';
@@ -103,9 +104,12 @@ export function App() {
   const { lang, setLang, t } = useI18n();
   const { theme, toggleTheme } = useTheme();
   const [page, setPage] = useState<Page>(() => {
-    const view = new URLSearchParams(window.location.search).get('view');
+    const params = new URLSearchParams(window.location.search);
+    const view = params.get('view');
+    if (params.get('store')) return 'store';
     if (view === 'seller') return 'seller';
     if (view === 'shop') return 'shop';
+    if (view === 'stores') return 'stores';
     return 'home';
   });
   const [custTab, setCustTab] = useState<CustomerTab>('orders');
@@ -118,12 +122,19 @@ export function App() {
     storeId?: string | null;
   } | null>(null);
   const [superAdminExists, setSuperAdminExists] = useState(true);
+  const [platformFeatures, setPlatformFeatures] = useState<Record<string, unknown>>({ enableReturns: true });
   const [categories, setCategories] = useState<Array<{ id: string; slug: string; name_en: string; name_ta: string; icon?: string }>>([]);
   const [brands, setBrands] = useState<Array<{ id: string; name: string; slug: string }>>([]);
   const [banners, setBanners] = useState<Array<{ id: string; title: string; subtitle: string; badge_text: string; link_url: string }>>([]);
   const [bannerIdx, setBannerIdx] = useState(0);
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [stores, setStores] = useState<Array<Record<string, unknown>>>([]);
+  const [selectedStoreId, setSelectedStoreId] = useState<string | null>(() => new URLSearchParams(window.location.search).get('store'));
+  const [selectedStore, setSelectedStore] = useState<Record<string, unknown> | null>(null);
+  const [storeProducts, setStoreProducts] = useState<ProductItem[]>([]);
+  const [storeCatFilter, setStoreCatFilter] = useState('all');
+  const [storeSortBy, setStoreSortBy] = useState('featured');
+  const [storeLoading, setStoreLoading] = useState(false);
   const [selectedCat, setSelectedCat] = useState('all');
   const [searchQ, setSearchQ] = useState('');
   const [suggestions, setSuggestions] = useState<Array<{ id: string; slug: string; title: string; pricePaise: number }>>([]);
@@ -136,10 +147,18 @@ export function App() {
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewTitle, setReviewTitle] = useState('');
   const [reviewComment, setReviewComment] = useState('');
+  const [selectedOrderDetail, setSelectedOrderDetail] = useState<{
+    order: Record<string, unknown>;
+    items: Array<Record<string, unknown>>;
+    history: Array<Record<string, unknown>>;
+    verification?: Record<string, unknown> | null;
+    returnRequests?: Array<Record<string, unknown>>;
+  } | null>(null);
+  const [orderDetailLoading, setOrderDetailLoading] = useState(false);
 
   const [cart, setCart] = useState<CartLine[]>(() => {
     try {
-      const saved = localStorage.getItem('vkshop_cart');
+      const saved = localStorage.getItem('vkshop_cart_guest') || localStorage.getItem('vkshop_cart');
       return saved ? (JSON.parse(saved) as CartLine[]) : [];
     } catch {
       return [];
@@ -195,11 +214,55 @@ export function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem('vkshop_cart', JSON.stringify(cart));
+      if (!user) {
+        localStorage.setItem('vkshop_cart_guest', JSON.stringify(cart));
+      }
     } catch {
       // ignore
     }
-  }, [cart]);
+  }, [cart, user]);
+
+  const mapServerCartItems = (items: Array<{ product: ProductItem; variantId: string | null; quantity: number }>): CartLine[] =>
+    (items ?? []).map((it) => ({
+      product: it.product,
+      variantId: it.variantId ?? null,
+      quantity: it.quantity,
+    }));
+
+  const syncDbCartFromServer = async (mergeGuestItems = false) => {
+    try {
+      if (mergeGuestItems) {
+        const guestRaw = localStorage.getItem('vkshop_cart_guest') || localStorage.getItem('vkshop_cart');
+        const guestItems = guestRaw ? (JSON.parse(guestRaw) as CartLine[]) : [];
+        if (guestItems.length > 0) {
+          const merged = await apiFetch<{ items: Array<{ product: ProductItem; variantId: string | null; quantity: number }> }>(
+            '/api/v1/cart/merge',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                items: guestItems.map((g) => ({
+                  productId: g.product.id,
+                  variantId: g.variantId,
+                  quantity: g.quantity,
+                })),
+              }),
+            }
+          );
+          setCart(mapServerCartItems(merged.items));
+          localStorage.removeItem('vkshop_cart_guest');
+          localStorage.removeItem('vkshop_cart');
+          return;
+        }
+      }
+      const res = await apiFetch<{ items: Array<{ product: ProductItem; variantId: string | null; quantity: number }> }>('/api/v1/cart');
+      setCart(mapServerCartItems(res.items));
+      localStorage.removeItem('vkshop_cart_guest');
+      localStorage.removeItem('vkshop_cart');
+    } catch {
+      // ignore if guest
+    }
+  };
 
   const loadPaymentMethods = async () => {
     try {
@@ -219,28 +282,35 @@ export function App() {
   const loadBootstrap = async () => {
     setLoading(true);
     try {
-      const [meRes, bootRes, catRes, prodRes, strRes] = await Promise.all([
+      const [meRes, snap] = await Promise.all([
         apiFetch<{ user: typeof user }>('/api/v1/auth/me'),
-        apiFetch<{ superAdminExists: boolean }>('/api/v1/auth/staff/bootstrap-status'),
         apiFetch<{
           categories: Array<{ id: string; slug: string; name_en: string; name_ta: string; icon?: string }>;
           brands?: Array<{ id: string; name: string; slug: string }>;
           banners?: Array<{ id: string; title: string; subtitle: string; badge_text: string; link_url: string }>;
-        }>('/api/v1/categories'),
-        apiFetch<{ items: ProductItem[] }>('/api/v1/products?limit=48'),
-        apiFetch<{ stores: Array<Record<string, unknown>> }>('/api/v1/stores'),
+          stores?: Array<Record<string, unknown>>;
+          products: ProductItem[];
+          platformFeatures?: Record<string, unknown>;
+          paymentMethods?: Array<{ provider: string; enabled: boolean; mode: string; config: Record<string, unknown> }>;
+        }>('/api/v1/storefront/bootstrap'),
       ]);
-      void loadPaymentMethods();
       setUser(meRes.user);
-      setSuperAdminExists(bootRes.superAdminExists);
-      setCategories(catRes.categories);
-      setBrands(catRes.brands ?? []);
-      setBanners(catRes.banners ?? []);
-      setProducts(prodRes.items);
-      setStores(strRes.stores ?? []);
+      setCategories(snap.categories ?? []);
+      setBrands(snap.brands ?? []);
+      setBanners(snap.banners ?? []);
+      setStores(snap.stores ?? []);
+      setProducts(snap.products ?? []);
+      if (snap.platformFeatures) setPlatformFeatures(snap.platformFeatures);
+      if (snap.paymentMethods) {
+        setPaymentMethods(snap.paymentMethods);
+        const enabled = snap.paymentMethods.filter((m) => m.enabled);
+        if (enabled.length > 0 && !enabled.some((m) => m.provider === paymentMethod)) {
+          setPaymentMethod(enabled[0].provider as typeof paymentMethod);
+        }
+      }
 
       if (meRes.user?.role === 'customer') {
-        void loadCustomerDashboard();
+        void Promise.all([loadCustomerDashboard(), syncDbCartFromServer(true)]);
       } else if (meRes.user?.role === 'seller' && page === 'home') {
         setPage('seller');
       }
@@ -271,6 +341,113 @@ export function App() {
   useEffect(() => {
     void loadBootstrap();
   }, []);
+
+  // Load superAdminExists lazily only when Auth page opens
+  useEffect(() => {
+    if (page === 'auth') {
+      void apiFetch<{ superAdminExists: boolean }>('/api/v1/auth/staff/bootstrap-status')
+        .then((r) => setSuperAdminExists(r.superAdminExists))
+        .catch(() => {});
+    }
+  }, [page]);
+
+  // Open deep-linked Seller Store (?store=...) once bootstrap stores load
+  useEffect(() => {
+    if (page === 'store' && selectedStoreId && !selectedStore) {
+      void openStore(selectedStoreId);
+    }
+  }, [page, selectedStoreId, stores.length]);
+
+  // Real-Time WebSocket + Cross-Device Live Cart, Order, Return Toggle & WhatsApp Status Sync
+  useEffect(() => {
+    const token = user ? getSessionToken() : null;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/ws/realtime${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+    let ws: WebSocket | null = null;
+    let alive = true;
+
+    const handleLiveSignal = (msg: { event?: string; data?: Record<string, unknown> }) => {
+      if (!alive || !msg.event) return;
+      if (msg.event === 'CART_UPDATED' && user?.role === 'customer') {
+        void syncDbCartFromServer(false);
+      } else if (msg.event === 'PLATFORM_FEATURES_UPDATED' && msg.data) {
+        setPlatformFeatures(msg.data);
+        if (msg.data.enableReturns === false) {
+          setNotice('Admin turned OFF customer Return option live.');
+        }
+      } else if (['ORDER_STATUS_UPDATED', 'PAYMENT_REJECTED', 'ORDER_ACCEPTED', 'ORDER_DECLINED'].includes(msg.event)) {
+        if (user?.role === 'customer') {
+          void loadCustomerDashboard();
+          if (selectedOrderDetail && msg.data?.orderId === selectedOrderDetail.order.id) {
+            void openOrderDetail(String(selectedOrderDetail.order.id));
+          }
+          if (msg.data?.reason) {
+            setError(`Order Update: ${String(msg.data.reason)}`);
+          } else {
+            setNotice(`Live Order Update: ${String(msg.data?.stage || msg.data?.status || msg.event)}`);
+          }
+        }
+      } else if (msg.event === 'WHATSAPP_ACTIVITY' && user?.role === 'customer' && msg.data?.messageText) {
+        setNotice(`📱 WhatsApp Live: ${String(msg.data.messageText).slice(0, 110)}`);
+      } else if (['STORES_UPDATED', 'STORE_DELETED'].includes(msg.event)) {
+        void loadBootstrap();
+        if (msg.event === 'STORE_DELETED' && selectedStoreId && msg.data?.storeId === selectedStoreId) {
+          setSelectedStore(null);
+          setSelectedStoreId(null);
+          setPage('stores');
+        }
+      }
+    };
+
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.onmessage = (ev) => {
+        try {
+          handleLiveSignal(JSON.parse(String(ev.data)) as { event?: string; data?: Record<string, unknown> });
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      // ignore if WS blocked; focus & interval fallback handle live sync
+    }
+
+    const onFocusSync = () => {
+      if (!alive) return;
+      if (user?.role === 'customer') {
+        void syncDbCartFromServer(false);
+        if (page === 'profile') void loadCustomerDashboard();
+      }
+      void apiFetch<{ platformFeatures: Record<string, unknown> }>('/api/v1/site-features')
+        .then((r) => {
+          if (r.platformFeatures) setPlatformFeatures(r.platformFeatures);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('focus', onFocusSync);
+
+    const pollId = setInterval(() => {
+      if (!alive || document.hidden) return;
+      if (user?.role === 'customer') {
+        void syncDbCartFromServer(false);
+        if (page === 'profile' || page === 'checkout') {
+          void loadCustomerDashboard();
+        }
+      }
+      void apiFetch<{ platformFeatures: Record<string, unknown> }>('/api/v1/site-features')
+        .then((r) => {
+          if (r.platformFeatures) setPlatformFeatures(r.platformFeatures);
+        })
+        .catch(() => {});
+    }, 15000);
+
+    return () => {
+      alive = false;
+      window.removeEventListener('focus', onFocusSync);
+      clearInterval(pollId);
+      ws?.close();
+    };
+  }, [user?.sub, user?.role, page, selectedStoreId, selectedOrderDetail?.order?.id]);
 
   const flashNotice = (msg: string) => {
     setNotice(msg);
@@ -318,6 +495,52 @@ export function App() {
     rec.start();
   };
 
+  const openStore = async (storeId: string) => {
+    setError(null);
+    setSelectedStoreId(storeId);
+    setStoreCatFilter('all');
+    setStoreSortBy('featured');
+    setPage('store');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    const cachedStore = stores.find((s) => String(s.id) === storeId) ?? null;
+    const cachedProds = products.filter((p) => (p.seller_id || 'store-vkshop-official') === storeId);
+    if (cachedStore) {
+      setSelectedStore(cachedStore);
+      setStoreProducts(cachedProds);
+      return;
+    }
+
+    setStoreLoading(true);
+    try {
+      const res = await apiFetch<{ store: Record<string, unknown>; products: ProductItem[] }>(`/api/v1/stores/${encodeURIComponent(storeId)}`);
+      setSelectedStore(res.store);
+      setStoreProducts(res.products ?? []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Seller store unavailable');
+    } finally {
+      setStoreLoading(false);
+    }
+  };
+
+  const openOrderDetail = async (orderId: string) => {
+    setOrderDetailLoading(true);
+    try {
+      const res = await apiFetch<{
+        order: Record<string, unknown>;
+        items: Array<Record<string, unknown>>;
+        history: Array<Record<string, unknown>>;
+        verification?: Record<string, unknown> | null;
+        returnRequests?: Array<Record<string, unknown>>;
+      }>(`/api/v1/orders/${encodeURIComponent(orderId)}`);
+      setSelectedOrderDetail(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load order details');
+    } finally {
+      setOrderDetailLoading(false);
+    }
+  };
+
   const openProduct = async (slugOrId: string) => {
     setError(null);
     setPincodeResult(null);
@@ -353,11 +576,12 @@ export function App() {
     });
     if (user?.role === 'customer') {
       try {
-        await apiFetch('/api/v1/cart/items', {
+        const saved = await apiFetch<{ cart?: { items: Array<{ product: ProductItem; variantId: string | null; quantity: number }> } }>('/api/v1/cart/items', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ productId: product.id, variantId, quantity: 1 }),
+          body: JSON.stringify({ productId: product.id, variantId, quantity: 1, mode: 'add' }),
         });
+        if (saved.cart?.items) setCart(mapServerCartItems(saved.cart.items));
       } catch {
         // local cart preserved
       }
@@ -365,7 +589,46 @@ export function App() {
     if (goCheckout) {
       setPage(user ? 'checkout' : 'auth');
     } else {
-      flashNotice(`Added "${lang === 'ta' ? product.title_ta : product.title_en}" to cart.`);
+      flashNotice(`Added "${lang === 'ta' ? product.title_ta : product.title_en}" to cart (synced live).`);
+    }
+  };
+
+  const updateCartQty = async (idx: number, nextQty: number) => {
+    const line = cart[idx];
+    if (!line) return;
+    const clamped = Math.max(1, nextQty);
+    setCart((prev) => prev.map((x, i) => (i === idx ? { ...x, quantity: clamped } : x)));
+    if (user?.role === 'customer') {
+      try {
+        const res = await apiFetch<{ cart?: { items: Array<{ product: ProductItem; variantId: string | null; quantity: number }> } }>(
+          `/api/v1/cart/items/${encodeURIComponent(line.product.id)}`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ quantity: clamped }),
+          }
+        );
+        if (res.cart?.items) setCart(mapServerCartItems(res.cart.items));
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const removeFromCart = async (idx: number) => {
+    const line = cart[idx];
+    if (!line) return;
+    setCart((prev) => prev.filter((_, i) => i !== idx));
+    if (user?.role === 'customer') {
+      try {
+        const res = await apiFetch<{ cart?: { items: Array<{ product: ProductItem; variantId: string | null; quantity: number }> } }>(
+          `/api/v1/cart/items/${encodeURIComponent(line.product.id)}`,
+          { method: 'DELETE' }
+        );
+        if (res.cart?.items) setCart(mapServerCartItems(res.cart.items));
+      } catch {
+        // ignore
+      }
     }
   };
 
@@ -555,8 +818,12 @@ export function App() {
   const handleLogout = async () => {
     await apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
     clearSessionToken();
+    localStorage.removeItem('vkshop_cart_guest');
+    localStorage.removeItem('vkshop_cart');
     setUser(null);
+    setCart([]);
     setOrders([]);
+    setSelectedOrderDetail(null);
     setWishlistIds([]);
     setCustDash(null);
     setPage('home');
@@ -586,7 +853,20 @@ export function App() {
           )}
         </div>
 
-        <div className="vk-brand-tag">{p.brand} • {p.seller_name || 'VKSHOP'}</div>
+        <div className="vk-brand-tag" style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+          <span>{p.brand} •</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void openStore(p.seller_id || 'store-vkshop-official');
+            }}
+            style={{ background: 'none', border: 'none', padding: 0, color: 'var(--primary)', fontWeight: 700, cursor: 'pointer', fontSize: 'inherit', textDecoration: 'underline' }}
+            title="Visit Seller Store"
+          >
+            🏪 {p.seller_name || 'VKSHOP Store'}
+          </button>
+        </div>
         <div className="vk-card-title" onClick={() => openProduct(p.slug)}>
           {lang === 'ta' ? p.title_ta : p.title_en}
         </div>
@@ -636,7 +916,7 @@ export function App() {
             setPage('seller');
             return;
           }
-          await loadCustomerDashboard();
+          await Promise.all([loadCustomerDashboard(), syncDbCartFromServer(true)]);
           setPage('home');
         }}
       />
@@ -839,6 +1119,45 @@ export function App() {
                 </div>
               </>
             )}
+
+            {/* Verified Sellers Showcase — Click any Seller Store to browse & buy its products */}
+            {stores.length > 0 && (
+              <>
+                <div className="vk-section-head">
+                  <h3>🏪 Shop by Verified Seller Store</h3>
+                  <button type="button" className="vk-btn-secondary" onClick={() => setPage('stores')}>All Sellers ({stores.length})</button>
+                </div>
+                <div className="vk-grid-auto" style={{ marginBottom: '2rem' }}>
+                  {stores.slice(0, 6).map((s) => (
+                    <div
+                      key={String(s.id)}
+                      className="vk-stat-card"
+                      onClick={() => void openStore(String(s.id))}
+                      style={{ cursor: 'pointer', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 8 }}
+                    >
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
+                          <img
+                            src={s.logo_key ? `/api/v1/storage/objects/${String(s.logo_key)}` : '/vkshop-logo.jpg'}
+                            alt={String(s.store_name)}
+                            style={{ width: 42, height: 42, borderRadius: 10, objectFit: 'cover', border: '1px solid var(--border-color)' }}
+                          />
+                          <div>
+                            <h4 style={{ margin: 0 }}>{String(s.store_name)}</h4>
+                            <small style={{ color: 'var(--success)', fontWeight: 700 }}>✔ Verified Seller • {Number(s.productCount ?? 0)} items</small>
+                          </div>
+                        </div>
+                        <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: '4px 0' }}>{String(s.description || 'Verified VKShop Partner Seller')}</p>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
+                        <small style={{ color: 'var(--text-muted)' }}>📍 {String(s.store_address || 'India')}</small>
+                        <span style={{ color: 'var(--primary)', fontWeight: 700, fontSize: 13 }}>Visit Store →</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
           </>
         )}
 
@@ -887,7 +1206,16 @@ export function App() {
               </div>
 
               <div>
-                <div className="vk-brand-tag">{selectedProduct.brand} • Sold by {selectedProduct.seller_name || 'VKSHOP Official'}</div>
+                <div className="vk-brand-tag" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span>{selectedProduct.brand} • Sold by</span>
+                  <button
+                    type="button"
+                    onClick={() => void openStore(selectedProduct.seller_id || 'store-vkshop-official')}
+                    style={{ background: 'var(--primary-light)', color: 'var(--primary)', border: '1px solid var(--primary)', borderRadius: 999, padding: '2px 10px', fontWeight: 700, cursor: 'pointer', fontSize: 12.5 }}
+                  >
+                    🏪 {selectedProduct.seller_name || 'VKSHOP Official Store'} (Visit Store →)
+                  </button>
+                </div>
                 <h1 style={{ margin: '4px 0 8px', fontSize: '1.75rem' }}>
                   {lang === 'ta' ? selectedProduct.title_ta : selectedProduct.title_en}
                 </h1>
@@ -1072,14 +1400,30 @@ export function App() {
                 {cart.map((c, idx) => (
                   <div key={`${c.product.id}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 0', borderBottom: '1px solid var(--border-color)', flexWrap: 'wrap', gap: 10 }}>
                     <div>
-                      <strong>{lang === 'ta' ? c.product.title_ta : c.product.title_en}</strong>
-                      <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>{formatINR(c.product.price_paise)} × {c.quantity}</div>
+                      <strong style={{ cursor: 'pointer' }} onClick={() => void openProduct(c.product.slug || c.product.id)}>
+                        {lang === 'ta' ? c.product.title_ta : c.product.title_en}
+                      </strong>
+                      <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                        {formatINR(c.product.price_paise)} × {c.quantity}
+                        {c.product.seller_name && (
+                          <span>
+                            {' '}• Sold by{' '}
+                            <button
+                              type="button"
+                              onClick={() => void openStore(c.product.seller_id || 'store-vkshop-official')}
+                              style={{ background: 'none', border: 'none', padding: 0, color: 'var(--primary)', cursor: 'pointer', fontWeight: 700 }}
+                            >
+                              {c.product.seller_name}
+                            </button>
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                      <button type="button" className="vk-btn-secondary" onClick={() => setCart((prev) => prev.map((x, i) => (i === idx ? { ...x, quantity: Math.max(1, x.quantity - 1) } : x)))}>-</button>
+                      <button type="button" className="vk-btn-secondary" onClick={() => void updateCartQty(idx, Math.max(1, c.quantity - 1))}>-</button>
                       <strong>{c.quantity}</strong>
-                      <button type="button" className="vk-btn-secondary" onClick={() => setCart((prev) => prev.map((x, i) => (i === idx ? { ...x, quantity: x.quantity + 1 } : x)))}>+</button>
-                      <button type="button" className="vk-btn-secondary" style={{ color: 'var(--danger)' }} onClick={() => setCart((prev) => prev.filter((_, i) => i !== idx))}>Remove</button>
+                      <button type="button" className="vk-btn-secondary" onClick={() => void updateCartQty(idx, c.quantity + 1)}>+</button>
+                      <button type="button" className="vk-btn-secondary" style={{ color: 'var(--danger)' }} onClick={() => void removeFromCart(idx)}>Remove</button>
                     </div>
                   </div>
                 ))}
@@ -1244,87 +1588,180 @@ export function App() {
               {custLoading && <div style={{ marginBottom: 12 }}><LoadingPanel label="Loading your account data..." /></div>}
               {custTab === 'orders' && (
                 <div className="vk-panel">
-                  <h3 style={{ marginTop: 0 }}>My Orders ({orders.length})</h3>
-                  {orders.length === 0 ? <p style={{ color: 'var(--text-muted)' }}>No orders yet.</p> : orders.map((o) => (
-                    <div key={String(o.id)} style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 0', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-                      <div>
-                        <strong>#{String(o.order_number)}</strong> — {formatINR(Number(o.total_paise))}
-                        <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                          {formatIST(String(o.created_at))} • Stage: <strong>{String(o.delivery_stage || o.order_status)}</strong> • Tracking: {String(o.tracking_number || 'N/A')}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+                    <h3 style={{ margin: 0 }}>My Orders ({orders.length})</h3>
+                    {platformFeatures.enableReturns === false && (
+                      <span style={{ padding: '4px 10px', borderRadius: 999, background: '#fef2f2', color: '#991b1b', fontSize: 12, fontWeight: 700, border: '1px solid #fecaca' }}>
+                        🚫 Returns Currently Disabled by Admin
+                      </span>
+                    )}
+                  </div>
+                  {orders.length === 0 ? <p style={{ color: 'var(--text-muted)' }}>No orders yet.</p> : orders.map((o) => {
+                    const rejReason =
+                      (o.payment_rejection_reason && ['REJECTED', 'DISPUTED'].includes(String(o.payment_status || o.payment_verification_status))
+                        ? `Payment ${String(o.payment_status)}: ${String(o.payment_rejection_reason)}`
+                        : '') ||
+                      (o.seller_decision_reason && String(o.order_status) === 'CANCELLED'
+                        ? String(o.seller_decision_reason)
+                        : '') ||
+                      (o.return_status === 'Rejected' && o.return_admin_note
+                        ? `Return Rejected: ${String(o.return_admin_note)}`
+                        : '');
+                    const returnsEnabled = platformFeatures.enableReturns !== false;
+                    return (
+                    <div key={String(o.id)} style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 0' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                        <div>
+                          <strong>#{String(o.order_number)}</strong> — {formatINR(Number(o.total_paise))}
+                          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                            {formatIST(String(o.created_at))} • Stage: <strong>{String(o.delivery_stage || o.order_status)}</strong> • Tracking: {String(o.tracking_number || 'N/A')}
+                          </div>
+                          {Boolean(o.return_status) && (
+                            <div style={{ fontSize: 12, color: 'var(--primary)', marginTop: 3 }}>
+                              Return Status: <strong>{String(o.return_status)}</strong> ({String(o.return_reason || '')})
+                            </div>
+                          )}
                         </div>
-                      </div>
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                        <StatusBadge status={String(o.payment_status)} />
-                        <StatusBadge status={String(o.delivery_stage || o.order_status)} />
-                        {o.payment_channel === 'direct_upi' && ['PENDING', 'REJECTED'].includes(String(o.payment_status)) && (
-                          <button
-                            type="button"
-                            className="vk-btn-primary"
-                            onClick={async () => {
-                              try {
-                                await openUpiQrForOrder(String(o.id), Number(o.total_paise));
-                              } catch (err) {
-                                setError(err instanceof Error ? err.message : 'Unable to open UPI QR');
-                              }
-                            }}
-                          >
-                            Pay UPI / Submit UTR
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <StatusBadge status={String(o.payment_status)} />
+                          <StatusBadge status={String(o.delivery_stage || o.order_status)} />
+                          <button type="button" className="vk-btn-secondary" onClick={() => void openOrderDetail(String(o.id))}>
+                            Live Status &amp; Timeline
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className="vk-btn-secondary"
-                          onClick={async () => {
-                            const endLoad = beginGlobalLoading();
-                            try {
-                              const token = getSessionToken();
-                              const res = await fetch(`/api/v1/orders/${String(o.id)}/invoice?format=pdf`, {
-                                credentials: 'include',
-                                headers: token ? { Authorization: `Bearer ${token}` } : {},
-                              });
-                              if (!res.ok) throw new Error(`Invoice download failed (HTTP ${res.status})`);
-                              const blob = await res.blob();
-                              const url = URL.createObjectURL(blob);
-                              const a = document.createElement('a');
-                              a.href = url;
-                              a.download = `VKSHOP-Invoice-${String(o.order_number)}.pdf`;
-                              a.click();
-                              URL.revokeObjectURL(url);
-                            } catch (err) {
-                              setError(err instanceof Error ? err.message : 'Unable to download invoice');
-                            } finally {
-                              endLoad();
-                            }
-                          }}
-                        >
-                          Invoice PDF
-                        </button>
-                        {['CONFIRMED', 'PACKED', 'SHIPPED', 'DELIVERED'].includes(String(o.order_status)) && (
+                          {o.payment_channel === 'direct_upi' && ['PENDING', 'REJECTED'].includes(String(o.payment_status)) && (
+                            <button
+                              type="button"
+                              className="vk-btn-primary"
+                              onClick={async () => {
+                                try {
+                                  await openUpiQrForOrder(String(o.id), Number(o.total_paise));
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : 'Unable to open UPI QR');
+                                }
+                              }}
+                            >
+                              Pay UPI / Submit UTR
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="vk-btn-secondary"
                             onClick={async () => {
-                              const reason = prompt('Reason for return request:');
-                              if (!reason) return;
+                              const endLoad = beginGlobalLoading();
                               try {
-                                await apiFetch(`/api/v1/orders/${String(o.id)}/return`, {
-                                  method: 'POST',
-                                  headers: { 'Content-Type': 'application/json' },
-                                  body: JSON.stringify({ reason }),
+                                const token = getSessionToken();
+                                const res = await fetch(`/api/v1/orders/${String(o.id)}/invoice?format=pdf`, {
+                                  credentials: 'include',
+                                  headers: token ? { Authorization: `Bearer ${token}` } : {},
                                 });
-                                await loadCustomerDashboard();
-                                flashNotice('Return request submitted.');
+                                if (!res.ok) throw new Error(`Invoice download failed (HTTP ${res.status})`);
+                                const blob = await res.blob();
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = `VKSHOP-Invoice-${String(o.order_number)}.pdf`;
+                                a.click();
+                                URL.revokeObjectURL(url);
                               } catch (err) {
-                                setError(err instanceof Error ? err.message : 'Return request failed');
+                                setError(err instanceof Error ? err.message : 'Unable to download invoice');
+                              } finally {
+                                endLoad();
                               }
                             }}
                           >
-                            Return
+                            Invoice PDF
                           </button>
-                        )}
+                          {['CONFIRMED', 'PACKED', 'SHIPPED', 'DELIVERED'].includes(String(o.order_status)) && !o.return_status && (
+                            <button
+                              type="button"
+                              className="vk-btn-secondary"
+                              disabled={!returnsEnabled}
+                              style={!returnsEnabled ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}
+                              title={!returnsEnabled ? 'Returns are currently disabled by Admin' : 'Request order return'}
+                              onClick={async () => {
+                                if (!returnsEnabled) return;
+                                const reason = prompt('Reason for return request:');
+                                if (!reason) return;
+                                try {
+                                  await apiFetch(`/api/v1/orders/${String(o.id)}/return`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ reason }),
+                                  });
+                                  await loadCustomerDashboard();
+                                  flashNotice('Return request submitted.');
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : 'Return request failed');
+                                }
+                              }}
+                            >
+                              {returnsEnabled ? 'Return' : 'Returns Off'}
+                            </button>
+                          )}
+                        </div>
                       </div>
+                      {rejReason && (
+                        <div style={{ marginTop: 8, padding: '8px 12px', borderRadius: 8, background: '#fef2f2', color: '#991b1b', border: '1px solid #fecaca', fontSize: 12.5, fontWeight: 600 }}>
+                          ⚠️ Rejection / Cancellation Reason: {rejReason}
+                        </div>
+                      )}
                     </div>
-                  ))}
+                  );
+                  })}
+
+                  {(orderDetailLoading || selectedOrderDetail) && (
+                    <div style={{ marginTop: 18, padding: 16, borderRadius: 12, background: 'var(--bg-tertiary)', border: '1px solid var(--primary)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                        <h4 style={{ margin: 0 }}>
+                          {orderDetailLoading ? 'Loading Live Order Tracking...' : `Live Order #${String(selectedOrderDetail?.order.order_number)} — Invoice & Status`}
+                        </h4>
+                        <button type="button" className="vk-btn-secondary" onClick={() => setSelectedOrderDetail(null)}>Close ✕</button>
+                      </div>
+                      {selectedOrderDetail && !orderDetailLoading && (
+                        <>
+                          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 13, marginBottom: 10 }}>
+                            <span>Order: <strong>{String(selectedOrderDetail.order.order_status)}</strong></span>
+                            <span>• Delivery Stage: <strong>{String(selectedOrderDetail.order.delivery_stage)}</strong></span>
+                            <span>• Payment: <strong>{String(selectedOrderDetail.order.payment_status)}</strong></span>
+                            <span>• Admin Verify: <strong>{String(selectedOrderDetail.order.admin_verified_status)}</strong></span>
+                            <span>• Seller: <strong>{String(selectedOrderDetail.order.seller_acceptance_status)}</strong></span>
+                          </div>
+                          {(selectedOrderDetail.verification?.decision_reason || selectedOrderDetail.order.seller_decision_reason) && (
+                            <div style={{ padding: '8px 12px', borderRadius: 8, background: '#fef2f2', color: '#991b1b', border: '1px solid #fecaca', fontSize: 12.5, fontWeight: 700, marginBottom: 10 }}>
+                              ⚠️ Rejection / Decision Reason: {String(selectedOrderDetail.verification?.decision_reason || selectedOrderDetail.order.seller_decision_reason)}
+                            </div>
+                          )}
+                          <div style={{ marginBottom: 10 }}>
+                            <strong style={{ fontSize: 12.5 }}>Live Chronological Timeline:</strong>
+                            {selectedOrderDetail.history.map((h) => (
+                              <div key={String(h.id)} style={{ fontSize: 12, padding: '4px 0', borderBottom: '1px dashed var(--border-color)' }}>
+                                <strong>{String(h.to_status)}</strong> — {String(h.note || 'Updated')} ({formatIST(String(h.created_at))})
+                              </div>
+                            ))}
+                          </div>
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="vk-btn-primary"
+                              onClick={async () => {
+                                const token = getSessionToken();
+                                const res = await fetch(`/api/v1/orders/${String(selectedOrderDetail.order.id)}/invoice?format=html`, {
+                                  credentials: 'include',
+                                  headers: token ? { Authorization: `Bearer ${token}` } : {},
+                                });
+                                if (!res.ok) return;
+                                const html = await res.text();
+                                const blob = new Blob([html], { type: 'text/html' });
+                                window.open(URL.createObjectURL(blob), '_blank', 'noopener,noreferrer');
+                              }}
+                            >
+                              View Live HTML Invoice ↗
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1419,16 +1856,137 @@ export function App() {
         {/* PUBLIC SELLERS DIRECTORY */}
         {!loading && page === 'stores' && (
           <div className="vk-panel">
-            <h2 style={{ marginTop: 0 }}>Verified Sellers on VKSHOP ({stores.length})</h2>
+            <h2 style={{ marginTop: 0 }}>Verified Sellers &amp; Stores on VKSHOP ({stores.length})</h2>
+            <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>Click any seller store to browse and buy products directly from their shop.</p>
             <div className="vk-grid-auto">
               {stores.map((s) => (
-                <div key={String(s.id)} className="vk-stat-card">
-                  <h4 style={{ margin: '0 0 6px' }}>{String(s.store_name)}</h4>
-                  <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: '0 0 8px' }}>{String(s.description || 'Verified VKShop Partner Seller')}</p>
-                  <small style={{ color: 'var(--text-muted)' }}>📍 {String(s.store_address || 'India')}</small>
+                <div
+                  key={String(s.id)}
+                  className="vk-stat-card"
+                  onClick={() => void openStore(String(s.id))}
+                  style={{ cursor: 'pointer', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}
+                >
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+                      <img
+                        src={s.logo_key ? `/api/v1/storage/objects/${String(s.logo_key)}` : '/vkshop-logo.jpg'}
+                        alt={String(s.store_name)}
+                        style={{ width: 48, height: 48, borderRadius: 12, objectFit: 'cover', border: '1px solid var(--border-color)' }}
+                      />
+                      <div>
+                        <h4 style={{ margin: 0 }}>{String(s.store_name)}</h4>
+                        <small style={{ color: 'var(--success)', fontWeight: 700 }}>
+                          ✔ Approved Seller • {Number(s.productCount ?? products.filter((p) => (p.seller_id || 'store-vkshop-official') === String(s.id)).length)} Products
+                        </small>
+                      </div>
+                    </div>
+                    <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: '0 0 8px' }}>{String(s.description || 'Verified VKShop Partner Seller')}</p>
+                    <small style={{ color: 'var(--text-muted)' }}>📍 {String(s.store_address || 'India')}</small>
+                  </div>
+                  <button type="button" className="vk-btn-primary" style={{ width: '100%' }}>
+                    Browse Store Products →
+                  </button>
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {/* SELLER STORE SHOWCASE PAGE */}
+        {!loading && page === 'store' && (
+          <div>
+            {storeLoading ? (
+              <LoadingPanel label="Opening Seller Store..." />
+            ) : selectedStore ? (() => {
+              const displayedStoreProducts = storeProducts
+                .filter((p) => {
+                  if (storeCatFilter !== 'all' && p.category_name_en !== storeCatFilter) {
+                    const catObj = categories.find((c) => c.slug === storeCatFilter || c.id === storeCatFilter);
+                    if (catObj && p.category_name_en !== catObj.name_en) return false;
+                  }
+                  return true;
+                })
+                .sort((a, b) => {
+                  if (storeSortBy === 'price_asc') return a.price_paise - b.price_paise;
+                  if (storeSortBy === 'price_desc') return b.price_paise - a.price_paise;
+                  if (storeSortBy === 'rating') return b.rating_avg_bps - a.rating_avg_bps;
+                  return b.is_featured - a.is_featured || b.rating_avg_bps - a.rating_avg_bps;
+                });
+              const storeCatNames = Array.from(new Set(storeProducts.map((p) => p.category_name_en).filter(Boolean)));
+              return (
+                <>
+                  <div className="vk-panel" style={{ marginBottom: 18 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+                        <img
+                          src={selectedStore.logo_key ? `/api/v1/storage/objects/${String(selectedStore.logo_key)}` : '/vkshop-logo.jpg'}
+                          alt={String(selectedStore.store_name)}
+                          style={{ width: 72, height: 72, borderRadius: 16, objectFit: 'cover', border: '1px solid var(--border-color)' }}
+                        />
+                        <div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <h2 style={{ margin: 0 }}>{String(selectedStore.store_name)}</h2>
+                            <StatusBadge status="APPROVED" />
+                          </div>
+                          <p style={{ margin: '4px 0', color: 'var(--text-secondary)', fontSize: 13.5 }}>
+                            {String(selectedStore.description || 'Verified Marketplace Store on VKSHOP')}
+                          </p>
+                          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                            📍 {String(selectedStore.store_address || 'India')} • 🛍️ {storeProducts.length} Active Products
+                            {selectedStore.store_contact ? ` • 📞 ${String(selectedStore.store_contact)}` : ''}
+                          </div>
+                        </div>
+                      </div>
+                      <button type="button" className="vk-btn-secondary" onClick={() => setPage('stores')}>
+                        ← All Sellers
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 10 }}>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className={storeCatFilter === 'all' ? 'vk-btn-primary' : 'vk-btn-secondary'}
+                        onClick={() => setStoreCatFilter('all')}
+                      >
+                        All ({storeProducts.length})
+                      </button>
+                      {storeCatNames.map((cn) => (
+                        <button
+                          key={cn}
+                          type="button"
+                          className={storeCatFilter === cn ? 'vk-btn-primary' : 'vk-btn-secondary'}
+                          onClick={() => setStoreCatFilter(cn)}
+                        >
+                          {cn}
+                        </button>
+                      ))}
+                    </div>
+                    <select
+                      value={storeSortBy}
+                      onChange={(e) => setStoreSortBy(e.target.value)}
+                      style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)' }}
+                    >
+                      <option value="featured">Featured First</option>
+                      <option value="price_asc">Price: Low to High</option>
+                      <option value="price_desc">Price: High to Low</option>
+                      <option value="rating">Highest Rated</option>
+                    </select>
+                  </div>
+
+                  {displayedStoreProducts.length === 0 ? (
+                    <div className="vk-panel"><p style={{ color: 'var(--text-muted)' }}>This store currently has no matching active products.</p></div>
+                  ) : (
+                    <div className="vk-grid">{displayedStoreProducts.map(renderProductCard)}</div>
+                  )}
+                </>
+              );
+            })() : (
+              <div className="vk-panel">
+                <p>Store not found. <button type="button" className="vk-btn-primary" onClick={() => setPage('stores')}>Back to Sellers</button></p>
+              </div>
+            )}
           </div>
         )}
 

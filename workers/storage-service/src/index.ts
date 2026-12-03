@@ -184,14 +184,25 @@ export function createStorageRoutes() {
     return c.json(okEnvelope({ aborted: true }, c.get('requestId')));
   });
 
-  // Safe Media Delivery (resolves object metadata from Control DB)
+  // Safe Media Delivery (resolves object metadata from Control DB + Cloudflare Edge Cache for public media)
   app.get('/storage/objects/:id', async (c) => {
+    const objectId = c.req.param('id');
+    const edgeCache =
+      typeof caches !== 'undefined' && 'default' in caches
+        ? (caches as unknown as { default: Cache }).default
+        : null;
+    const cacheReq = new Request(c.req.url);
+    if (edgeCache && !c.req.header('Authorization')) {
+      const hit = await edgeCache.match(cacheReq);
+      if (hit) return hit;
+    }
+
     const obj = await c.env.DB_CONTROL.prepare(
       `SELECT o.*, b.bucket_name, b.endpoint_url, b.credential_ref, b.is_private, b.priority
        FROM storage_objects o JOIN storage_buckets b ON b.id = o.bucket_id
        WHERE o.id = ? AND o.status = 'ACTIVE'`
     )
-      .bind(c.req.param('id'))
+      .bind(objectId)
       .first<{
         id: string;
         bucket_id: string;
@@ -206,7 +217,8 @@ export function createStorageRoutes() {
     if (!obj) throw new AppError('Storage object not found.', 404, 'OBJECT_NOT_FOUND');
 
     // Enforce authorization for private customer uploads & order invoices
-    if (obj.category === 'order_invoice' || obj.category === 'customer_upload') {
+    const isPrivateMedia = obj.category === 'order_invoice' || obj.category === 'customer_upload';
+    if (isPrivateMedia) {
       const session = c.get('session');
       const allowedRoles = ['super_admin', 'admin', 'sub_admin', 'payment_verifier', 'verifier'];
       if (!session || (session.sub !== obj.uploaded_by && !allowedRoles.includes(session.role))) {
@@ -218,14 +230,23 @@ export function createStorageRoutes() {
       const r2Obj = await c.env.R2_PRIMARY.get(obj.object_key);
       recordMetric(c.env, 'r2ClassB', 1);
       if (r2Obj) {
-        return new Response(r2Obj.body, {
+        const resp = new Response(r2Obj.body, {
           status: 200,
           headers: {
             'Content-Type': obj.mime_type,
-            'Cache-Control': obj.category === 'order_invoice' ? 'private, no-store' : 'public, max-age=86400',
+            'Cache-Control': isPrivateMedia ? 'private, no-store' : 'public, max-age=86400',
             'X-Content-Type-Options': 'nosniff',
           },
         });
+        if (!isPrivateMedia && edgeCache) {
+          const putPromise = edgeCache.put(cacheReq, resp.clone()).catch(() => {});
+          try {
+            c.executionCtx.waitUntil(putPromise);
+          } catch {
+            // Test env without executionCtx
+          }
+        }
+        return resp;
       }
     }
 

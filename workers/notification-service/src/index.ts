@@ -59,28 +59,32 @@ export class RealtimeHub implements DurableObject {
     }
 
     const token = url.searchParams.get('token');
-    const secret = await resolveSessionSecret(this.env);
-    if (!token || !secret) {
-      return new Response('Unauthorized', { status: 401 });
-    }
-
-    const claims = await verifySessionToken(token, secret);
-    if (!claims) {
+    const secret = token ? await resolveSessionSecret(this.env) : null;
+    const claims = token && secret ? await verifySessionToken(token, secret) : null;
+    if (token && !claims) {
       return new Response('Invalid or expired session', { status: 401 });
     }
 
-    const channels = [`customer:${claims.sub}`];
-    if (claims.role === 'payment_verifier' || claims.role === 'super_admin' || claims.role === 'admin') {
-      channels.push('verifier');
-    }
-    if (claims.role === 'admin' || claims.role === 'sub_admin' || claims.role === 'super_admin') {
-      channels.push('admin', 'admin:all');
-    }
-    if (claims.role === 'seller') {
-      channels.push(`seller:${claims.storeId || claims.sub}`);
-    }
-    if (claims.role === 'verifier' && claims.storeId) {
-      channels.push(`verifier:${claims.storeId}`, `seller:${claims.storeId}`);
+    const channels = ['public'];
+    let userId = 'guest';
+    let role = 'guest';
+
+    if (claims) {
+      userId = claims.sub;
+      role = claims.role;
+      channels.push(`customer:${claims.sub}`);
+      if (claims.role === 'payment_verifier' || claims.role === 'super_admin' || claims.role === 'admin') {
+        channels.push('verifier');
+      }
+      if (claims.role === 'admin' || claims.role === 'sub_admin' || claims.role === 'super_admin') {
+        channels.push('admin', 'admin:all');
+      }
+      if (claims.role === 'seller') {
+        channels.push(`seller:${claims.storeId || claims.sub}`);
+      }
+      if (claims.role === 'verifier' && claims.storeId) {
+        channels.push(`verifier:${claims.storeId}`, `seller:${claims.storeId}`);
+      }
     }
 
     const pair = new WebSocketPair();
@@ -88,8 +92,8 @@ export class RealtimeHub implements DurableObject {
     const server = pair[1];
 
     server.serializeAttachment({
-      userId: claims.sub,
-      role: claims.role,
+      userId,
+      role,
       channels,
     } satisfies SocketAttachment);
 
@@ -98,7 +102,7 @@ export class RealtimeHub implements DurableObject {
       JSON.stringify({
         channel: 'system',
         event: 'CONNECTED',
-        data: { channels, role: claims.role },
+        data: { channels, role },
       })
     );
 

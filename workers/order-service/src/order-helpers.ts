@@ -117,6 +117,8 @@ export interface InvoiceInput {
   items: Array<Record<string, unknown>>;
   store: Record<string, unknown> | null;
   verification?: Record<string, unknown> | null;
+  history?: Array<Record<string, unknown>>;
+  returnRequests?: Array<Record<string, unknown>>;
 }
 
 function escapeHtml(raw: unknown): string {
@@ -135,8 +137,25 @@ function parseAddress(rawJson: unknown): Record<string, string> {
   }
 }
 
+function computeRejectionReason(order: Record<string, unknown>, verification?: Record<string, unknown> | null, returnRequests?: Array<Record<string, unknown>>): string {
+  const parts: string[] = [];
+  const verStatus = String(verification?.verification_status || '');
+  if (verification?.decision_reason && ['REJECTED', 'DISPUTED'].includes(verStatus)) {
+    parts.push(`Payment ${verStatus}: ${String(verification.decision_reason)}`);
+  }
+  if (order.seller_decision_reason && String(order.seller_acceptance_status) === 'DECLINED') {
+    parts.push(`Seller Declined: ${String(order.seller_decision_reason)}`);
+  }
+  for (const r of returnRequests ?? []) {
+    if (r.status === 'Rejected') {
+      parts.push(`Return Rejected: ${String(r.admin_note || r.reason || 'Rejected by Admin')}`);
+    }
+  }
+  return parts.join(' | ');
+}
+
 export function buildOrderInvoiceHtml(input: InvoiceInput): string {
-  const { order, items, store, verification } = input;
+  const { order, items, store, verification, history = [], returnRequests = [] } = input;
   const addr = parseAddress(order.shipping_address_json);
   const orderNum = String(order.order_number || order.id);
   const invoiceNum = `INV-${orderNum}`;
@@ -144,6 +163,18 @@ export function buildOrderInvoiceHtml(input: InvoiceInput): string {
   const storeAddr = String(store?.store_address || 'Chennai, Tamil Nadu, India');
   const storePhone = String(store?.store_contact || '');
   const utr = verification?.utr_number ? String(verification.utr_number) : '';
+  const rejectionReason = computeRejectionReason(order, verification, returnRequests);
+
+  const historyRowsHtml = history
+    .map(
+      (h) => `
+      <tr>
+        <td>${escapeHtml(formatIST(String(h.created_at)))}</td>
+        <td><strong>${escapeHtml(h.to_status)}</strong>${h.from_status ? ` <small>(from ${escapeHtml(h.from_status)})</small>` : ''}</td>
+        <td>${escapeHtml(h.note || 'Updated')}</td>
+      </tr>`
+    )
+    .join('');
 
   const rowsHtml = items
     .map(
@@ -170,6 +201,7 @@ export function buildOrderInvoiceHtml(input: InvoiceInput): string {
   .head { display: flex; justify-content: space-between; border-bottom: 2px solid #0f172a; padding-bottom: 14px; margin-bottom: 16px; }
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 18px; }
   .card { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px; }
+  .alert { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; font-weight: bold; }
   table { width: 100%; border-collapse: collapse; margin-top: 10px; }
   th, td { border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; }
   th { background: #f1f5f9; font-size: 12px; text-transform: uppercase; }
@@ -191,9 +223,10 @@ export function buildOrderInvoiceHtml(input: InvoiceInput): string {
       <div><strong>Invoice #:</strong> ${escapeHtml(invoiceNum)}</div>
       <div><strong>Order #:</strong> ${escapeHtml(orderNum)}</div>
       <div><strong>Date:</strong> ${escapeHtml(formatIST(String(order.created_at)))}</div>
-      <div><strong>Status:</strong> ${escapeHtml(order.delivery_stage || order.order_status)}</div>
+      <div><strong>Live Stage:</strong> ${escapeHtml(order.delivery_stage || order.order_status)}</div>
     </div>
   </div>
+  ${rejectionReason ? `<div class="alert">Rejection / Cancellation Reason: ${escapeHtml(rejectionReason)}</div>` : ''}
   <div class="grid">
     <div class="card">
       <strong style="display:block;margin-bottom:6px">Billing &amp; Delivery Address (CID)</strong>
@@ -205,12 +238,14 @@ export function buildOrderInvoiceHtml(input: InvoiceInput): string {
       ${addr.landmark ? `<div>Landmark: ${escapeHtml(addr.landmark)}</div>` : ''}
     </div>
     <div class="card">
-      <strong style="display:block;margin-bottom:6px">Payment &amp; Dispatch Details</strong>
+      <strong style="display:block;margin-bottom:6px">Live Payment, Verification &amp; Dispatch Status</strong>
       <div><strong>Method:</strong> ${escapeHtml(String(order.payment_channel || order.payment_method).toUpperCase())}</div>
-      <div><strong>Payment Status:</strong> ${escapeHtml(order.payment_status)}</div>
+      <div><strong>Order Status:</strong> ${escapeHtml(order.order_status)} (${escapeHtml(order.delivery_stage || order.order_status)})</div>
+      <div><strong>Payment Status:</strong> ${escapeHtml(order.payment_status)}${verification?.verification_status ? ` • Verifier: ${escapeHtml(verification.verification_status)}` : ''}</div>
+      <div><strong>Admin Verify:</strong> ${escapeHtml(order.admin_verified_status || 'PENDING')} • <strong>Seller Decision:</strong> ${escapeHtml(order.seller_acceptance_status || 'AWAITING_ADMIN')}</div>
       ${utr ? `<div><strong>Reference / UTR:</strong> ${escapeHtml(utr)}</div>` : ''}
-      <div><strong>Tracking ID:</strong> ${escapeHtml(order.tracking_number || 'Pending')}</div>
-      <div><strong>Courier:</strong> ${escapeHtml(order.courier_partner || 'VKshop Logistics')}</div>
+      <div><strong>Tracking ID:</strong> ${escapeHtml(order.tracking_number || 'Pending')} (${escapeHtml(order.courier_partner || 'VKshop Logistics')})</div>
+      ${returnRequests.length > 0 ? `<div><strong>Return Status:</strong> ${escapeHtml(returnRequests[0].status)} (${escapeHtml(returnRequests[0].reason)})</div>` : ''}
     </div>
   </div>
   <table>
@@ -226,8 +261,19 @@ export function buildOrderInvoiceHtml(input: InvoiceInput): string {
     <tr><td>Shipping</td><td style="text-align:right">${escapeHtml(formatINR(Number(order.shipping_paise || 0)))}</td></tr>
     <tr><td class="grand">Grand Total</td><td class="grand" style="text-align:right">${escapeHtml(formatINR(Number(order.total_paise || 0)))}</td></tr>
   </table>
+  ${
+    historyRowsHtml
+      ? `<div style="margin-top:18px">
+          <strong style="display:block;margin-bottom:6px">Live Order Status Timeline</strong>
+          <table>
+            <thead><tr><th>Timestamp (IST)</th><th>Status</th><th>Activity Note</th></tr></thead>
+            <tbody>${historyRowsHtml}</tbody>
+          </table>
+        </div>`
+      : ''
+  }
   <div style="margin-top:22px;font-size:11.5px;color:#64748b;border-top:1px solid #e2e8f0;padding-top:10px">
-    This is a computer-generated GST tax invoice issued via VKSHOP Marketplace.
+    Generated live on ${escapeHtml(formatIST(new Date().toISOString()))} via VKSHOP Marketplace.
   </div>
 </div>
 </body>
@@ -243,18 +289,21 @@ function pdfEscape(text: string): string {
 }
 
 /**
- * Generates a valid single-page PDF 1.4 GST invoice document in pure TypeScript (no native binaries).
+ * Generates a valid single-page PDF 1.4 GST invoice document in pure TypeScript with live order statuses & timeline.
  */
 export function buildOrderInvoicePdf(input: InvoiceInput): Uint8Array {
-  const { order, items, store, verification } = input;
+  const { order, items, store, verification, history = [], returnRequests = [] } = input;
   const addr = parseAddress(order.shipping_address_json);
   const orderNum = String(order.order_number || order.id);
   const storeName = String(store?.store_name || 'VKSHOP Official Store');
+  const rejectionReason = computeRejectionReason(order, verification, returnRequests);
+
   const lines: Array<{ text: string; size?: number; bold?: boolean }> = [
-    { text: 'VKSHOP MARKETPLACE - TAX INVOICE', size: 15, bold: true },
+    { text: 'VKSHOP MARKETPLACE - LIVE TAX INVOICE', size: 15, bold: true },
     { text: `Seller: ${storeName} | ${String(store?.store_address || 'India')}`, size: 10 },
     { text: `Invoice #: INV-${orderNum}   Order #: ${orderNum}`, size: 10, bold: true },
-    { text: `Order Date: ${formatIST(String(order.created_at))}   Status: ${String(order.delivery_stage || order.order_status)}`, size: 10 },
+    { text: `Order Date: ${formatIST(String(order.created_at))}   Live Stage: ${String(order.delivery_stage || order.order_status)}`, size: 10 },
+    { text: `Order Status: ${String(order.order_status)} | Admin Verify: ${String(order.admin_verified_status || 'PENDING')} | Seller: ${String(order.seller_acceptance_status || 'AWAITING_ADMIN')}`, size: 9.5, bold: true },
     { text: '------------------------------------------------------------------------------------', size: 9 },
     { text: `Customer: ${String(addr.recipientName || order.customer_name)} (${String(order.customer_email)})`, size: 10, bold: true },
     { text: `Phone: ${String(addr.contactNumber || addr.phone || 'N/A')}`, size: 10 },
@@ -262,9 +311,17 @@ export function buildOrderInvoicePdf(input: InvoiceInput): Uint8Array {
     { text: `City/Dist: ${[addr.villageCity || addr.city, addr.district, addr.state].filter(Boolean).join(', ')} - PIN: ${addr.postalCode || ''}`, size: 10 },
     { text: `Payment: ${String(order.payment_channel || order.payment_method).toUpperCase()} (${String(order.payment_status)}) ${verification?.utr_number ? `Ref: ${String(verification.utr_number)}` : ''}`, size: 10 },
     { text: `Tracking: ${String(order.tracking_number || 'Pending')} (${String(order.courier_partner || 'VKshop Logistics')})`, size: 10 },
-    { text: '------------------------------------------------------------------------------------', size: 9 },
-    { text: 'ITEMS', size: 11, bold: true },
   ];
+
+  if (rejectionReason) {
+    lines.push({ text: `REJECTION / REASON: ${rejectionReason.slice(0, 82)}`, size: 9.5, bold: true });
+  }
+  if (returnRequests.length > 0) {
+    lines.push({ text: `RETURN STATUS: ${String(returnRequests[0].status)} - ${String(returnRequests[0].reason || '').slice(0, 56)}`, size: 9.5 });
+  }
+
+  lines.push({ text: '------------------------------------------------------------------------------------', size: 9 });
+  lines.push({ text: 'ITEMS', size: 11, bold: true });
 
   items.forEach((it, idx) => {
     const unitRs = paiseToDecimalString(Number(it.unit_price_paise || 0));
@@ -276,11 +333,20 @@ export function buildOrderInvoicePdf(input: InvoiceInput): Uint8Array {
   });
 
   lines.push({ text: '------------------------------------------------------------------------------------', size: 9 });
-  lines.push({ text: `Subtotal: Rs.${paiseToDecimalString(Number(order.subtotal_paise || 0))}`, size: 10 });
-  lines.push({ text: `Discount: -Rs.${paiseToDecimalString(Number(order.discount_paise || 0))}`, size: 10 });
-  lines.push({ text: `GST (Included): Rs.${paiseToDecimalString(Number(order.tax_paise || 0))}`, size: 10 });
-  lines.push({ text: `Shipping: Rs.${paiseToDecimalString(Number(order.shipping_paise || 0))}`, size: 10 });
+  lines.push({ text: `Subtotal: Rs.${paiseToDecimalString(Number(order.subtotal_paise || 0))}  |  Discount: -Rs.${paiseToDecimalString(Number(order.discount_paise || 0))}`, size: 10 });
+  lines.push({ text: `GST (Included): Rs.${paiseToDecimalString(Number(order.tax_paise || 0))}  |  Shipping: Rs.${paiseToDecimalString(Number(order.shipping_paise || 0))}`, size: 10 });
   lines.push({ text: `GRAND TOTAL: Rs.${paiseToDecimalString(Number(order.total_paise || 0))}`, size: 12, bold: true });
+
+  if (history.length > 0) {
+    lines.push({ text: '------------------------------------------------------------------------------------', size: 9 });
+    lines.push({ text: 'LIVE STATUS HISTORY', size: 10.5, bold: true });
+    for (const h of history.slice(-8)) {
+      lines.push({
+        text: `* [${formatIST(String(h.created_at))}] ${String(h.to_status)}: ${String(h.note || '').slice(0, 50)}`,
+        size: 8.5,
+      });
+    }
+  }
 
   const streamOps: string[] = ['BT'];
   let y = 785;

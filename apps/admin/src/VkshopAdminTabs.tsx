@@ -56,6 +56,8 @@ export function VkshopAdminTabs({
   const [perStoreRate, setPerStoreRate] = useState<Record<string, string>>({});
   const [reportReply, setReportReply] = useState<Record<string, string>>({});
   const [warnText, setWarnText] = useState<Record<string, string>>({});
+  const [waEventFilter, setWaEventFilter] = useState('ALL');
+  const [waTogglesOpen, setWaTogglesOpen] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
 
   if (!summary) return null;
@@ -148,7 +150,7 @@ export function VkshopAdminTabs({
                   Sales: {formatINR(Number(s.total_sales_paise ?? 0))} • Rate: {String(s.commission_percentage)}% • Commission Due: {formatINR(Number(s.commissionDuePaise ?? 0))}
                 </div>
               </div>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   onClick={() =>
@@ -171,6 +173,23 @@ export function VkshopAdminTabs({
                     onClick={() => runAction(() => api(`/api/v1/admin/sellers/${String(s.id)}/approve`, { method: 'POST' }), 'Seller Approved!')}
                   >
                     Approve
+                  </button>
+                )}
+                {String(s.id) !== 'store-vkshop-official' && (
+                  <button
+                    type="button"
+                    style={{ background: '#dc2626', color: '#fff', border: 'none', borderRadius: 8, padding: '6px 10px', fontWeight: 700, cursor: 'pointer' }}
+                    onClick={() => {
+                      if (!window.confirm(`PERMANENTLY DELETE store "${String(s.store_name)}"? This wipes ALL store products, inventory, orders, and R2 media permanently from every DB & bucket.`)) {
+                        return;
+                      }
+                      void runAction(
+                        () => api(`/api/v1/admin/sellers/${String(s.id)}`, { method: 'DELETE' }),
+                        `Store "${String(s.store_name)}" and all its products & R2 files deleted permanently!`
+                      );
+                    }}
+                  >
+                    🗑 Delete Store Permanently
                   </button>
                 )}
               </div>
@@ -319,12 +338,19 @@ export function VkshopAdminTabs({
   }
 
   if (tab === 'whatsapp') {
+    const filteredMsgs = waEventFilter === 'ALL'
+      ? whatsappMsgs
+      : whatsappMsgs.filter((m) => String(m.event_type || 'ORDER_PLACED') === waEventFilter);
+    const eventTypes = ['ALL', ...Array.from(new Set(whatsappMsgs.map((m) => String(m.event_type || 'ORDER_PLACED'))))];
     return (
       <div style={panelStyle}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
-          <h3 style={{ margin: 0 }}>Live Multi-Admin WhatsApp Queue (Optimistic Lock)</h3>
-          <div style={{ display: 'flex', gap: 6 }}>
-            {['PENDING', 'SENDING', 'SENT', 'CANCELLED'].map((st) => (
+          <div>
+            <h3 style={{ margin: 0 }}>Live All-Activity WhatsApp Dispatch Queue</h3>
+            <small style={{ color: 'var(--text-muted)' }}>Every customer &amp; order activity (Added to Cart, Ordered, Payment, Shipped, Delivered, Rejected, Returned) streams live here.</small>
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            {['ALL', 'PENDING', 'SENDING', 'SENT', 'CANCELLED'].map((st) => (
               <button
                 key={st}
                 type="button"
@@ -342,21 +368,86 @@ export function VkshopAdminTabs({
                 {st}
               </button>
             ))}
+            <select
+              value={waEventFilter}
+              onChange={(e) => setWaEventFilter(e.target.value)}
+              style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid var(--border-color)', background: 'var(--bg-tertiary)', color: 'var(--text-primary)', fontWeight: 600 }}
+            >
+              {eventTypes.map((ev) => <option key={ev} value={ev}>Event: {ev}</option>)}
+            </select>
+            <button type="button" onClick={() => setWaTogglesOpen((v) => !v)} style={{ padding: '6px 10px', borderRadius: 8 }}>
+              ⚙️ Activity Toggles
+            </button>
           </div>
         </div>
 
-        {whatsappMsgs.length === 0 ? (
+        {waTogglesOpen && (
+          <div style={{ padding: 12, borderRadius: 10, background: 'var(--bg-tertiary)', border: '1px solid var(--border-color)', marginBottom: 14 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <strong>Enable All Live WhatsApp Activity States</strong>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="vk-btn-grad"
+                  onClick={() =>
+                    runAction(
+                      () =>
+                        api('/api/v1/admin/whatsapp/config', {
+                          method: 'PUT',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            enabled: true,
+                            autoCloudDispatch: true,
+                            events: {
+                              ADDED_TO_CART: true,
+                              UPDATED_CART: true,
+                              REMOVED_FROM_CART: true,
+                              ORDER_PLACED: true,
+                              PAYMENT_SUBMITTED: true,
+                              PAYMENT_APPROVED: true,
+                              PAYMENT_REJECTED: true,
+                              SELLER_ACCEPTED: true,
+                              SELLER_DECLINED: true,
+                              CONFIRMED: true,
+                              PACKED: true,
+                              SHIPPED: true,
+                              OUT_FOR_DELIVERY: true,
+                              DELIVERED: true,
+                              CANCELLED: true,
+                              RETURN_REQUESTED: true,
+                              RETURN_APPROVED: true,
+                              RETURN_REJECTED: true,
+                              REFUNDED: true,
+                            },
+                          }),
+                        }),
+                      'All 19 WhatsApp live activity triggers enabled!'
+                    )
+                  }
+                >
+                  Enable Every Single Activity Live
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {filteredMsgs.length === 0 ? (
           <p style={{ color: 'var(--text-muted)' }}>No {whatsappFilter} WhatsApp notifications in queue.</p>
         ) : (
-          whatsappMsgs.map((m) => (
+          filteredMsgs.map((m) => (
             <div key={String(m.id)} style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 0' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                 <div>
-                  <strong>{String(m.order_number)}</strong> — {String(m.customer_name)} (+{String(m.formatted_phone)}) • <StatusBadge status={String(m.status)} /> (v{String(m.version)})
+                  <span style={{ padding: '2px 8px', borderRadius: 999, background: '#e0f2fe', color: '#0369a1', fontSize: 11, fontWeight: 800, marginRight: 6 }}>
+                    {String(m.event_type || 'ORDER_PLACED')}
+                  </span>
+                  <strong>{String(m.order_number)}</strong> — {String(m.customer_name)} ({m.formatted_phone && m.formatted_phone !== 'NO_PHONE' ? `+${String(m.formatted_phone)}` : 'No Phone'}) • <StatusBadge status={String(m.status)} /> (v{String(m.version)})
                   <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 4 }}>{String(m.message_text)}</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>{formatIST(String(m.created_at))}</div>
                 </div>
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  {m.status === 'PENDING' && (
+                  {m.status === 'PENDING' && Boolean(m.deep_link) && (
                     <button
                       type="button"
                       className="vk-btn-grad"

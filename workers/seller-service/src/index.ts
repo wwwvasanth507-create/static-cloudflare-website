@@ -1,9 +1,10 @@
 import { hashPassword, sha256Hex, signSessionToken } from '@vkshop/auth';
-import { AppError, calculateCommissionDuePaise, okEnvelope } from '@vkshop/shared';
+import { AppError, calculateCommissionDuePaise, formatINR, okEnvelope } from '@vkshop/shared';
 import { Hono } from 'hono';
-import { syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
+import { loadCatalogSnapshot, syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
+import { enqueueLiveWhatsAppActivity } from '../../notification-service/src/whatsapp.ts';
 import { resolveSessionSecret } from '../../gateway/src/session-secret.ts';
 import { releaseInventoryReservation } from '../../inventory-service/src/index.ts';
 import {
@@ -215,29 +216,32 @@ export function createSellerRoutes() {
     );
   });
 
-  // Public Stores Directory & Single Store Showcase (from DB_CONTROL + R2 Catalog)
+  // Public Stores Directory & Single Store Showcase (Edge Cache / R2 JSON with enriched products)
   app.get('/stores', async (c) => {
-    const stores = await c.env.DB_CONTROL.prepare(
-      `SELECT id, store_name, description, logo_key, banner_key, store_address, status, created_at
-       FROM store_profiles WHERE status = 'Approved' AND is_active = 1 ORDER BY created_at DESC`
-    ).all();
-    return c.json(okEnvelope({ stores: stores.results ?? [] }, c.get('requestId')));
+    const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
+    c.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+    return c.json(okEnvelope({ stores: snapshot.stores ?? [], servedFrom }, c.get('requestId')));
   });
 
   app.get('/stores/:id', async (c) => {
-    const store = await c.env.DB_CONTROL.prepare(
-      `SELECT id, store_name, description, logo_key, banner_key, store_address, store_contact, status, created_at
-       FROM store_profiles WHERE id = ? AND status = 'Approved'`
-    )
-      .bind(c.req.param('id'))
-      .first();
-    if (!store) throw new AppError('Seller store not found.', 404, 'STORE_NOT_FOUND');
-    const prods = await c.env.DB_CATALOG.prepare(
-      'SELECT * FROM products WHERE seller_id = ? AND is_active = 1 ORDER BY created_at DESC'
-    )
-      .bind(c.req.param('id'))
-      .all();
-    return c.json(okEnvelope({ store, products: prods.results ?? [] }, c.get('requestId')));
+    const storeId = c.req.param('id');
+    const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
+    let store = (snapshot.stores ?? []).find((s) => s.id === storeId) as Record<string, unknown> | undefined;
+    if (!store) {
+      const dbStore = await c.env.DB_CONTROL.prepare(
+        `SELECT id, store_name, description, logo_key, banner_key, store_address, store_contact, status, created_at
+         FROM store_profiles WHERE id = ? AND status = 'Approved' AND is_active = 1`
+      )
+        .bind(storeId)
+        .first<Record<string, unknown>>();
+      if (!dbStore) throw new AppError('Seller store not found.', 404, 'STORE_NOT_FOUND');
+      store = dbStore;
+    }
+    const products = (snapshot.products ?? []).filter(
+      (p) => (p.seller_id || 'store-vkshop-official') === storeId
+    );
+    c.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+    return c.json(okEnvelope({ store, products, servedFrom }, c.get('requestId')));
   });
 
   // Helper to verify approved seller
@@ -936,6 +940,16 @@ export function createSellerRoutes() {
         .run();
 
       await Promise.all([
+        enqueueLiveWhatsAppActivity(c.env, {
+          eventType: 'SELLER_ACCEPTED',
+          orderId,
+          orderNumber: String(order.order_number || orderId),
+          customerId: String(order.customer_id),
+          customerName: String(order.customer_name || 'Customer'),
+          sellerId: storeId,
+          messageText: `VKSHOP Update: Seller "${String(store.store_name)}" ACCEPTED your order ${String(order.order_number)} and is preparing it for dispatch!`,
+          metadata: { storeName: store.store_name, decision: 'ACCEPT' },
+        }),
         publishRealtimeEvent(c.env, `customer:${String(order.customer_id)}`, 'ORDER_ACCEPTED', {
           orderId,
           orderNumber: order.order_number,
@@ -1003,6 +1017,16 @@ export function createSellerRoutes() {
     }
 
     await Promise.all([
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'SELLER_DECLINED',
+        orderId,
+        orderNumber: String(order.order_number || orderId),
+        customerId: String(order.customer_id),
+        customerName: String(order.customer_name || 'Customer'),
+        sellerId: storeId,
+        messageText: `VKSHOP Order Declined: Seller "${String(store.store_name)}" could not fulfill order ${String(order.order_number)}. Reason: ${reason}${shouldRefundWallet ? `. ${formatINR(Number(order.total_paise || 0))} has been credited to your VKSHOP Wallet.` : ''}`,
+        metadata: { reason, refundedToWallet: shouldRefundWallet },
+      }),
       publishRealtimeEvent(c.env, `customer:${String(order.customer_id)}`, 'ORDER_DECLINED', {
         orderId,
         orderNumber: order.order_number,
@@ -1025,7 +1049,7 @@ export function createSellerRoutes() {
   app.post('/seller/orders/:id/decision', handleStoreOrderDecision);
   app.post('/verifier/seller-orders/:id/decision', handleStoreOrderDecision);
 
-  // Download Order Invoice (PDF or HTML) for Seller / Store Verifier
+  // Download Order Invoice (PDF or HTML) with full live status timeline for Seller / Store Verifier
   app.get('/seller/orders/:id/invoice', async (c) => {
     const { store } = await requireStoreOrderActor(c);
     const storeId = String(store.id);
@@ -1044,16 +1068,29 @@ export function createSellerRoutes() {
       );
     if (!belongsToStore) throw new AppError('Forbidden.', 403, 'FORBIDDEN');
 
-    const [itemsRes, verifRow] = await Promise.all([
+    const [itemsRes, verifRow, historyRes, returnRes] = await Promise.all([
       c.env.DB_ORDERS.prepare('SELECT * FROM order_items WHERE order_id = ?').bind(String(order.id)).all(),
-      c.env.DB_ORDERS.prepare('SELECT utr_number FROM payment_verifications WHERE order_id = ?')
+      c.env.DB_ORDERS.prepare('SELECT utr_number, verification_status, decision_reason FROM payment_verifications WHERE order_id = ?')
         .bind(String(order.id))
         .first(),
+      c.env.DB_ORDERS.prepare('SELECT * FROM order_status_history WHERE order_id = ? ORDER BY created_at ASC')
+        .bind(String(order.id))
+        .all(),
+      c.env.DB_ORDERS.prepare('SELECT * FROM return_requests WHERE order_id = ? ORDER BY created_at DESC')
+        .bind(String(order.id))
+        .all(),
     ]);
 
     const format = (c.req.query('format') || 'pdf').toLowerCase();
     const orderNum = String(order.order_number || order.id);
-    const invoiceInput = { order, items: itemsRes.results ?? [], store, verification: verifRow };
+    const invoiceInput = {
+      order,
+      items: itemsRes.results ?? [],
+      store,
+      verification: verifRow,
+      history: historyRes.results ?? [],
+      returnRequests: returnRes.results ?? [],
+    };
 
     if (format === 'html') {
       const html = buildOrderInvoiceHtml(invoiceInput);
@@ -1061,6 +1098,7 @@ export function createSellerRoutes() {
         status: 200,
         headers: {
           'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'private, no-store, no-cache',
           'Content-Disposition': `attachment; filename="VKSHOP-Invoice-${orderNum}.html"`,
         },
       });
@@ -1072,6 +1110,7 @@ export function createSellerRoutes() {
       status: 200,
       headers: {
         'Content-Type': 'application/pdf',
+        'Cache-Control': 'private, no-store, no-cache',
         'Content-Disposition': `attachment; filename="VKSHOP-Invoice-${orderNum}.pdf"`,
       },
     });
@@ -1156,14 +1195,25 @@ export function createSellerRoutes() {
       'Out For Delivery': 'SHIPPED',
       Delivered: 'DELIVERED',
     };
+    const mapWaEvent: Record<string, string> = {
+      Confirmed: 'CONFIRMED',
+      Packed: 'PACKED',
+      Shipped: 'SHIPPED',
+      'Out For Delivery': 'OUT_FOR_DELIVERY',
+      Delivered: 'DELIVERED',
+    };
     const ord = await c.env.DB_ORDERS.prepare(
-      'SELECT id, seller_id, customer_id, order_status, payment_channel, admin_verified_status, seller_acceptance_status FROM orders WHERE id = ?'
+      'SELECT id, order_number, seller_id, customer_id, customer_name, tracking_number, courier_partner, order_status, payment_channel, admin_verified_status, seller_acceptance_status FROM orders WHERE id = ?'
     )
       .bind(orderId)
       .first<{
         id: string;
+        order_number: string;
         seller_id: string;
         customer_id: string;
+        customer_name: string;
+        tracking_number: string | null;
+        courier_partner: string | null;
         order_status: string;
         payment_channel: string;
         admin_verified_status: string;
@@ -1188,6 +1238,8 @@ export function createSellerRoutes() {
     }
 
     const markCodPaid = body.stage === 'Delivered' && ord.payment_channel === 'cod';
+    const nextTracking = body.trackingNumber ?? ord.tracking_number ?? 'Pending';
+    const nextCourier = body.courierPartner ?? ord.courier_partner ?? 'VKshop Logistics';
     const stmts: D1PreparedStatement[] = [
       c.env.DB_ORDERS.prepare(
         `UPDATE orders
@@ -1213,7 +1265,7 @@ export function createSellerRoutes() {
         `osh_${crypto.randomUUID()}`,
         orderId,
         ord.order_status,
-        mapOrderStatus[body.stage] ?? body.stage,
+        mapWaEvent[body.stage] ?? body.stage,
         session.sub,
         `Seller updated stage to ${body.stage}`
       ),
@@ -1231,11 +1283,23 @@ export function createSellerRoutes() {
       await creditSellerForOrder(c.env, orderId);
     }
 
-    await publishRealtimeEvent(c.env, `customer:${ord.customer_id}`, 'ORDER_STATUS_UPDATED', {
-      orderId,
-      stage: body.stage,
-      status: mapOrderStatus[body.stage] ?? ord.order_status,
-    });
+    await Promise.all([
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: mapWaEvent[body.stage] ?? 'SHIPPED',
+        orderId,
+        orderNumber: ord.order_number,
+        customerId: ord.customer_id,
+        customerName: ord.customer_name,
+        sellerId: String(store.id),
+        messageText: `VKSHOP Delivery Update: Your order ${ord.order_number} is now "${body.stage}"! Tracking ID: ${nextTracking} (${nextCourier}).`,
+        metadata: { stage: body.stage, trackingNumber: nextTracking, courierPartner: nextCourier },
+      }),
+      publishRealtimeEvent(c.env, `customer:${ord.customer_id}`, 'ORDER_STATUS_UPDATED', {
+        orderId,
+        stage: body.stage,
+        status: mapOrderStatus[body.stage] ?? ord.order_status,
+      }),
+    ]);
 
     return c.json(okEnvelope({ updated: true, stage: body.stage }, c.get('requestId')));
   });
