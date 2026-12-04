@@ -900,6 +900,17 @@ export function createGatewayApp() {
       );
     }
     const msg = err instanceof Error ? err.message : 'Unexpected server error.';
+    if (/exceeded D1.*(?:row write|row read).*limit/i.test(msg)) {
+      return c.json(
+        errEnvelope(
+          'FREE_TIER_D1_QUOTA_REACHED',
+          'This node reached Cloudflare D1 free daily quota and will resume automatically after UTC midnight.',
+          undefined,
+          c.get('requestId')
+        ),
+        429
+      );
+    }
     recordMetric(c.env, 'observabilityEvent', 1);
     console.error('[VKSHOP_GATEWAY_ERROR]', msg, err);
     if (/UNIQUE constraint failed/i.test(msg)) {
