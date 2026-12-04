@@ -233,6 +233,7 @@ for (const node of nodes) {
       CF_ACCOUNT_ID: accId,
       NODE_SERVICE_NAME: node.workerName,
       R2_BUCKET_NAME: node.r2BucketName,
+      ...(node.workerEndpoint ? { NODE_PUBLIC_URL: node.workerEndpoint.replace(/\/+$/, '') } : {}),
       ...(hubUrl ? { APP_BASE_URL: hubUrl, CLUSTER_HUB_URL: hubUrl } : {}),
     },
   };

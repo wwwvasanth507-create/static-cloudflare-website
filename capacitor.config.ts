@@ -8,8 +8,8 @@ const config: CapacitorConfig = {
     androidScheme: 'https',
     allowNavigation: [
       '*.workers.dev',
-      'static-cloudflare-website.www-vasanth507.workers.dev',
-      'vkshop-edge-2.vkshop.workers.dev',
+      'home.vkshop.workers.dev',
+      'vkshop-edge-2.vasanthofficial.workers.dev',
       'checkout.razorpay.com',
       'sdk.cashfree.com',
     ],

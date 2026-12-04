@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "static-cloudflare-website",
+  "name": "home",
   "main": "workers/gateway/src/index.ts",
   "compatibility_date": "2025-05-01",
   "build": {

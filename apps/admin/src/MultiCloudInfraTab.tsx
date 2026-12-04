@@ -567,7 +567,7 @@ export function MultiCloudInfraTab({
             {accounts.map((a) => <option key={String(a.id)} value={String(a.id)}>{String(a.account_name)}</option>)}
           </select>
           <input name="serviceName" placeholder="Worker Name (e.g. vkshop-edge-2)" required />
-          <input name="workerEndpoint" placeholder="https://vkshop-edge-2.workers.dev" required />
+          <input name="workerEndpoint" placeholder="https://vkshop-edge-2.vasanthofficial.workers.dev" required />
           <input name="credentialRef" placeholder="Credential Ref" required />
           <input name="priority" type="number" defaultValue="100" style={{ width: 80 }} />
           <button type="submit" className="vk-btn-grad" disabled={Boolean(actionBusy)}>Connect Worker</button>

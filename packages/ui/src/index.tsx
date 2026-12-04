@@ -216,7 +216,7 @@ let activeClusterWorkerBase = '';
 let knownClusterWorkers: string[] = [];
 let clusterPoolLoadedAt = 0;
 
-const CLUSTER_STORAGE_KEY = 'vkshop_cluster_failover_v1';
+const CLUSTER_STORAGE_KEY = 'vkshop_cluster_failover_v2';
 
 function getIstDayKeyClient(): string {
   const nowIst = new Date(Date.now() + 5.5 * 3600_000);
@@ -224,8 +224,8 @@ function getIstDayKeyClient(): string {
 }
 
 const BUILTIN_CLUSTER_SEEDS = [
-  'https://static-cloudflare-website.www-vasanth507.workers.dev',
-  'https://vkshop-edge-2.vkshop.workers.dev',
+  'https://home.vkshop.workers.dev',
+  'https://vkshop-edge-2.vasanthofficial.workers.dev',
 ];
 
 export function isNativeAndroidApp(): boolean {

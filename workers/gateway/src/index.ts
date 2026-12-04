@@ -77,12 +77,16 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
       }
 
       // Register primary account, 9.5 GB R2 bucket, and 6 bound primary D1 shards (skip on peer workers that replicate from Hub)
-      const isSecondaryPeer =
-        typeof env.CLUSTER_HUB_URL === 'string' &&
-        env.CLUSTER_HUB_URL.trim().length > 0 &&
-        typeof env.NODE_SERVICE_NAME === 'string' &&
-        env.NODE_SERVICE_NAME !== 'static-cloudflare-website' &&
-        !String(env.NODE_SERVICE_NAME).includes('hub');
+      const hubUrlClean = typeof env.CLUSTER_HUB_URL === 'string' ? env.CLUSTER_HUB_URL.trim().replace(/\/+$/, '') : '';
+      const pubUrlClean = typeof env.NODE_PUBLIC_URL === 'string' ? env.NODE_PUBLIC_URL.trim().replace(/\/+$/, '') : '';
+      const isSecondaryPeer = Boolean(
+        hubUrlClean &&
+          (pubUrlClean
+            ? hubUrlClean !== pubUrlClean
+            : typeof env.NODE_SERVICE_NAME === 'string' &&
+              !['home', 'static-cloudflare-website'].includes(env.NODE_SERVICE_NAME) &&
+              !String(env.NODE_SERVICE_NAME).includes('hub'))
+      );
       if (env.R2_PRIMARY && !isSecondaryPeer) {
         const initCfAccId = (typeof env.CF_ACCOUNT_ID === 'string' && env.CF_ACCOUNT_ID.trim()) || 'primary-worker-account';
         await env.DB_CONTROL.batch([
