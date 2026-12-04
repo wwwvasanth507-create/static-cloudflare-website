@@ -3,12 +3,107 @@ import { AppError, formatINR, isProductAvailableInAddress, okEnvelope } from '@v
 import { categoryCreateSchema, productCreateSchema, reviewCreateSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
+import { broadcastDeletesToPeers, type DeleteTombstone } from '../../infra-service/src/cluster-mesh.ts';
+import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
+import { createStorageRouter } from '../../storage-service/src/index.ts';
 import {
   invalidateCatalogSnapshotCache,
   loadCatalogSnapshot,
   queryR2SnapshotProducts,
   syncCatalogToR2Snapshot,
 } from './r2-catalog.ts';
+
+async function permanentlyDeleteProducts(
+  env: VkshopEnv,
+  actor: { sub: string; role: string },
+  rawIds: string[]
+) {
+  const productIds = Array.from(new Set(rawIds.map((x) => String(x || '').trim()).filter(Boolean)));
+  if (productIds.length === 0) {
+    return { deletedCount: 0, deletedIds: [] as string[], freedBytes: 0 };
+  }
+
+  const placeholders = productIds.map(() => '?').join(',');
+  const [mediaRes, prodRes] = await Promise.all([
+    env.DB_CATALOG.prepare(
+      `SELECT storage_object_id, object_key FROM product_media WHERE product_id IN (${placeholders})`
+    )
+      .bind(...productIds)
+      .all<{ storage_object_id: string | null; object_key: string | null }>(),
+    env.DB_CATALOG.prepare(`SELECT id, sku, title_en FROM products WHERE id IN (${placeholders})`)
+      .bind(...productIds)
+      .all<{ id: string; sku: string; title_en: string }>(),
+  ]);
+
+  const existingIds = (prodRes.results ?? []).map((p) => p.id);
+  const r2ObjectIds = new Set<string>();
+  const r2ObjectKeys = new Set<string>();
+  for (const m of mediaRes.results ?? []) {
+    if (m.storage_object_id) r2ObjectIds.add(m.storage_object_id);
+    if (m.object_key) r2ObjectKeys.add(m.object_key);
+  }
+
+  const storageRouter = createStorageRouter(env);
+  const r2Cleanup = await storageRouter.deleteStoredObjects({
+    objectIds: Array.from(r2ObjectIds),
+    objectKeys: Array.from(r2ObjectKeys),
+  });
+
+  const invStmts = productIds.map((pid) => env.DB_INVENTORY.prepare('DELETE FROM inventory WHERE product_id = ?').bind(pid));
+  const ordStmts = productIds.map((pid) => env.DB_ORDERS.prepare('DELETE FROM cart_items WHERE product_id = ?').bind(pid));
+  const custStmts = productIds.flatMap((pid) => [
+    env.DB_CUSTOMERS.prepare('DELETE FROM customer_wishlists WHERE product_id = ?').bind(pid),
+    env.DB_CUSTOMERS.prepare('DELETE FROM recently_viewed WHERE product_id = ?').bind(pid),
+  ]);
+  const catStmts = productIds.flatMap((pid) => [
+    env.DB_CATALOG.prepare('DELETE FROM product_media WHERE product_id = ?').bind(pid),
+    env.DB_CATALOG.prepare('DELETE FROM product_variants WHERE product_id = ?').bind(pid),
+    env.DB_CATALOG.prepare('DELETE FROM product_attributes WHERE product_id = ?').bind(pid),
+    env.DB_CATALOG.prepare('DELETE FROM product_questions WHERE product_id = ?').bind(pid),
+    env.DB_CATALOG.prepare('DELETE FROM product_reviews WHERE product_id = ?').bind(pid),
+    env.DB_CATALOG.prepare('DELETE FROM products WHERE id = ?').bind(pid),
+  ]);
+
+  await Promise.all([
+    invStmts.length > 0 ? env.DB_INVENTORY.batch(invStmts) : Promise.resolve(),
+    ordStmts.length > 0 ? env.DB_ORDERS.batch(ordStmts) : Promise.resolve(),
+    custStmts.length > 0 ? env.DB_CUSTOMERS.batch(custStmts) : Promise.resolve(),
+    catStmts.length > 0 ? env.DB_CATALOG.batch(catStmts) : Promise.resolve(),
+    env.DB_CONTROL.prepare(
+      `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
+       VALUES (?, ?, ?, 'PRODUCTS_PERMANENTLY_DELETED', 'product', ?, ?)`
+    )
+      .bind(
+        `aud_${crypto.randomUUID()}`,
+        actor.sub,
+        actor.role,
+        existingIds[0] || productIds[0],
+        JSON.stringify({ deletedIds: existingIds, count: existingIds.length, freedBytes: r2Cleanup.freedBytes })
+      )
+      .run(),
+  ]);
+
+  const tombstones: DeleteTombstone[] = [
+    ...productIds.map((pid) => ({ domain: 'catalog' as const, table: 'products', column: 'id', value: pid })),
+    ...productIds.map((pid) => ({ domain: 'catalog' as const, table: 'product_media', column: 'product_id', value: pid })),
+    ...productIds.map((pid) => ({ domain: 'catalog' as const, table: 'product_variants', column: 'product_id', value: pid })),
+    ...productIds.map((pid) => ({ domain: 'inventory' as const, table: 'inventory', column: 'product_id', value: pid })),
+    ...productIds.map((pid) => ({ domain: 'orders' as const, table: 'cart_items', column: 'product_id', value: pid })),
+  ];
+
+  invalidateCatalogSnapshotCache(env);
+  await Promise.all([
+    syncCatalogToR2Snapshot(env),
+    broadcastDeletesToPeers(env, tombstones, Array.from(r2ObjectKeys)).catch(() => {}),
+    publishRealtimeEvent(env, 'public', 'CATALOG_UPDATED', { deletedProductIds: existingIds }),
+  ]);
+
+  return {
+    deletedCount: existingIds.length,
+    deletedIds: existingIds,
+    freedBytes: r2Cleanup.freedBytes,
+  };
+}
 
 export function createCatalogRoutes() {
   const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
@@ -427,14 +522,44 @@ export function createCatalogRoutes() {
 
   app.delete('/admin/products/:id', async (c) => {
     const session = c.get('session');
-    if (!session || !hasPermission(session.role, 'catalog:*')) {
+    if (!session || !hasPermission(session.role, 'catalog:*', session.permissions)) {
       throw new AppError('Forbidden.', 403, 'FORBIDDEN');
     }
     const id = c.req.param('id');
-    await c.env.DB_CATALOG.prepare('UPDATE products SET is_active = 0 WHERE id = ?').bind(id).run();
-    invalidateCatalogSnapshotCache(c.env);
-    await syncCatalogToR2Snapshot(c.env);
-    return c.json(okEnvelope({ deactivated: true, id }, c.get('requestId')));
+    const mode = c.req.query('mode');
+    if (mode === 'deactivate') {
+      await c.env.DB_CATALOG.prepare('UPDATE products SET is_active = 0 WHERE id = ?').bind(id).run();
+      invalidateCatalogSnapshotCache(c.env);
+      await Promise.all([
+        syncCatalogToR2Snapshot(c.env),
+        publishRealtimeEvent(c.env, 'public', 'CATALOG_UPDATED', { deactivatedProductId: id }),
+      ]);
+      return c.json(okEnvelope({ deactivated: true, id }, c.get('requestId')));
+    }
+    const res = await permanentlyDeleteProducts(c.env, session, [id]);
+    return c.json(okEnvelope({ deleted: true, id, ...res }, c.get('requestId')));
+  });
+
+  app.post('/admin/products/bulk-delete', async (c) => {
+    const session = c.get('session');
+    if (!session || !hasPermission(session.role, 'catalog:*', session.permissions)) {
+      throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+    }
+    const body = (await c.req.json()) as { ids?: string[]; removeSampleProducts?: boolean };
+    const SAMPLE_IDS = [
+      'prd-anc-headphones',
+      'prd-smartwatch-amoled',
+      'prd-kanchipuram-kurta',
+      'prd-filter-coffee',
+      'prd-cheekko-oil',
+      'prd-tamil-thirukkural',
+    ];
+    const targetIds = body.removeSampleProducts ? SAMPLE_IDS : Array.isArray(body.ids) ? body.ids : [];
+    if (targetIds.length === 0) {
+      throw new AppError('Select at least one product to delete.', 400, 'NO_PRODUCTS_SELECTED');
+    }
+    const res = await permanentlyDeleteProducts(c.env, session, targetIds);
+    return c.json(okEnvelope({ deleted: true, ...res }, c.get('requestId')));
   });
 
   return app;

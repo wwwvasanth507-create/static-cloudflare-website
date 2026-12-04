@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, GlobalLoadingIndicator, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, getSessionToken, resolveWsUrl, useTheme, vkApiFetch } from '@vkshop/ui';
+import { ErrorPanel, ForcePasswordChangePage, GlobalLoadingIndicator, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, getSessionToken, resolveWsUrl, useTheme, vkApiFetch } from '@vkshop/ui';
 import { VkshopAdminTabs, type VkshopAdminSummary } from './VkshopAdminTabs.tsx';
 import { MultiCloudInfraTab, type InfraOverview } from './MultiCloudInfraTab.tsx';
 
@@ -34,9 +34,25 @@ const cardStyle: React.CSSProperties = {
 
 export function App() {
   const { theme, toggleTheme } = useTheme();
-  const [user, setUser] = useState<{ sub: string; name: string; email: string; role: string } | null>(null);
+  const [user, setUser] = useState<{ sub: string; name: string; email: string; role: string; mustChangePassword?: boolean } | null>(null);
   const [superAdminExists, setSuperAdminExists] = useState(true);
-  const [tab, setTab] = useState<AdminTab>('overview');
+  const [tab, setTabState] = useState<AdminTab>(() => {
+    const t = new URLSearchParams(window.location.search).get('tab') as AdminTab | null;
+    return t || 'overview';
+  });
+  const [selectedProdIds, setSelectedProdIds] = useState<string[]>([]);
+
+  const setTab = (nextTab: AdminTab, push = true) => {
+    setTabState(nextTab);
+    if (push && nextTab !== tab) {
+      try {
+        const url = nextTab === 'overview' ? '/admin/' : `/admin/?tab=${encodeURIComponent(nextTab)}`;
+        window.history.pushState({ vkAdminTab: nextTab }, '', url);
+      } catch {
+        // ignore
+      }
+    }
+  };
   const [overview, setOverview] = useState<Record<string, unknown> | null>(null);
   const [vkSummary, setVkSummary] = useState<VkshopAdminSummary | null>(null);
   const [whatsappMsgs, setWhatsappMsgs] = useState<Array<Record<string, unknown>>>([]);
@@ -175,7 +191,40 @@ export function App() {
 
   useEffect(() => {
     void loadAuth();
-  }, []);
+    try {
+      const curTab = new URLSearchParams(window.location.search).get('tab') || 'overview';
+      window.history.replaceState({ vkAdminTab: curTab }, '', window.location.href);
+    } catch {
+      // ignore
+    }
+    const onPop = (ev: PopStateEvent) => {
+      const st = ev.state as { vkAdminTab?: AdminTab } | null;
+      const fromUrl = new URLSearchParams(window.location.search).get('tab') as AdminTab | null;
+      setTabState(st?.vkAdminTab || fromUrl || 'overview');
+      setMobileMenuOpen(false);
+    };
+    const onHwBack = (ev: Event) => {
+      if (mobileMenuOpen) {
+        ev.preventDefault();
+        setMobileMenuOpen(false);
+        return;
+      }
+      if (tab !== 'overview') {
+        ev.preventDefault();
+        if (window.history.length > 1) {
+          window.history.back();
+        } else {
+          setTabState('overview');
+        }
+      }
+    };
+    window.addEventListener('popstate', onPop);
+    window.addEventListener('vk-hardware-back', onHwBack);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('vk-hardware-back', onHwBack);
+    };
+  }, [tab, mobileMenuOpen]);
 
   useEffect(() => {
     if (user) void loadDashboardData();
@@ -196,7 +245,7 @@ export function App() {
         if (!alive) return;
         try {
           const msg = JSON.parse(String(ev.data)) as { event?: string };
-          if (msg.event && ['WHATSAPP_ACTIVITY', 'WHATSAPP_CLAIMED', 'WHATSAPP_UPDATED', 'NEW_ORDER', 'RETURN_REQUESTED', 'STORE_DELETED', 'SELLER_APPLIED', 'PLATFORM_FEATURES_UPDATED', 'COMPLAINT_RAISED', 'COMPLAINT_UPDATED', 'CATALOG_UPDATED', 'CUSTOMER_UPDATED', 'CLUSTER_SYNC_UPDATED'].includes(msg.event)) {
+          if (msg.event && ['WHATSAPP_ACTIVITY', 'WHATSAPP_CLAIMED', 'WHATSAPP_UPDATED', 'PASSWORD_RESET_REQUESTED', 'NEW_ORDER', 'RETURN_REQUESTED', 'STORE_DELETED', 'SELLER_APPLIED', 'PLATFORM_FEATURES_UPDATED', 'COMPLAINT_RAISED', 'COMPLAINT_UPDATED', 'CATALOG_UPDATED', 'CUSTOMER_UPDATED', 'CLUSTER_SYNC_UPDATED'].includes(msg.event)) {
             void loadDashboardData(true);
           }
         } catch {
@@ -214,6 +263,24 @@ export function App() {
   }, [user]);
 
   if (loading) return <div style={{ minHeight: '100vh', background: 'var(--bg-primary)' }} />;
+
+  if (user?.mustChangePassword) {
+    return (
+      <ForcePasswordChangePage
+        userEmail={user.email}
+        userName={user.name}
+        userRole={user.role}
+        onPasswordUpdated={async () => {
+          await loadAuth();
+        }}
+        onLogout={async () => {
+          await api('/api/v1/auth/logout', { method: 'POST' });
+          clearSessionToken();
+          setUser(null);
+        }}
+      />
+    );
+  }
 
   // Unified Role-Based Login Page when unauthenticated or unauthorized
   if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role)) {
@@ -293,7 +360,7 @@ export function App() {
               ['overview', 'Overview'],
               ['sellers', `Sellers (${vkSummary?.stores.filter((s) => s.status === 'Pending').length ?? 0} Pending)`],
               ['commissions', 'Commissions & Reports'],
-              ['whatsapp', `WhatsApp Queue (${vkSummary?.pendingWhatsappCount ?? 0})`],
+              ['whatsapp', `WhatsApp & Resets (${(vkSummary?.pendingWhatsappCount ?? 0) + ((vkSummary?.passwordResetRequests ?? []).filter((r) => r.status === 'PENDING').length)})`],
               ['banners', 'Banners, Brands & Notices'],
               ['returns', 'Returns & Complaints'],
               ['catalog', 'Catalog & Media'],
@@ -350,7 +417,23 @@ export function App() {
 
       <main className="vk-admin-main">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18, flexWrap: 'wrap', gap: 10 }}>
-          <h1 style={{ margin: 0, fontSize: 20, textTransform: 'capitalize' }}>VKSHOP • {tab.replace('_', ' ')}</h1>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => {
+                if (tab !== 'overview') {
+                  if (window.history.length > 1) window.history.back();
+                  else setTab('overview');
+                } else {
+                  window.location.href = '/';
+                }
+              }}
+              style={{ border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', color: 'var(--text-primary)', borderRadius: 10, padding: '6px 12px', cursor: 'pointer', fontWeight: 700 }}
+            >
+              {tab !== 'overview' ? '← Back' : '← Storefront'}
+            </button>
+            <h1 style={{ margin: 0, fontSize: 20, textTransform: 'capitalize' }}>VKSHOP • {tab.replace('_', ' ')}</h1>
+          </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <button
               type="button"
@@ -483,13 +566,101 @@ export function App() {
               </form>
             </div>
             <div style={cardStyle}>
-              <h3>Active Products ({products.length})</h3>
-              {products.map((p) => (
-                <div key={String(p.id)} style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, padding: '8px 0', borderBottom: '1px solid var(--border-color)' }}>
-                  <div><strong>{String(p.title_en)}</strong> <small>({String(p.sku)})</small></div>
-                  <div>{formatINR(Number(p.price_paise))} • Stock: {Number(p.availableStock)}</div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+                <h3 style={{ margin: 0 }}>Active Products ({products.length})</h3>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {selectedProdIds.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={Boolean(actionBusy)}
+                      onClick={() => {
+                        if (!window.confirm(`Permanently delete ${selectedProdIds.length} selected product(s) from Catalog & R2 across all nodes?`)) return;
+                        void runAdminTask('Deleting selected products...', async () => {
+                          await api('/api/v1/admin/products/bulk-delete', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ ids: selectedProdIds }),
+                          });
+                          setSelectedProdIds([]);
+                          setNotice(`Permanently deleted ${selectedProdIds.length} product(s).`);
+                          await loadDashboardData();
+                        });
+                      }}
+                      style={{ background: '#dc2626', color: '#fff', border: 'none', borderRadius: 8, padding: '7px 12px', fontWeight: 700, cursor: 'pointer' }}
+                    >
+                      🗑 Delete Selected ({selectedProdIds.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={Boolean(actionBusy)}
+                    onClick={() => {
+                      if (!window.confirm('Remove all pre-loaded demo/sample products permanently across Hub & Peer?')) return;
+                      void runAdminTask('Removing sample products...', async () => {
+                        const res = await api<{ deletedCount: number }>('/api/v1/admin/products/bulk-delete', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ removeSampleProducts: true }),
+                        });
+                        setSelectedProdIds([]);
+                        setNotice(res.deletedCount > 0 ? `Removed ${res.deletedCount} sample product(s) permanently!` : 'No sample products remain in catalog.');
+                        await loadDashboardData();
+                      });
+                    }}
+                    style={{ background: '#ea580c', color: '#fff', border: 'none', borderRadius: 8, padding: '7px 12px', fontWeight: 700, cursor: 'pointer' }}
+                  >
+                    🧹 Remove Sample Products
+                  </button>
                 </div>
-              ))}
+              </div>
+              {products.length === 0 ? (
+                <p style={{ color: 'var(--text-muted)' }}>No active products in catalog.</p>
+              ) : (
+                products.map((p) => {
+                  const pid = String(p.id);
+                  const checked = selectedProdIds.includes(pid);
+                  return (
+                    <div key={pid} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, padding: '10px 0', borderBottom: '1px solid var(--border-color)' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            setSelectedProdIds((prev) =>
+                              e.target.checked ? [...prev, pid] : prev.filter((x) => x !== pid)
+                            );
+                          }}
+                        />
+                        <div>
+                          <strong>{String(p.title_en)}</strong> <small>({String(p.sku)})</small>
+                          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                            {String(p.category_name_en || p.category_id || '')} • {String(p.seller_name || 'VKSHOP')}
+                          </div>
+                        </div>
+                      </label>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                        <span>{formatINR(Number(p.price_paise))} • Stock: {Number(p.availableStock ?? 0)}</span>
+                        <button
+                          type="button"
+                          disabled={Boolean(actionBusy)}
+                          onClick={() => {
+                            if (!window.confirm(`Permanently delete "${String(p.title_en)}" (${String(p.sku)}) from Catalog & R2?`)) return;
+                            void runAdminTask(`Deleting ${String(p.sku)}...`, async () => {
+                              await api(`/api/v1/admin/products/${encodeURIComponent(pid)}`, { method: 'DELETE' });
+                              setSelectedProdIds((prev) => prev.filter((x) => x !== pid));
+                              setNotice(`Product "${String(p.title_en)}" deleted permanently.`);
+                              await loadDashboardData();
+                            });
+                          }}
+                          style={{ background: '#dc2626', color: '#fff', border: 'none', borderRadius: 8, padding: '6px 10px', fontWeight: 700, cursor: 'pointer', fontSize: 12.5 }}
+                        >
+                          🗑 Delete
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
         )}

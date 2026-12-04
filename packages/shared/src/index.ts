@@ -389,5 +389,20 @@ export function buildWhatsAppDeepLink(rawPhone: string, messageText: string): st
   return `https://wa.me/${phone}?text=${encodeURIComponent(messageText)}`;
 }
 
+export function resolveCategoryImageUrl(category: { slug?: string; image_url?: string | null }): string {
+  const custom = typeof category.image_url === 'string' ? category.image_url.trim() : '';
+  if (custom) return custom;
+  const slug = typeof category.slug === 'string' ? category.slug.trim() : '';
+  return slug ? `/categories/${slug}.svg` : '/vkshop-logo.jpg';
+}
+
+export function resolveStoreLogoUrl(logoKey: unknown, resolveStorage?: (path: string) => string): string {
+  const key = typeof logoKey === 'string' ? logoKey.trim() : '';
+  if (!key) return '/vkshop-logo.jpg';
+  if (key.startsWith('http://') || key.startsWith('https://') || key.startsWith('/')) return key;
+  const path = `/api/v1/storage/objects/${key}`;
+  return resolveStorage ? resolveStorage(path) : path;
+}
+
 export * from './free-tier.ts';
 export * from './cluster.ts';

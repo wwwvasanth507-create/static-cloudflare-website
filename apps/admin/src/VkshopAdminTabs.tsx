@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { formatINR, formatIST } from '@vkshop/shared';
-import { StatusBadge, getSessionToken, resolveApiUrl, vkRawFetch } from '@vkshop/ui';
+import React, { useEffect, useState } from 'react';
+import { formatINR, formatIST, resolveStoreLogoUrl } from '@vkshop/shared';
+import { StatusBadge, resolveApiUrl, vkRawFetch } from '@vkshop/ui';
 
 export interface VkshopAdminSummary {
   stores: Array<Record<string, unknown>>;
@@ -23,6 +23,7 @@ export interface VkshopAdminSummary {
   };
   unreadNotifications: number;
   pendingWhatsappCount: number;
+  passwordResetRequests?: Array<Record<string, unknown>>;
 }
 
 const panelStyle: React.CSSProperties = {
@@ -74,6 +75,26 @@ export function VkshopAdminTabs({
   const [grantPoints, setGrantPoints] = useState('100');
   const [grantTxType, setGrantTxType] = useState<'credit' | 'debit'>('credit');
   const [grantDesc, setGrantDesc] = useState('Admin Loyalty Bonus');
+  const [resetPhoneInputs, setResetPhoneInputs] = useState<Record<string, string>>({});
+  const [issuedTempBox, setIssuedTempBox] = useState<{
+    reqId: string;
+    name: string;
+    role: string;
+    phone: string;
+    tempPassword: string;
+    deepLink: string;
+    whatsappStatus: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!agreementModal) return;
+    const onHwBack = (ev: Event) => {
+      ev.preventDefault();
+      setAgreementModal(null);
+    };
+    window.addEventListener('vk-hardware-back', onHwBack);
+    return () => window.removeEventListener('vk-hardware-back', onHwBack);
+  }, [agreementModal]);
 
   if (!summary) return null;
 
@@ -281,11 +302,21 @@ export function VkshopAdminTabs({
           </div>
           {summary.stores.map((s) => (
             <div key={String(s.id)} style={{ borderBottom: '1px solid var(--border-color)', padding: '10px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-              <div>
-                <strong>{String(s.store_name)}</strong> — <StatusBadge status={String(s.status)} />
-                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                  Sales: {formatINR(Number(s.total_sales_paise ?? 0))} • Rate: {String(s.commission_percentage)}% • Commission Due: {formatINR(Number(s.commissionDuePaise ?? 0))}
-                  {s.agreement_viewed_at ? ` • Agreement Logged` : ''}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <img
+                  src={resolveStoreLogoUrl(s.logo_key, resolveApiUrl)}
+                  onError={(e) => {
+                    e.currentTarget.src = '/vkshop-logo.jpg';
+                  }}
+                  alt={String(s.store_name)}
+                  style={{ width: 40, height: 40, borderRadius: 10, objectFit: 'cover', border: '1px solid var(--border-color)' }}
+                />
+                <div>
+                  <strong>{String(s.store_name)}</strong> — <StatusBadge status={String(s.status)} />
+                  <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                    Sales: {formatINR(Number(s.total_sales_paise ?? 0))} • Rate: {String(s.commission_percentage)}% • Commission Due: {formatINR(Number(s.commissionDuePaise ?? 0))}
+                    {s.agreement_viewed_at ? ` • Agreement Logged` : ''}
+                  </div>
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -505,8 +536,132 @@ export function VkshopAdminTabs({
       ? whatsappMsgs
       : whatsappMsgs.filter((m) => String(m.event_type || 'ORDER_PLACED') === waEventFilter);
     const eventTypes = ['ALL', ...Array.from(new Set(whatsappMsgs.map((m) => String(m.event_type || 'ORDER_PLACED'))))];
+    const pwdRequests = summary.passwordResetRequests ?? [];
     return (
-      <div style={panelStyle}>
+      <div>
+        <div style={panelStyle}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+            <div>
+              <h3 style={{ margin: 0 }}>🔑 Forgot Password Requests — Send One-Time WhatsApp Password ({pwdRequests.filter((r) => r.status === 'PENDING').length} Pending)</h3>
+              <small style={{ color: 'var(--text-muted)' }}>
+                Works for Customer, Seller, Verifier, Sub-Admin &amp; Admin. Temp password works for ONE login only, then forces an immediate new password.
+              </small>
+            </div>
+          </div>
+
+          {issuedTempBox && (
+            <div style={{ padding: 14, borderRadius: 12, background: '#ecfdf5', border: '1px solid #86efac', color: '#065f46', marginBottom: 14 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                <div>
+                  <strong>One-Time Password Issued for {issuedTempBox.name} ({issuedTempBox.role}):</strong>{' '}
+                  <code style={{ fontSize: 15, padding: '3px 8px', borderRadius: 6, background: '#ffffff', color: '#0f172a', fontWeight: 800 }}>
+                    {issuedTempBox.tempPassword}
+                  </code>
+                  <div style={{ fontSize: 12.5, marginTop: 4 }}>
+                    WhatsApp ({issuedTempBox.phone}): {issuedTempBox.whatsappStatus === 'SENT' ? 'Auto-sent via Cloud API' : 'Ready to open WhatsApp chat'}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <a
+                    href={issuedTempBox.deepLink}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="vk-btn-grad"
+                    style={{ textDecoration: 'none', padding: '8px 12px', borderRadius: 8, fontWeight: 700 }}
+                  >
+                    📲 Open WhatsApp Chat ↗
+                  </a>
+                  <button type="button" onClick={() => setIssuedTempBox(null)} style={{ padding: '6px 10px', borderRadius: 8 }}>
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {pwdRequests.length === 0 ? (
+            <p style={{ color: 'var(--text-muted)', marginBottom: 0 }}>No password reset requests yet.</p>
+          ) : (
+            pwdRequests.map((req) => {
+              const rid = String(req.id);
+              const phoneVal = resetPhoneInputs[rid] ?? String(req.phone || '');
+              return (
+                <div key={rid} style={{ borderBottom: '1px solid var(--border-color)', padding: '10px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                  <div>
+                    <StatusBadge status={String(req.user_role || 'customer').toUpperCase()} />{' '}
+                    <strong>{String(req.user_name)}</strong> ({String(req.email)}{req.username ? ` / @${String(req.username)}` : ''}) — <StatusBadge status={String(req.status)} />
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
+                      Requested: {formatIST(String(req.created_at))}
+                      {req.issued_by_admin_name ? ` • Issued by ${String(req.issued_by_admin_name)}` : ''}
+                      {req.completed_at ? ` • Password changed ${formatIST(String(req.completed_at))}` : ''}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <input
+                      type="tel"
+                      placeholder="WhatsApp phone *"
+                      value={phoneVal}
+                      onChange={(e) => setResetPhoneInputs((prev) => ({ ...prev, [rid]: e.target.value }))}
+                      style={{ width: 155, padding: '6px 9px', borderRadius: 8 }}
+                    />
+                    {req.status !== 'COMPLETED' && req.status !== 'CANCELLED' && (
+                      <>
+                        <button
+                          type="button"
+                          className="vk-btn-grad"
+                          disabled={busyAction}
+                          onClick={() =>
+                            void runAction(async () => {
+                              const res = await api<{
+                                reqId: string;
+                                tempPassword: string;
+                                deepLink: string;
+                                phone: string;
+                                whatsappStatus: string;
+                              }>(`/api/v1/admin/password-resets/${encodeURIComponent(rid)}/send-temp-password`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ customPhone: phoneVal }),
+                              });
+                              setIssuedTempBox({
+                                reqId: rid,
+                                name: String(req.user_name),
+                                role: String(req.user_role),
+                                phone: res.phone,
+                                tempPassword: res.tempPassword,
+                                deepLink: res.deepLink,
+                                whatsappStatus: res.whatsappStatus,
+                              });
+                              if (res.whatsappStatus !== 'SENT' && res.deepLink) {
+                                window.open(res.deepLink, '_blank', 'noopener,noreferrer');
+                              }
+                            }, `One-time temporary password generated & ready for ${String(req.user_name)}!`)
+                          }
+                        >
+                          🔑 Send Temp Password (WA)
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() =>
+                            void runAction(
+                              () => api(`/api/v1/admin/password-resets/${encodeURIComponent(rid)}/cancel`, { method: 'POST' }),
+                              'Password reset request cancelled.'
+                            )
+                          }
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div style={panelStyle}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
           <div>
             <h3 style={{ margin: 0 }}>Live All-Activity WhatsApp Dispatch Queue</h3>
@@ -593,6 +748,7 @@ export function VkshopAdminTabs({
                               WALLET_TOPUP_APPROVED: true,
                               WALLET_TOPUP_REJECTED: true,
                               REWARD_POINTS_ADJUSTED: true,
+                              PASSWORD_RESET_TEMP: true,
                             },
                           }),
                         }),
@@ -683,6 +839,7 @@ export function VkshopAdminTabs({
             </div>
           ))
         )}
+      </div>
       </div>
     );
   }

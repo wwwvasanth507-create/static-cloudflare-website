@@ -11,6 +11,7 @@ export interface SessionClaims {
   kind: 'customer' | 'seller' | 'verifier' | 'staff';
   storeId?: string | null;
   permissions?: string[];
+  mustChangePassword?: boolean;
   exp: number;
 }
 

@@ -43,7 +43,7 @@ export function createStorageRoutes() {
     await assertR2UploadAllowed(c.env, body.sizeBytes);
 
     if (
-      ['product_image', 'product_video', 'product_document', 'store_banner', 'category_image'].includes(
+      ['product_image', 'product_video', 'product_document', 'store_banner', 'store_logo', 'category_image'].includes(
         body.category
       ) &&
       !hasPermission(session.role, 'catalog:*', session.permissions) &&
@@ -97,7 +97,7 @@ export function createStorageRoutes() {
     const hlsManifestKey = String(form.get('hlsManifestKey') || '').trim() || undefined;
 
     if (
-      ['product_image', 'product_video', 'product_document', 'store_banner', 'category_image'].includes(category) &&
+      ['product_image', 'product_video', 'product_document', 'store_banner', 'store_logo', 'category_image'].includes(category) &&
       !hasPermission(session.role, 'catalog:*', session.permissions) &&
       session.role !== 'seller'
     ) {

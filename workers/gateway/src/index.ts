@@ -59,9 +59,9 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
   const task = (async () => {
     try {
       const [ctrlOk, custOk, catOk, ordOk] = await Promise.all([
-        isShardUpToDate(env.DB_CONTROL, '0008_multi_worker_cluster_mesh'),
-        isShardUpToDate(env.DB_CUSTOMERS, '0002_vkshop_features'),
-        isShardUpToDate(env.DB_CATALOG, '0003_vkshop_features'),
+        isShardUpToDate(env.DB_CONTROL, '0009_temp_password_resets'),
+        isShardUpToDate(env.DB_CUSTOMERS, '0003_must_change_password'),
+        isShardUpToDate(env.DB_CATALOG, '0004_world_categories'),
         isShardUpToDate(env.DB_ORDERS, '0004_order_workflow'),
       ]);
 
@@ -428,6 +428,27 @@ export function createGatewayApp() {
             .first();
           if (row) c.set('session', claims);
         }
+      }
+    }
+    const session = c.get('session');
+    if (session?.mustChangePassword) {
+      const p = c.req.path;
+      const allowedWhileTemp =
+        p === '/api/v1/auth/me' ||
+        p === '/api/v1/auth/logout' ||
+        p === '/api/v1/auth/unified-login' ||
+        p === '/api/v1/auth/login' ||
+        p === '/api/v1/auth/password-reset/request' ||
+        p === '/api/v1/auth/force-change-password' ||
+        p === '/api/v1/auth/staff/bootstrap-status' ||
+        p === '/api/v1/health' ||
+        p.startsWith('/api/v1/cluster/');
+      if (!allowedWhileTemp) {
+        throw new AppError(
+          'Password change required before continuing. Please set your new password.',
+          403,
+          'PASSWORD_CHANGE_REQUIRED'
+        );
       }
     }
     await next();

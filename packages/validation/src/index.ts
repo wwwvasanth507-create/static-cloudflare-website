@@ -22,11 +22,17 @@ export const loginSchema = z.object({
 });
 
 export const passwordResetRequestSchema = z.object({
-  email: z.string().trim().email().toLowerCase(),
+  identifier: z.string().trim().min(2).max(160).optional(),
+  email: z.string().trim().max(160).optional(),
+  phone: z.string().trim().max(20).optional(),
 });
 
 export const passwordResetConfirmSchema = z.object({
   token: z.string().min(16).max(200),
+  newPassword: z.string().min(8).max(128),
+});
+
+export const forceChangePasswordSchema = z.object({
   newPassword: z.string().min(8).max(128),
 });
 
@@ -155,6 +161,7 @@ export const storageReserveSchema = z.object({
     'customer_upload',
     'order_invoice',
     'store_banner',
+    'store_logo',
     'category_image',
     'other_media',
   ]),

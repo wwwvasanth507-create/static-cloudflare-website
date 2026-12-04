@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { formatINR, formatIST } from '@vkshop/shared';
+import { formatINR, formatIST, resolveStoreLogoUrl } from '@vkshop/shared';
 import { ErrorPanel, LoadingPanel, StatusBadge, beginGlobalLoading, getSessionToken, resolveApiUrl, resolveWsUrl, vkApiFetch, vkRawFetch } from '@vkshop/ui';
 
 type SellerTab =
@@ -43,7 +43,23 @@ export function SellerPortal({
   onCatalogChanged: () => Promise<void>;
   onLogout?: () => void;
 }) {
-  const [tab, setTab] = useState<SellerTab>('overview');
+  const [tab, setTabState] = useState<SellerTab>(() => {
+    const st = new URLSearchParams(window.location.search).get('stab') as SellerTab | null;
+    return st || 'overview';
+  });
+  const [storeLogoFile, setStoreLogoFile] = useState<File | null>(null);
+
+  const setTab = (nextTab: SellerTab, push = true) => {
+    setTabState(nextTab);
+    if (push && nextTab !== tab) {
+      try {
+        const url = nextTab === 'overview' ? '/?view=seller' : `/?view=seller&stab=${encodeURIComponent(nextTab)}`;
+        window.history.pushState({ vkPage: 'seller', vkSellerTab: nextTab }, '', url);
+      } catch {
+        // ignore
+      }
+    }
+  };
   const [weekOffset, setWeekOffset] = useState(0);
   const [data, setData] = useState<{
     store: Record<string, unknown>;
@@ -133,6 +149,39 @@ export function SellerPortal({
   const [verEmail, setVerEmail] = useState('');
   const [verName, setVerName] = useState('');
   const [verPassword, setVerPassword] = useState('');
+
+  useEffect(() => {
+    const onPop = (ev: PopStateEvent) => {
+      const st = ev.state as { vkSellerTab?: SellerTab } | null;
+      const fromUrl = new URLSearchParams(window.location.search).get('stab') as SellerTab | null;
+      setSelectedOrderDetail(null);
+      setEditingProdId(null);
+      setTabState(st?.vkSellerTab || fromUrl || 'overview');
+    };
+    const onHwBack = (ev: Event) => {
+      if (selectedOrderDetail) {
+        ev.preventDefault();
+        setSelectedOrderDetail(null);
+        return;
+      }
+      if (editingProdId) {
+        ev.preventDefault();
+        setEditingProdId(null);
+        return;
+      }
+      if (tab !== 'overview') {
+        ev.preventDefault();
+        if (window.history.length > 1) window.history.back();
+        else setTabState('overview');
+      }
+    };
+    window.addEventListener('popstate', onPop);
+    window.addEventListener('vk-hardware-back', onHwBack);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('vk-hardware-back', onHwBack);
+    };
+  }, [tab, selectedOrderDetail, editingProdId]);
 
   // Store settings & feedback & Q&A replies
   const [feedbackSubj, setFeedbackSubj] = useState('');
@@ -466,22 +515,23 @@ export function SellerPortal({
     <div className="vk-dashboard-layout">
       <aside className="vk-dashboard-sidebar no-print">
         <div style={{ textAlign: 'center', marginBottom: '1.5rem' }}>
-          <div
+          <img
+            src={resolveStoreLogoUrl(store.logo_key, resolveApiUrl)}
+            onError={(e) => {
+              e.currentTarget.src = '/vkshop-logo.jpg';
+            }}
+            alt={String(store.store_name || 'VKSHOP Store')}
             style={{
               width: 72,
               height: 72,
-              borderRadius: '50%',
-              background: 'var(--primary-light)',
-              color: 'var(--primary)',
-              fontSize: 30,
-              fontWeight: 800,
-              display: 'grid',
-              placeItems: 'center',
+              borderRadius: 18,
+              objectFit: 'cover',
+              border: '2px solid var(--border-color)',
+              background: '#fff',
+              display: 'block',
               margin: '0 auto 0.65rem',
             }}
-          >
-            {String(store.store_name || 'S')[0].toUpperCase()}
-          </div>
+          />
           <h3 style={{ margin: '0 0 2px', fontSize: 16 }}>{String(store.store_name)}</h3>
           <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
             Seller Dashboard
@@ -526,6 +576,25 @@ export function SellerPortal({
       </aside>
 
       <div>
+        {(tab !== 'overview' || Boolean(selectedOrderDetail)) && (
+          <div className="no-print" style={{ marginBottom: 12 }}>
+            <button
+              type="button"
+              className="vk-btn-secondary"
+              onClick={() => {
+                if (selectedOrderDetail) {
+                  setSelectedOrderDetail(null);
+                } else if (window.history.length > 1) {
+                  window.history.back();
+                } else {
+                  setTab('overview');
+                }
+              }}
+            >
+              ← Back
+            </button>
+          </div>
+        )}
         {error && <div className="no-print" style={{ marginBottom: 12 }}><ErrorPanel message={error} /></div>}
         {notice && (
           <div className="no-print" style={{ padding: 12, borderRadius: 10, background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', marginBottom: 14, fontWeight: 600 }}>
@@ -1416,12 +1485,69 @@ export function SellerPortal({
 
         {tab === 'settings' && (
           <div className="vk-panel">
-            <h3 style={{ marginTop: 0 }}>Store Profile Settings</h3>
+            <h3 style={{ marginTop: 0 }}>Store Profile &amp; Store Picture</h3>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', padding: 12, borderRadius: 12, background: 'var(--bg-tertiary)', marginBottom: 16 }}>
+              <img
+                src={storeLogoFile ? URL.createObjectURL(storeLogoFile) : resolveStoreLogoUrl(store.logo_key, resolveApiUrl)}
+                onError={(e) => {
+                  e.currentTarget.src = '/vkshop-logo.jpg';
+                }}
+                alt={String(store.store_name)}
+                style={{ width: 68, height: 68, borderRadius: 16, objectFit: 'cover', border: '1px solid var(--border-color)', background: '#fff' }}
+              />
+              <div style={{ flex: '1 1 220px' }}>
+                <strong style={{ display: 'block', fontSize: 14 }}>Store Display Picture</strong>
+                <small style={{ color: 'var(--text-secondary)', display: 'block', marginBottom: 8 }}>
+                  {store.logo_key ? 'Custom store picture active.' : 'Using default VKSHOP logo.'}
+                </small>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={(e) => setStoreLogoFile(e.target.files?.[0] ?? null)}
+                  />
+                  {Boolean(store.logo_key) && (
+                    <button
+                      type="button"
+                      className="vk-btn-secondary"
+                      disabled={Boolean(actionBusy)}
+                      onClick={() =>
+                        void runSellerAction('Resetting to default VKSHOP logo...', async () => {
+                          await api('/api/v1/seller/store', {
+                            method: 'PUT',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ clearLogo: true }),
+                          });
+                          setStoreLogoFile(null);
+                          await Promise.all([loadDashboard(), onCatalogChanged()]);
+                          flash('Store picture reset to default VKSHOP logo!');
+                        })
+                      }
+                    >
+                      Use Default VKSHOP Logo
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 const fd = new FormData(e.currentTarget);
                 void runSellerAction('Saving store settings...', async () => {
+                  let uploadedLogoKey: string | undefined;
+                  if (storeLogoFile && storeLogoFile.size > 0) {
+                    const up = new FormData();
+                    up.set('file', storeLogoFile);
+                    up.set('category', 'store_logo');
+                    up.set('entityType', 'store');
+                    up.set('entityId', String(store.id));
+                    const upRes = await api<{ objectId: string; objectKey: string }>('/api/v1/storage/upload', {
+                      method: 'POST',
+                      body: up,
+                    });
+                    uploadedLogoKey = upRes.objectId || upRes.objectKey;
+                  }
                   await api('/api/v1/seller/store', {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
@@ -1431,10 +1557,12 @@ export function SellerPortal({
                       upiId: String(fd.get('upiId')),
                       storeAddress: String(fd.get('storeAddress')),
                       description: String(fd.get('description')),
+                      ...(uploadedLogoKey ? { logoKey: uploadedLogoKey } : {}),
                     }),
                   });
-                  await loadDashboard();
-                  flash('Store settings updated!');
+                  setStoreLogoFile(null);
+                  await Promise.all([loadDashboard(), onCatalogChanged()]);
+                  flash('Store settings & picture updated live!');
                 });
               }}
             >

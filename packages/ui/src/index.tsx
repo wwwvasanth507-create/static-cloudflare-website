@@ -78,6 +78,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     void import('@capacitor/app')
       .then(({ App }) =>
         App.addListener('backButton', ({ canGoBack }) => {
+          const ev = new CustomEvent('vk-hardware-back', { cancelable: true });
+          const notCancelled = window.dispatchEvent(ev);
+          if (!notCancelled) return;
           if (canGoBack && window.history.length > 1) {
             window.history.back();
           } else {
@@ -761,6 +764,166 @@ export interface UnifiedUserPayload {
   storeId?: string | null;
   storeStatus?: string;
   permissions?: string[];
+  mustChangePassword?: boolean;
+}
+
+/**
+ * Mandatory New Password Screen shown immediately after logging in with an Admin-issued one-time WhatsApp temporary password.
+ * Applies to ALL roles & portals (Customer, Seller, Verifier, Sub-Admin, Admin, Super Admin).
+ */
+export function ForcePasswordChangePage({
+  userEmail,
+  userName,
+  userRole,
+  onPasswordUpdated,
+  onLogout,
+}: {
+  userEmail: string;
+  userName?: string;
+  userRole?: string;
+  onPasswordUpdated: (data: { user: UnifiedUserPayload; token: string; redirectTo: string }) => void;
+  onLogout?: () => void;
+}) {
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPass, setShowPass] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (newPassword.length < 8) {
+      setError('New password must be at least 8 characters long.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError('New password and Confirm password do not match.');
+      return;
+    }
+    setBusy(true);
+    const endLoading = beginGlobalLoading();
+    try {
+      const res = await vkRawFetch('/api/v1/auth/force-change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newPassword }),
+      });
+      const json = (await res.json()) as {
+        ok: boolean;
+        data?: { passwordUpdated: boolean; user: UnifiedUserPayload; token: string; redirectTo: string };
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok || !json.data) {
+        throw new Error(json.error?.message || 'Unable to update password');
+      }
+      saveSessionToken(json.data.token);
+      onPasswordUpdated({
+        user: json.data.user,
+        token: json.data.token,
+        redirectTo: json.data.redirectTo,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update password');
+    } finally {
+      endLoading();
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="vk-auth-shell">
+      <div className="vk-auth-mobile-hero">
+        <div className="vk-auth-mobile-logo-ring">
+          <img src={getLogoUrl()} alt="VKSHOP" />
+        </div>
+        <div className="vk-wordmark" style={{ fontSize: 24, marginTop: 10 }}>VKSHOP</div>
+        <p className="vk-auth-mobile-sub">Set your new password to continue</p>
+      </div>
+
+      <div className="vk-auth-grid">
+        <div className="vk-auth-showcase">
+          <div>
+            <VkLogo size={52} subtitle="Account Security Check" />
+            <h1>Create New Password</h1>
+            <p>
+              You signed in using a one-time temporary WhatsApp password. Choose your own permanent password to unlock your account.
+            </p>
+          </div>
+          <div className="vk-auth-highlights">
+            <div className="vk-auth-highlight-item">
+              <span>🔐</span>
+              <div>
+                <strong>One-Time Temp Password Completed</strong>
+                <small>All roles require a fresh personal password before accessing features</small>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="vk-auth-card">
+          <h2 style={{ marginTop: 0, marginBottom: 6, fontSize: 22 }}>Set Permanent Password</h2>
+          <p style={{ marginTop: 0, color: 'var(--text-secondary)', fontSize: 13.5 }}>
+            Signed in as <strong>{userName || userEmail}</strong> {userRole ? `(${userRole.replace('_', ' ')})` : ''}
+          </p>
+
+          {error && <div style={{ marginBottom: 14 }}><ErrorPanel message={error} /></div>}
+
+          <form onSubmit={(e) => void handleSubmit(e)}>
+            <div className="vk-input-group">
+              <label>New Password (min 8 characters) *</label>
+              <div className="vk-input-pass-wrap">
+                <input
+                  type={showPass ? 'text' : 'password'}
+                  minLength={8}
+                  required
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Enter new strong password"
+                />
+                <button
+                  type="button"
+                  className="vk-pass-eye"
+                  onClick={() => setShowPass((v) => !v)}
+                  aria-label="Toggle password visibility"
+                >
+                  {showPass ? '🙈' : '👁️'}
+                </button>
+              </div>
+            </div>
+
+            <div className="vk-input-group">
+              <label>Confirm New Password *</label>
+              <input
+                type={showPass ? 'text' : 'password'}
+                minLength={8}
+                required
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Re-enter new password"
+              />
+            </div>
+
+            <button type="submit" className="vk-btn-google vk-auth-submit" disabled={busy}>
+              {busy ? 'Saving New Password...' : 'Save New Password & Continue'}
+            </button>
+
+            {onLogout && (
+              <div style={{ marginTop: 14, textAlign: 'center' }}>
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 13 }}
+                >
+                  Sign out &amp; switch account
+                </button>
+              </div>
+            )}
+          </form>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -777,7 +940,7 @@ export function UnifiedAuthPage({
   onAuthenticated: (data: { user: UnifiedUserPayload; token: string; redirectTo: string }) => void;
   onCancel?: () => void;
 }) {
-  const [mode, setMode] = useState<'login' | 'register' | 'reset' | 'bootstrap'>(
+  const [mode, setModeState] = useState<'login' | 'register' | 'reset' | 'bootstrap'>(
     !superAdminExists && portalContext === 'admin' ? 'bootstrap' : 'login'
   );
   const [regRole, setRegRole] = useState<'customer' | 'seller'>('customer');
@@ -787,6 +950,48 @@ export function UnifiedAuthPage({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+  const [pendingTempAuth, setPendingTempAuth] = useState<{
+    user: UnifiedUserPayload;
+    token: string;
+    redirectTo: string;
+  } | null>(null);
+
+  const setMode = (nextMode: 'login' | 'register' | 'reset' | 'bootstrap') => {
+    setModeState(nextMode);
+    if (nextMode === 'register' || nextMode === 'reset') {
+      try {
+        window.history.pushState({ ...(window.history.state || {}), vkAuthMode: nextMode }, '');
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  useEffect(() => {
+    const onPop = (ev: PopStateEvent) => {
+      const m = (ev.state as { vkAuthMode?: string } | null)?.vkAuthMode;
+      if (m === 'register' || m === 'reset' || m === 'bootstrap') {
+        setModeState(m);
+      } else if (mode !== 'login' && !(!superAdminExists && portalContext === 'admin')) {
+        setModeState('login');
+        setError(null);
+      }
+    };
+    const onHwBack = (ev: Event) => {
+      if (mode === 'register' || mode === 'reset') {
+        ev.preventDefault();
+        window.history.back();
+        setModeState('login');
+        setError(null);
+      }
+    };
+    window.addEventListener('popstate', onPop);
+    window.addEventListener('vk-hardware-back', onHwBack);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('vk-hardware-back', onHwBack);
+    };
+  }, [mode, portalContext, superAdminExists]);
 
   const handleLoginSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -816,6 +1021,10 @@ export function UnifiedAuthPage({
         throw new Error(json.error?.message || 'Sign in failed');
       }
       saveSessionToken(json.data.token);
+      if (json.data.user.mustChangePassword) {
+        setPendingTempAuth(json.data);
+        return;
+      }
       onAuthenticated(json.data);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign in failed');
@@ -968,10 +1177,19 @@ export function UnifiedAuthPage({
       const res = await vkRawFetch('/api/v1/auth/password-reset/request', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: String(fd.get('email') || '') }),
+        body: JSON.stringify({
+          identifier: String(fd.get('identifier') || fd.get('email') || ''),
+          phone: String(fd.get('phone') || '').trim() || undefined,
+        }),
       });
-      const json = (await res.json()) as { data?: { message?: string } };
-      setInfo(json.data?.message || 'If your email exists, reset instructions have been issued.');
+      const json = (await res.json()) as { ok?: boolean; data?: { message?: string }; error?: { message?: string } };
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error?.message || 'Reset request failed');
+      }
+      setInfo(
+        json.data?.message ||
+          'Reset request submitted. Admin will send a one-time temporary password to your WhatsApp number.'
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Reset request failed');
     } finally {
@@ -997,8 +1215,27 @@ export function UnifiedAuthPage({
         ? 'Complete KYC once to list products, accept UPI & COD orders, and track payouts live.'
         : 'Save delivery addresses, sync your cart across devices, and track orders in real time.'
       : mode === 'reset'
-        ? 'Enter your registered email address to receive password recovery instructions.'
+        ? 'Enter your username or email to request a one-time temporary password on WhatsApp from Admin.'
         : 'Sign in with your username or email to continue to your VKSHOP account.';
+
+  if (pendingTempAuth) {
+    return (
+      <ForcePasswordChangePage
+        userEmail={pendingTempAuth.user.email}
+        userName={pendingTempAuth.user.name}
+        userRole={pendingTempAuth.user.role}
+        onPasswordUpdated={(updated) => {
+          setPendingTempAuth(null);
+          onAuthenticated(updated);
+        }}
+        onLogout={() => {
+          clearSessionToken();
+          setPendingTempAuth(null);
+          void vkRawFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
+        }}
+      />
+    );
+  }
 
   return (
     <div className="vk-auth-shell">
@@ -1288,6 +1525,10 @@ export function UnifiedAuthPage({
                       <label>Upload Signature *</label>
                       <input name="signature" type="file" accept="image/*" required />
                     </div>
+                    <div className="vk-input-group">
+                      <label>Store Picture / Logo (Optional — defaults to VKSHOP logo)</label>
+                      <input name="store_logo" type="file" accept="image/*" />
+                    </div>
                   </div>
                   <div
                     style={{
@@ -1349,10 +1590,14 @@ export function UnifiedAuthPage({
           {mode === 'reset' && (
             <form onSubmit={handleResetRequest}>
               <div className="vk-input-group">
-                <label>Registered Email Address</label>
-                <input name="email" type="email" required placeholder="you@example.com" />
+                <label>Username, Email, or Mobile Number *</label>
+                <input name="identifier" type="text" required placeholder="you@example.com or username" />
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14 }}>
+              <div className="vk-input-group">
+                <label>WhatsApp Mobile Number (for temporary password delivery)</label>
+                <input name="phone" type="tel" placeholder="10-digit WhatsApp number (optional if saved)" />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, flexWrap: 'wrap', gap: 10 }}>
                 <button
                   type="button"
                   onClick={() => setMode('login')}
@@ -1361,7 +1606,7 @@ export function UnifiedAuthPage({
                   ← Back to Sign in
                 </button>
                 <button type="submit" className="vk-btn-google" disabled={busy}>
-                  Send reset link
+                  {busy ? 'Requesting...' : 'Request WhatsApp Temp Password'}
                 </button>
               </div>
             </form>

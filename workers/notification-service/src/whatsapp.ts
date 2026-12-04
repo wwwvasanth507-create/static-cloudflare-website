@@ -35,6 +35,7 @@ export const WHATSAPP_ACTIVITY_EVENTS = [
   'WALLET_TOPUP_APPROVED',
   'WALLET_TOPUP_REJECTED',
   'REWARD_POINTS_ADJUSTED',
+  'PASSWORD_RESET_TEMP',
 ] as const;
 
 export type WhatsAppActivityEvent = (typeof WHATSAPP_ACTIVITY_EVENTS)[number];
@@ -120,7 +121,7 @@ export async function enqueueLiveWhatsAppActivity(
     metadata?: Record<string, unknown>;
     notifyAdminBell?: { title: string; message: string; notifType?: string };
   }
-): Promise<{ queued: boolean; id?: string; status?: string }> {
+): Promise<{ queued: boolean; id?: string; status?: string; deepLink?: string; formattedPhone?: string }> {
   try {
     const cfg = await getWhatsAppActivityConfig(env);
     if (!cfg.enabled || cfg.events[params.eventType] === false) {
@@ -253,7 +254,7 @@ export async function enqueueLiveWhatsAppActivity(
     }
     await Promise.all(broadcasts);
 
-    return { queued: true, id: waId, status };
+    return { queued: true, id: waId, status, deepLink, formattedPhone };
   } catch {
     return { queued: false };
   }

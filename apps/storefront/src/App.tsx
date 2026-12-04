@@ -1,8 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { formatINR, formatIST, calculateOrderPricing } from '@vkshop/shared';
+import {
+  formatINR,
+  formatIST,
+  calculateOrderPricing,
+  resolveCategoryImageUrl,
+  resolveStoreLogoUrl,
+} from '@vkshop/shared';
 import {
   AiAssistantWidget,
   ErrorPanel,
+  ForcePasswordChangePage,
   GlobalLoadingIndicator,
   LoadingPanel,
   StatusBadge,
@@ -49,6 +56,7 @@ interface ProductItem {
   brand: string;
   seller_id?: string;
   seller_name?: string;
+  seller_logo_key?: string | null;
   category_name_en: string;
   category_name_ta: string;
   description_en: string;
@@ -107,7 +115,7 @@ const apiFetch = vkApiFetch;
 const BOOTSTRAP_CACHE_KEY = 'vkshop_storefront_snapshot_v1';
 
 interface CachedBootstrapSnapshot {
-  categories?: Array<{ id: string; slug: string; name_en: string; name_ta: string; icon?: string }>;
+  categories?: Array<{ id: string; slug: string; name_en: string; name_ta: string; icon?: string; image_url?: string }>;
   brands?: Array<{ id: string; name: string; slug: string }>;
   banners?: Array<{ id: string; title: string; subtitle: string; badge_text: string; link_url: string }>;
   stores?: Array<Record<string, unknown>>;
@@ -138,29 +146,37 @@ export function App() {
   const initialSnap = React.useMemo(() => readCachedBootstrap(), []);
   const { lang, setLang, t } = useI18n();
   const { theme, toggleTheme } = useTheme();
-  const [page, setPage] = useState<Page>(() => {
+  const [page, setPageState] = useState<Page>(() => {
     const params = new URLSearchParams(window.location.search);
     const view = params.get('view');
     if (params.get('store')) return 'store';
+    if (params.get('product')) return 'product';
     if (view === 'seller') return 'seller';
     if (view === 'shop') return 'shop';
     if (view === 'stores') return 'stores';
+    if (view === 'cart') return 'cart';
+    if (view === 'checkout') return 'checkout';
+    if (view === 'profile' || view === 'orders' || view === 'wishlist') return 'profile';
+    if (view === 'auth' || view === 'login') return 'auth';
+    if (view === 'policy') return 'policy';
     return 'home';
   });
+  const [showAllCategories, setShowAllCategories] = useState(false);
   const [custTab, setCustTab] = useState<CustomerTab>('orders');
-  const [policyKey, setPolicyKey] = useState<string>('about');
+  const [policyKey, setPolicyKey] = useState<string>(() => new URLSearchParams(window.location.search).get('policy') || 'about');
   const [user, setUser] = useState<{
     sub: string;
     name: string;
     email: string;
     role: string;
     storeId?: string | null;
+    mustChangePassword?: boolean;
   } | null>(null);
   const [superAdminExists, setSuperAdminExists] = useState(true);
   const [platformFeatures, setPlatformFeatures] = useState<Record<string, unknown>>(
     () => initialSnap?.platformFeatures ?? { enableReturns: true }
   );
-  const [categories, setCategories] = useState<Array<{ id: string; slug: string; name_en: string; name_ta: string; icon?: string }>>(
+  const [categories, setCategories] = useState<Array<{ id: string; slug: string; name_en: string; name_ta: string; icon?: string; image_url?: string }>>(
     () => initialSnap?.categories ?? []
   );
   const [brands, setBrands] = useState<Array<{ id: string; name: string; slug: string }>>(() => initialSnap?.brands ?? []);
@@ -176,7 +192,47 @@ export function App() {
   const [storeCatFilter, setStoreCatFilter] = useState('all');
   const [storeSortBy, setStoreSortBy] = useState('featured');
   const [storeLoading, setStoreLoading] = useState(false);
-  const [selectedCat, setSelectedCat] = useState('all');
+  const [selectedCat, setSelectedCat] = useState(() => new URLSearchParams(window.location.search).get('cat') || 'all');
+
+  const buildUrlForState = (nextPage: Page, opts?: { cat?: string; storeId?: string | null; prodSlug?: string | null; policy?: string }) => {
+    if (nextPage === 'home') return '/';
+    if (nextPage === 'store' && opts?.storeId) return `/?store=${encodeURIComponent(opts.storeId)}`;
+    if (nextPage === 'product' && opts?.prodSlug) return `/?product=${encodeURIComponent(opts.prodSlug)}`;
+    if (nextPage === 'shop') {
+      const cat = opts?.cat ?? selectedCat;
+      return cat && cat !== 'all' ? `/?view=shop&cat=${encodeURIComponent(cat)}` : '/?view=shop';
+    }
+    if (nextPage === 'policy') {
+      return `/?view=policy&policy=${encodeURIComponent(opts?.policy ?? policyKey)}`;
+    }
+    return `/?view=${encodeURIComponent(nextPage)}`;
+  };
+
+  const setPage = (
+    nextPage: Page,
+    push = true,
+    opts?: { cat?: string; storeId?: string | null; prodSlug?: string | null; policy?: string; tab?: CustomerTab }
+  ) => {
+    setPageState(nextPage);
+    if (!push) return;
+    try {
+      const url = buildUrlForState(nextPage, opts);
+      window.history.pushState(
+        {
+          vkPage: nextPage,
+          vkCat: opts?.cat ?? selectedCat,
+          vkStoreId: opts?.storeId ?? selectedStoreId,
+          vkProdSlug: opts?.prodSlug ?? selectedProduct?.slug ?? null,
+          vkPolicy: opts?.policy ?? policyKey,
+          vkCustTab: opts?.tab ?? custTab,
+        },
+        '',
+        url
+      );
+    } catch {
+      // ignore
+    }
+  };
   const [searchQ, setSearchQ] = useState('');
   const [suggestions, setSuggestions] = useState<Array<{ id: string; slug: string; title: string; pricePaise: number }>>([]);
   const [sortBy, setSortBy] = useState('featured');
@@ -352,6 +408,7 @@ export function App() {
       const authTask = apiFetch<{ user: typeof user }>('/api/v1/auth/me')
         .then((meRes) => {
           setUser(meRes.user);
+          if (meRes.user?.mustChangePassword) return;
           if (meRes.user?.role === 'customer') {
             void Promise.all([loadCustomerDashboard(), syncDbCartFromServer(true)]);
           } else if (meRes.user?.role === 'seller' && page === 'home') {
@@ -417,7 +474,89 @@ export function App() {
 
   useEffect(() => {
     void loadBootstrap(true);
+    try {
+      window.history.replaceState(
+        {
+          vkPage: page,
+          vkCat: selectedCat,
+          vkStoreId: selectedStoreId,
+          vkProdSlug: new URLSearchParams(window.location.search).get('product'),
+          vkPolicy: policyKey,
+          vkCustTab: custTab,
+        },
+        '',
+        window.location.href
+      );
+    } catch {
+      // ignore
+    }
   }, []);
+
+  useEffect(() => {
+    const onPop = (ev: PopStateEvent) => {
+      const st = ev.state as {
+        vkPage?: Page;
+        vkCat?: string;
+        vkStoreId?: string | null;
+        vkProdSlug?: string | null;
+        vkPolicy?: string;
+        vkCustTab?: CustomerTab;
+      } | null;
+      const params = new URLSearchParams(window.location.search);
+      const nextPage: Page =
+        st?.vkPage ||
+        (params.get('store')
+          ? 'store'
+          : params.get('product')
+            ? 'product'
+            : ((params.get('view') as Page | null) || 'home'));
+
+      setPageState(nextPage);
+      if (st?.vkCat !== undefined) setSelectedCat(st.vkCat);
+      else if (params.get('cat')) setSelectedCat(params.get('cat') || 'all');
+      if (st?.vkPolicy) setPolicyKey(st.vkPolicy);
+      if (st?.vkCustTab) setCustTab(st.vkCustTab);
+      if (nextPage !== 'order_detail') setSelectedOrderDetail(null);
+
+      if (nextPage === 'store') {
+        const sid = st?.vkStoreId || params.get('store');
+        if (sid) {
+          setSelectedStoreId(sid);
+          const cs = stores.find((s) => String(s.id) === sid) ?? null;
+          setSelectedStore(cs);
+          setStoreProducts(products.filter((p) => (p.seller_id || 'store-vkshop-official') === sid));
+        }
+      } else if (nextPage === 'product') {
+        const pSlug = st?.vkProdSlug || params.get('product');
+        if (pSlug) {
+          const cp = products.find((p) => p.slug === pSlug || p.id === pSlug) ?? null;
+          if (cp) {
+            setSelectedProduct(cp);
+            setSelectedVariantId(cp.variants?.[0]?.id ?? null);
+          }
+        }
+      }
+    };
+
+    const onHwBack = (ev: Event) => {
+      if (page === 'seller' || page === 'auth') return;
+      if (page !== 'home') {
+        ev.preventDefault();
+        if (window.history.length > 1) {
+          window.history.back();
+        } else {
+          setPageState('home');
+        }
+      }
+    };
+
+    window.addEventListener('popstate', onPop);
+    window.addEventListener('vk-hardware-back', onHwBack);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('vk-hardware-back', onHwBack);
+    };
+  }, [page, stores, products]);
 
   // Load superAdminExists lazily only when Auth page opens
   useEffect(() => {
@@ -586,7 +725,7 @@ export function App() {
     setSelectedStoreId(storeId);
     setStoreCatFilter('all');
     setStoreSortBy('featured');
-    setPage('store');
+    setPage('store', true, { storeId });
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
     const cachedStore = stores.find((s) => String(s.id) === storeId) ?? null;
@@ -694,7 +833,7 @@ export function App() {
       setSelectedProduct(null);
     }
     setProductLoading(!cachedProd);
-    setPage('product');
+    setPage('product', true, { prodSlug: cachedProd?.slug || slugOrId });
     window.scrollTo({ top: 0, behavior: 'smooth' });
     try {
       const data = await apiFetch<{ product: ProductItem }>(`/api/v1/products/${slugOrId}`);
@@ -1097,7 +1236,7 @@ export function App() {
           )}
         </div>
 
-        <div className="vk-brand-tag" style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+        <div className="vk-brand-tag" style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
           <span>{p.brand} •</span>
           <button
             type="button"
@@ -1105,10 +1244,18 @@ export function App() {
               e.stopPropagation();
               void openStore(p.seller_id || 'store-vkshop-official');
             }}
-            style={{ background: 'none', border: 'none', padding: 0, color: 'var(--primary)', fontWeight: 700, cursor: 'pointer', fontSize: 'inherit', textDecoration: 'underline' }}
+            style={{ background: 'none', border: 'none', padding: 0, color: 'var(--primary)', fontWeight: 700, cursor: 'pointer', fontSize: 'inherit', display: 'inline-flex', alignItems: 'center', gap: 4 }}
             title="Visit Seller Store"
           >
-            🏪 {p.seller_name || 'VKSHOP Store'}
+            <img
+              src={resolveStoreLogoUrl(p.seller_logo_key, resolveApiUrl)}
+              onError={(e) => {
+                e.currentTarget.src = '/vkshop-logo.jpg';
+              }}
+              alt=""
+              style={{ width: 16, height: 16, borderRadius: 4, objectFit: 'cover', verticalAlign: 'middle' }}
+            />
+            <span style={{ textDecoration: 'underline' }}>{p.seller_name || 'VKSHOP Store'}</span>
           </button>
         </div>
         <div className="vk-card-title" onClick={() => openProduct(p.slug)}>
@@ -1144,18 +1291,56 @@ export function App() {
     );
   };
 
+  if (user?.mustChangePassword) {
+    return (
+      <ForcePasswordChangePage
+        userEmail={user.email}
+        userName={user.name}
+        userRole={user.role}
+        onPasswordUpdated={async ({ user: updatedUser, redirectTo }) => {
+          if (redirectTo === '/admin/' || redirectTo === '/verifier/') {
+            window.location.href = redirectTo;
+            return;
+          }
+          setUser({
+            sub: updatedUser.id,
+            name: updatedUser.name,
+            email: updatedUser.email,
+            role: updatedUser.role,
+            storeId: updatedUser.storeId,
+            mustChangePassword: false,
+          });
+          await loadBootstrap(true);
+          setPage(updatedUser.role === 'seller' ? 'seller' : 'home');
+        }}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
   if (page === 'auth') {
     return (
       <UnifiedAuthPage
         portalContext="storefront"
         superAdminExists={superAdminExists}
-        onCancel={() => setPage('home')}
+        onCancel={() => {
+          if (window.history.length > 1) window.history.back();
+          else setPage('home');
+        }}
         onAuthenticated={async ({ user: authed, redirectTo }) => {
           if (redirectTo === '/admin/' || redirectTo === '/verifier/') {
             window.location.href = redirectTo;
             return;
           }
-          setUser({ sub: authed.id, name: authed.name, email: authed.email, role: authed.role, storeId: authed.storeId });
+          setUser({
+            sub: authed.id,
+            name: authed.name,
+            email: authed.email,
+            role: authed.role,
+            storeId: authed.storeId,
+            mustChangePassword: authed.mustChangePassword,
+          });
+          if (authed.mustChangePassword) return;
           if (authed.role === 'seller') {
             setPage('seller');
             return;
@@ -1288,6 +1473,24 @@ export function App() {
       </header>
 
       <main className="vk-main">
+        {!loading && page !== 'home' && page !== 'seller' && (
+          <div style={{ marginBottom: 12 }}>
+            <button
+              type="button"
+              className="vk-btn-secondary"
+              style={{ padding: '6px 14px', fontSize: 13 }}
+              onClick={() => {
+                if (window.history.length > 1) {
+                  window.history.back();
+                } else {
+                  setPage('home');
+                }
+              }}
+            >
+              ← Back
+            </button>
+          </div>
+        )}
         {notice && (
           <div style={{ padding: '12px 16px', borderRadius: 10, background: '#ecfdf5', color: '#065f46', marginBottom: 16, fontWeight: 600, border: '1px solid #a7f3d0' }}>
             {notice}
@@ -1319,18 +1522,44 @@ export function App() {
               </section>
             ) : null}
 
-            {/* Shop by Category */}
-            <h3 style={{ marginBottom: '1rem' }}>{t('categories')}</h3>
-            <div className="vk-cat-scroll">
+            {/* Shop by Category — All World Categories With Pictures */}
+            <div className="vk-section-head">
+              <h3>{t('categories')} ({categories.length})</h3>
+              {categories.length > 8 && (
+                <button
+                  type="button"
+                  className="vk-btn-secondary"
+                  onClick={() => setShowAllCategories((v) => !v)}
+                >
+                  {showAllCategories ? 'Compact Scroll ▲' : `All ${categories.length} Categories ▾`}
+                </button>
+              )}
+            </div>
+            <div className={showAllCategories ? 'vk-cat-grid' : 'vk-cat-scroll'}>
               {categories.map((c) => (
                 <button
                   key={c.id}
                   type="button"
                   className={`vk-cat-card ${selectedCat === c.slug ? 'active' : ''}`}
-                  onClick={() => { setSelectedCat(c.slug); setPage('shop'); }}
+                  onClick={() => {
+                    setSelectedCat(c.slug);
+                    setPage('shop', true, { cat: c.slug });
+                  }}
                 >
-                  <div className="vk-cat-icon">🏷️</div>
-                  <span style={{ fontWeight: 600, fontSize: '0.92rem' }}>{lang === 'ta' ? c.name_ta : c.name_en}</span>
+                  <div className="vk-cat-icon">
+                    <img
+                      className="vk-cat-img"
+                      src={resolveCategoryImageUrl(c)}
+                      onError={(e) => {
+                        e.currentTarget.src = '/vkshop-logo.jpg';
+                      }}
+                      alt={c.name_en}
+                      loading="lazy"
+                    />
+                  </div>
+                  <span style={{ fontWeight: 600, fontSize: '0.84rem', lineHeight: 1.25 }}>
+                    {lang === 'ta' ? c.name_ta : c.name_en}
+                  </span>
                 </button>
               ))}
             </div>
@@ -1386,7 +1615,10 @@ export function App() {
                       <div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
                           <img
-                            src={s.logo_key ? resolveApiUrl(`/api/v1/storage/objects/${String(s.logo_key)}`) : '/vkshop-logo.jpg'}
+                            src={resolveStoreLogoUrl(s.logo_key, resolveApiUrl)}
+                            onError={(e) => {
+                              e.currentTarget.src = '/vkshop-logo.jpg';
+                            }}
                             alt={String(s.store_name)}
                             style={{ width: 42, height: 42, borderRadius: 10, objectFit: 'cover', border: '1px solid var(--border-color)' }}
                           />
@@ -1412,6 +1644,47 @@ export function App() {
         {/* SHOP CATALOG FILTERED */}
         {!loading && page === 'shop' && (
           <>
+            <div className="vk-cat-scroll" style={{ marginBottom: '1.25rem' }}>
+              <button
+                type="button"
+                className={`vk-cat-card ${selectedCat === 'all' ? 'active' : ''}`}
+                onClick={() => {
+                  setSelectedCat('all');
+                  setPage('shop', true, { cat: 'all' });
+                }}
+              >
+                <div className="vk-cat-icon">
+                  <img className="vk-cat-img" src="/vkshop-logo.jpg" alt="All Categories" />
+                </div>
+                <span style={{ fontWeight: 700, fontSize: '0.84rem' }}>All Categories</span>
+              </button>
+              {categories.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  className={`vk-cat-card ${selectedCat === c.slug ? 'active' : ''}`}
+                  onClick={() => {
+                    setSelectedCat(c.slug);
+                    setPage('shop', true, { cat: c.slug });
+                  }}
+                >
+                  <div className="vk-cat-icon">
+                    <img
+                      className="vk-cat-img"
+                      src={resolveCategoryImageUrl(c)}
+                      onError={(e) => {
+                        e.currentTarget.src = '/vkshop-logo.jpg';
+                      }}
+                      alt={c.name_en}
+                      loading="lazy"
+                    />
+                  </div>
+                  <span style={{ fontWeight: 600, fontSize: '0.82rem', lineHeight: 1.25 }}>
+                    {lang === 'ta' ? c.name_ta : c.name_en}
+                  </span>
+                </button>
+              ))}
+            </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18, flexWrap: 'wrap', gap: 12 }}>
               <h2 style={{ margin: 0 }}>Catalog ({filteredProducts.length} items)</h2>
               <div style={{ display: 'flex', gap: 10 }}>
@@ -1961,7 +2234,15 @@ export function App() {
                   ['support', '🎧 Complaints & Support'],
                 ] as Array<[CustomerTab, string]>
               ).map(([id, label]) => (
-                <button key={id} type="button" className={`vk-sidebar-btn ${custTab === id ? 'active' : ''}`} onClick={() => setCustTab(id)}>
+                <button
+                  key={id}
+                  type="button"
+                  className={`vk-sidebar-btn ${custTab === id ? 'active' : ''}`}
+                  onClick={() => {
+                    setCustTab(id);
+                    setPage('profile', true, { tab: id });
+                  }}
+                >
                   {label}
                 </button>
               ))}
@@ -2814,7 +3095,10 @@ export function App() {
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
                       <img
-                        src={s.logo_key ? resolveApiUrl(`/api/v1/storage/objects/${String(s.logo_key)}`) : '/vkshop-logo.jpg'}
+                        src={resolveStoreLogoUrl(s.logo_key, resolveApiUrl)}
+                        onError={(e) => {
+                          e.currentTarget.src = '/vkshop-logo.jpg';
+                        }}
                         alt={String(s.store_name)}
                         style={{ width: 48, height: 48, borderRadius: 12, objectFit: 'cover', border: '1px solid var(--border-color)' }}
                       />
@@ -2864,7 +3148,10 @@ export function App() {
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
                         <img
-                          src={selectedStore.logo_key ? resolveApiUrl(`/api/v1/storage/objects/${String(selectedStore.logo_key)}`) : '/vkshop-logo.jpg'}
+                          src={resolveStoreLogoUrl(selectedStore.logo_key, resolveApiUrl)}
+                          onError={(e) => {
+                            e.currentTarget.src = '/vkshop-logo.jpg';
+                          }}
                           alt={String(selectedStore.store_name)}
                           style={{ width: 72, height: 72, borderRadius: 16, objectFit: 'cover', border: '1px solid var(--border-color)' }}
                         />
@@ -2960,15 +3247,15 @@ export function App() {
           </div>
           <div>
             <h4 style={{ marginTop: 0 }}>Get to Know Us</h4>
-            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('about'); setPage('policy'); }}>About Us</button>
-            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('privacy'); setPage('policy'); }}>Privacy Policy</button>
-            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('terms'); setPage('policy'); }}>Terms &amp; Conditions</button>
+            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('about'); setPage('policy', true, { policy: 'about' }); }}>About Us</button>
+            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('privacy'); setPage('policy', true, { policy: 'privacy' }); }}>Privacy Policy</button>
+            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('terms'); setPage('policy', true, { policy: 'terms' }); }}>Terms &amp; Conditions</button>
           </div>
           <div>
             <h4 style={{ marginTop: 0 }}>Help &amp; Customer Care</h4>
-            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('shipping'); setPage('policy'); }}>Shipping Rates &amp; Policies</button>
-            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('refund'); setPage('policy'); }}>Returns &amp; Replacements</button>
-            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('contact'); setPage('policy'); }}>Contact Support</button>
+            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('shipping'); setPage('policy', true, { policy: 'shipping' }); }}>Shipping Rates &amp; Policies</button>
+            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('refund'); setPage('policy', true, { policy: 'refund' }); }}>Returns &amp; Replacements</button>
+            <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('contact'); setPage('policy', true, { policy: 'contact' }); }}>Contact Support</button>
           </div>
           <div>
             <h4 style={{ marginTop: 0 }}>Account &amp; Selling</h4>

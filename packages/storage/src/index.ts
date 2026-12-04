@@ -8,6 +8,7 @@ export type StorageCategory =
   | 'customer_upload'
   | 'order_invoice'
   | 'store_banner'
+  | 'store_logo'
   | 'category_image'
   | 'other_media';
 
@@ -128,6 +129,8 @@ export function buildStorageObjectKey(
       return `documents/orders/${cleanEntity}/${cleanObj}.${ext}`;
     case 'store_banner':
       return `banners/${cleanObj}.${ext}`;
+    case 'store_logo':
+      return `stores/${cleanEntity}/logo/${cleanObj}.${ext}`;
     case 'category_image':
       return `categories/${cleanEntity}/${cleanObj}.${ext}`;
     default:
@@ -265,6 +268,8 @@ export class R2StorageRouter {
           continue;
         }
 
+        const dbCategory = params.category === 'store_logo' ? 'store_banner' : params.category;
+
         await this.controlDb.batch([
           this.controlDb
             .prepare(
@@ -276,7 +281,7 @@ export class R2StorageRouter {
               reservationId,
               bucket.id,
               objectKey,
-              params.category,
+              dbCategory,
               params.sizeBytes,
               params.checksumSha256.toLowerCase(),
               params.mimeType,
@@ -293,7 +298,7 @@ export class R2StorageRouter {
               objectId,
               bucket.id,
               objectKey,
-              params.category,
+              dbCategory,
               params.entityType,
               params.entityId,
               params.mimeType,

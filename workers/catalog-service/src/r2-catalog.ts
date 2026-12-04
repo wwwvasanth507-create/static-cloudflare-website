@@ -188,8 +188,14 @@ export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2Catalog
     stockMap.set(s.product_id, Number(s.total_stock ?? 0));
   }
 
+  const storeLogoMap = new Map<string, string | null>();
+  for (const s of storeRes.results ?? []) {
+    storeLogoMap.set(s.id, (s.logo_key as string | null) ?? null);
+  }
+
   const products: R2CatalogProduct[] = (prodRes.results ?? []).map((p) => ({
     ...p,
+    seller_logo_key: storeLogoMap.get(p.seller_id || 'store-vkshop-official') ?? null,
     media: mediaMap.get(p.id) ?? [],
     variants: varMap.get(p.id) ?? [],
     attributes: attrMap.get(p.id) ?? [],

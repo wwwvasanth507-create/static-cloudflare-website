@@ -11,6 +11,7 @@ import { AppError, formatINR, okEnvelope } from '@vkshop/shared';
 import {
   addressSchema,
   customerRegisterSchema,
+  forceChangePasswordSchema,
   loginSchema,
   passwordResetConfirmSchema,
   passwordResetRequestSchema,
@@ -39,6 +40,8 @@ interface StaffRow {
   is_active: number;
   failed_login_count: number;
   locked_until: string | null;
+  must_change_password?: number;
+  temp_password_claimed?: number;
 }
 
 interface CustomerRow {
@@ -50,6 +53,8 @@ interface CustomerRow {
   is_active: number;
   failed_login_count: number;
   locked_until: string | null;
+  must_change_password?: number;
+  temp_password_claimed?: number;
 }
 
 async function completeCustomerLogin(params: {
@@ -76,6 +81,15 @@ async function completeCustomerLogin(params: {
     throw new AppError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
   }
 
+  const mustChangePassword = Boolean(customer.must_change_password);
+  if (mustChangePassword && customer.temp_password_claimed) {
+    throw new AppError(
+      'This one-time temporary password has already been used. Finish setting your new password or ask Admin for a new one.',
+      403,
+      'TEMP_PASSWORD_ALREADY_USED'
+    );
+  }
+
   const sessionId = `csess_${crypto.randomUUID()}`;
   const token = await signSessionToken(
     {
@@ -85,6 +99,7 @@ async function completeCustomerLogin(params: {
       name: customer.full_name,
       role: 'customer',
       kind: 'customer',
+      ...(mustChangePassword ? { mustChangePassword: true } : {}),
       exp: Date.now() + 24 * 3600 * 1000,
     },
     await resolveSessionSecret(env)
@@ -93,9 +108,11 @@ async function completeCustomerLogin(params: {
   const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
 
   await env.DB_CUSTOMERS.batch([
-    env.DB_CUSTOMERS.prepare('UPDATE customers SET failed_login_count = 0, locked_until = NULL WHERE id = ?').bind(
-      customer.id
-    ),
+    env.DB_CUSTOMERS.prepare(
+      mustChangePassword
+        ? 'UPDATE customers SET failed_login_count = 0, locked_until = NULL, temp_password_claimed = 1 WHERE id = ?'
+        : 'UPDATE customers SET failed_login_count = 0, locked_until = NULL WHERE id = ?'
+    ).bind(customer.id),
     env.DB_CUSTOMERS.prepare(
       `INSERT INTO customer_sessions (id, customer_id, token_hash, ip_address, expires_at)
        VALUES (?, ?, ?, ?, ?)`
@@ -103,7 +120,14 @@ async function completeCustomerLogin(params: {
   ]);
 
   return {
-    user: { id: customer.id, name: customer.full_name, fullName: customer.full_name, email: customer.email, role: 'customer' as const },
+    user: {
+      id: customer.id,
+      name: customer.full_name,
+      fullName: customer.full_name,
+      email: customer.email,
+      role: 'customer' as const,
+      mustChangePassword,
+    },
     token,
     maxAge: 24 * 3600,
     redirectTo: '/',
@@ -148,6 +172,15 @@ async function completeStaffLogin(params: {
     }
   }
 
+  const mustChangePassword = Boolean(staff.must_change_password);
+  if (mustChangePassword && staff.temp_password_claimed) {
+    throw new AppError(
+      'This one-time temporary password has already been used. Finish setting your new password or ask Admin for a new one.',
+      403,
+      'TEMP_PASSWORD_ALREADY_USED'
+    );
+  }
+
   const effectiveRole = staff.staff_type === 'sub_admin' ? 'sub_admin' : staff.role_code;
   let customPerms: string[] | undefined;
   if (effectiveRole === 'sub_admin' && staff.custom_permissions_json) {
@@ -168,6 +201,7 @@ async function completeStaffLogin(params: {
       role: effectiveRole,
       kind: 'staff',
       permissions: customPerms,
+      ...(mustChangePassword ? { mustChangePassword: true } : {}),
       exp: Date.now() + 12 * 3600 * 1000,
     },
     await resolveSessionSecret(env)
@@ -175,7 +209,9 @@ async function completeStaffLogin(params: {
 
   await env.DB_CONTROL.batch([
     env.DB_CONTROL.prepare(
-      `UPDATE admin_users SET failed_login_count = 0, locked_until = NULL, last_login_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
+      mustChangePassword
+        ? `UPDATE admin_users SET failed_login_count = 0, locked_until = NULL, temp_password_claimed = 1, last_login_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
+        : `UPDATE admin_users SET failed_login_count = 0, locked_until = NULL, last_login_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
     ).bind(staff.id),
     env.DB_CONTROL.prepare(
       `INSERT INTO admin_sessions (id, admin_user_id, token_hash, device_label, ip_address, expires_at)
@@ -195,7 +231,7 @@ async function completeStaffLogin(params: {
   ]);
 
   return {
-    user: { id: staff.id, name: staff.name, email: staff.email, role: effectiveRole, permissions: customPerms },
+    user: { id: staff.id, name: staff.name, email: staff.email, role: effectiveRole, permissions: customPerms, mustChangePassword },
     token,
     maxAge: 12 * 3600,
     redirectTo: effectiveRole === 'payment_verifier' ? '/verifier/' : '/admin/',
@@ -314,7 +350,8 @@ export function createAuthAndCustomerRoutes() {
     const ua = c.req.header('User-Agent') ?? 'Browser';
 
     const staff = await c.env.DB_CONTROL.prepare(
-      `SELECT id, name, email, role_code, staff_type, custom_permissions_json, password_hash, password_salt, mfa_enabled, mfa_secret, is_active, failed_login_count, locked_until
+      `SELECT id, name, email, role_code, staff_type, custom_permissions_json, password_hash, password_salt, mfa_enabled, mfa_secret, is_active, failed_login_count, locked_until,
+              COALESCE(must_change_password, 0) AS must_change_password, COALESCE(temp_password_claimed, 0) AS temp_password_claimed
        FROM admin_users WHERE LOWER(email) = ? OR LOWER(IFNULL(username,'')) = ?`
     )
       .bind(identifier, identifier)
@@ -336,7 +373,8 @@ export function createAuthAndCustomerRoutes() {
     }
 
     const seller = await c.env.DB_CONTROL.prepare(
-      `SELECT id, owner_email, owner_username, owner_name, store_name, password_hash, password_salt, status, is_active
+      `SELECT id, owner_email, owner_username, owner_name, store_name, password_hash, password_salt, status, is_active,
+              COALESCE(must_change_password, 0) AS must_change_password, COALESCE(temp_password_claimed, 0) AS temp_password_claimed
        FROM store_profiles WHERE LOWER(owner_email) = ? OR LOWER(owner_username) = ?`
     )
       .bind(identifier, identifier)
@@ -350,12 +388,22 @@ export function createAuthAndCustomerRoutes() {
         password_salt: string;
         status: string;
         is_active: number;
+        must_change_password: number;
+        temp_password_claimed: number;
       }>();
 
     if (seller) {
       if (!seller.is_active) throw new AppError('Seller account is disabled.', 401, 'INVALID_CREDENTIALS');
       const ok = await verifyPassword(password, seller.password_hash, seller.password_salt);
       if (!ok) throw new AppError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
+      const mustChangePassword = Boolean(seller.must_change_password);
+      if (mustChangePassword && seller.temp_password_claimed) {
+        throw new AppError(
+          'This one-time temporary password has already been used. Finish setting your new password or ask Admin for a new one.',
+          403,
+          'TEMP_PASSWORD_ALREADY_USED'
+        );
+      }
       const sessionId = `ssess_${crypto.randomUUID()}`;
       const token = await signSessionToken(
         {
@@ -366,23 +414,30 @@ export function createAuthAndCustomerRoutes() {
           role: 'seller',
           kind: 'seller',
           storeId: seller.id,
+          ...(mustChangePassword ? { mustChangePassword: true } : {}),
           exp: Date.now() + 12 * 3600 * 1000,
         },
         await resolveSessionSecret(c.env)
       );
-      await c.env.DB_CONTROL.prepare(
-        `INSERT INTO portal_sessions (id, actor_id, actor_kind, token_hash, device_label, ip_address, expires_at)
-         VALUES (?, ?, 'seller', ?, ?, ?, ?)`
-      )
-        .bind(
+      const sellerStmts: D1PreparedStatement[] = [
+        c.env.DB_CONTROL.prepare(
+          `INSERT INTO portal_sessions (id, actor_id, actor_kind, token_hash, device_label, ip_address, expires_at)
+           VALUES (?, ?, 'seller', ?, ?, ?, ?)`
+        ).bind(
           sessionId,
           seller.id,
           await sha256Hex(token),
           ua,
           ip,
           new Date(Date.now() + 12 * 3600 * 1000).toISOString()
-        )
-        .run();
+        ),
+      ];
+      if (mustChangePassword) {
+        sellerStmts.push(
+          c.env.DB_CONTROL.prepare('UPDATE store_profiles SET temp_password_claimed = 1 WHERE id = ?').bind(seller.id)
+        );
+      }
+      await c.env.DB_CONTROL.batch(sellerStmts);
       c.header('Set-Cookie', cookieHeader('vkshop_session', token, 12 * 3600));
       return c.json(
         okEnvelope(
@@ -394,6 +449,7 @@ export function createAuthAndCustomerRoutes() {
               role: 'seller',
               storeId: seller.id,
               storeStatus: seller.status,
+              mustChangePassword,
             },
             token,
             redirectTo: '/?view=seller',
@@ -404,7 +460,8 @@ export function createAuthAndCustomerRoutes() {
     }
 
     const sver = await c.env.DB_CONTROL.prepare(
-      `SELECT id, store_id, username, email, name, password_hash, password_salt, is_suspended, is_active
+      `SELECT id, store_id, username, email, name, password_hash, password_salt, is_suspended, is_active,
+              COALESCE(must_change_password, 0) AS must_change_password, COALESCE(temp_password_claimed, 0) AS temp_password_claimed
        FROM seller_verifiers WHERE LOWER(email) = ? OR LOWER(username) = ?`
     )
       .bind(identifier, identifier)
@@ -418,6 +475,8 @@ export function createAuthAndCustomerRoutes() {
         password_salt: string;
         is_suspended: number;
         is_active: number;
+        must_change_password: number;
+        temp_password_claimed: number;
       }>();
 
     if (sver) {
@@ -426,6 +485,14 @@ export function createAuthAndCustomerRoutes() {
       }
       const ok = await verifyPassword(password, sver.password_hash, sver.password_salt);
       if (!ok) throw new AppError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
+      const mustChangePassword = Boolean(sver.must_change_password);
+      if (mustChangePassword && sver.temp_password_claimed) {
+        throw new AppError(
+          'This one-time temporary password has already been used. Finish setting your new password or ask Admin for a new one.',
+          403,
+          'TEMP_PASSWORD_ALREADY_USED'
+        );
+      }
       const sessionId = `vsess_${crypto.randomUUID()}`;
       const token = await signSessionToken(
         {
@@ -436,23 +503,30 @@ export function createAuthAndCustomerRoutes() {
           role: 'verifier',
           kind: 'verifier',
           storeId: sver.store_id,
+          ...(mustChangePassword ? { mustChangePassword: true } : {}),
           exp: Date.now() + 12 * 3600 * 1000,
         },
         await resolveSessionSecret(c.env)
       );
-      await c.env.DB_CONTROL.prepare(
-        `INSERT INTO portal_sessions (id, actor_id, actor_kind, token_hash, device_label, ip_address, expires_at)
-         VALUES (?, ?, 'verifier', ?, ?, ?, ?)`
-      )
-        .bind(
+      const verStmts: D1PreparedStatement[] = [
+        c.env.DB_CONTROL.prepare(
+          `INSERT INTO portal_sessions (id, actor_id, actor_kind, token_hash, device_label, ip_address, expires_at)
+           VALUES (?, ?, 'verifier', ?, ?, ?, ?)`
+        ).bind(
           sessionId,
           sver.id,
           await sha256Hex(token),
           ua,
           ip,
           new Date(Date.now() + 12 * 3600 * 1000).toISOString()
-        )
-        .run();
+        ),
+      ];
+      if (mustChangePassword) {
+        verStmts.push(
+          c.env.DB_CONTROL.prepare('UPDATE seller_verifiers SET temp_password_claimed = 1 WHERE id = ?').bind(sver.id)
+        );
+      }
+      await c.env.DB_CONTROL.batch(verStmts);
       c.header('Set-Cookie', cookieHeader('vkshop_session', token, 12 * 3600));
       return c.json(
         okEnvelope(
@@ -463,6 +537,7 @@ export function createAuthAndCustomerRoutes() {
               email: sver.email,
               role: 'verifier',
               storeId: sver.store_id,
+              mustChangePassword,
             },
             token,
             redirectTo: '/verifier/',
@@ -473,7 +548,8 @@ export function createAuthAndCustomerRoutes() {
     }
 
     const customer = await c.env.DB_CUSTOMERS.prepare(
-      `SELECT id, full_name, email, password_hash, password_salt, is_active, failed_login_count, locked_until
+      `SELECT id, full_name, email, password_hash, password_salt, is_active, failed_login_count, locked_until,
+              COALESCE(must_change_password, 0) AS must_change_password, COALESCE(temp_password_claimed, 0) AS temp_password_claimed
        FROM customers WHERE LOWER(email) = ? OR LOWER(IFNULL(username,'')) = ?`
     )
       .bind(identifier, identifier)
@@ -499,7 +575,8 @@ export function createAuthAndCustomerRoutes() {
   app.post('/auth/login', async (c) => {
     const body = loginSchema.parse(await c.req.json());
     const customer = await c.env.DB_CUSTOMERS.prepare(
-      `SELECT id, full_name, email, password_hash, password_salt, is_active, failed_login_count, locked_until
+      `SELECT id, full_name, email, password_hash, password_salt, is_active, failed_login_count, locked_until,
+              COALESCE(must_change_password, 0) AS must_change_password, COALESCE(temp_password_claimed, 0) AS temp_password_claimed
        FROM customers WHERE email = ?`
     )
       .bind(body.email)
@@ -518,32 +595,296 @@ export function createAuthAndCustomerRoutes() {
     return c.json(okEnvelope({ user: result.user, token: result.token }, c.get('requestId')));
   });
 
-  // Password Reset Request & Confirm
+  // Password Reset Request (All Roles -> Admin Issues One-Time Temp Password on WhatsApp)
   app.post('/auth/password-reset/request', async (c) => {
     const body = passwordResetRequestSchema.parse(await c.req.json());
-    const customer = await c.env.DB_CUSTOMERS.prepare('SELECT id FROM customers WHERE email = ?')
-      .bind(body.email)
-      .first<{ id: string }>();
-
-    let resetToken: string | undefined;
-    if (customer) {
-      resetToken = crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '').slice(0, 8);
-      const tokenHash = await sha256Hex(resetToken);
-      const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
-      await c.env.DB_CUSTOMERS.prepare(
-        `INSERT INTO account_verification_tokens (id, customer_id, token_type, token_hash, expires_at)
-         VALUES (?, ?, 'password_reset', ?, ?)`
-      )
-        .bind(`tok_${crypto.randomUUID()}`, customer.id, tokenHash, expiresAt)
-        .run();
+    const rawId = (body.identifier || body.email || '').trim().toLowerCase();
+    const submittedPhone = (body.phone || '').trim() || null;
+    if (!rawId) {
+      throw new AppError('Enter your registered email, username, or phone number.', 400, 'INVALID_REQUEST');
     }
 
-    // Never leak whether email exists; in non-production/test environments email provider isn't attached
+    let target: {
+      userId: string;
+      userRole: string;
+      actorKind: 'customer' | 'seller' | 'verifier' | 'staff';
+      userName: string;
+      email: string;
+      username: string | null;
+      phone: string | null;
+    } | null = null;
+
+    const staff = await c.env.DB_CONTROL.prepare(
+      `SELECT id, name, email, username, role_code, staff_type
+       FROM admin_users WHERE LOWER(email) = ? OR LOWER(IFNULL(username,'')) = ?`
+    )
+      .bind(rawId, rawId)
+      .first<{ id: string; name: string; email: string; username: string | null; role_code: string; staff_type?: string }>();
+    if (staff) {
+      target = {
+        userId: staff.id,
+        userRole: staff.staff_type === 'sub_admin' ? 'sub_admin' : staff.role_code,
+        actorKind: 'staff',
+        userName: staff.name,
+        email: staff.email,
+        username: staff.username,
+        phone: submittedPhone,
+      };
+    }
+
+    if (!target) {
+      const seller = await c.env.DB_CONTROL.prepare(
+        `SELECT id, owner_name, store_name, owner_email, owner_username, store_contact
+         FROM store_profiles WHERE LOWER(owner_email) = ? OR LOWER(owner_username) = ? OR store_contact = ?`
+      )
+        .bind(rawId, rawId, rawId)
+        .first<{ id: string; owner_name: string; store_name: string; owner_email: string; owner_username: string; store_contact: string }>();
+      if (seller) {
+        target = {
+          userId: seller.id,
+          userRole: 'seller',
+          actorKind: 'seller',
+          userName: `${seller.store_name} (${seller.owner_name})`,
+          email: seller.owner_email,
+          username: seller.owner_username,
+          phone: submittedPhone || seller.store_contact || null,
+        };
+      }
+    }
+
+    if (!target) {
+      const sver = await c.env.DB_CONTROL.prepare(
+        `SELECT id, name, email, username FROM seller_verifiers WHERE LOWER(email) = ? OR LOWER(username) = ?`
+      )
+        .bind(rawId, rawId)
+        .first<{ id: string; name: string; email: string; username: string }>();
+      if (sver) {
+        target = {
+          userId: sver.id,
+          userRole: 'verifier',
+          actorKind: 'verifier',
+          userName: sver.name,
+          email: sver.email,
+          username: sver.username,
+          phone: submittedPhone,
+        };
+      }
+    }
+
+    let resetToken: string | undefined;
+    if (!target) {
+      const cust = await c.env.DB_CUSTOMERS.prepare(
+        `SELECT id, full_name, email, username, phone FROM customers WHERE LOWER(email) = ? OR LOWER(IFNULL(username,'')) = ? OR phone = ?`
+      )
+        .bind(rawId, rawId, rawId)
+        .first<{ id: string; full_name: string; email: string; username: string | null; phone: string | null }>();
+      if (cust) {
+        let fallbackPhone = cust.phone;
+        if (!fallbackPhone) {
+          const addr = await c.env.DB_CUSTOMERS.prepare(
+            'SELECT phone, contact_number FROM customer_addresses WHERE customer_id = ? ORDER BY is_default DESC LIMIT 1'
+          )
+            .bind(cust.id)
+            .first<{ phone: string | null; contact_number: string | null }>();
+          fallbackPhone = addr?.contact_number || addr?.phone || null;
+        }
+        target = {
+          userId: cust.id,
+          userRole: 'customer',
+          actorKind: 'customer',
+          userName: cust.full_name,
+          email: cust.email,
+          username: cust.username,
+          phone: submittedPhone || fallbackPhone,
+        };
+
+        resetToken = crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+        const tokenHash = await sha256Hex(resetToken);
+        const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
+        await c.env.DB_CUSTOMERS.prepare(
+          `INSERT INTO account_verification_tokens (id, customer_id, token_type, token_hash, expires_at)
+           VALUES (?, ?, 'password_reset', ?, ?)`
+        )
+          .bind(`tok_${crypto.randomUUID()}`, cust.id, tokenHash, expiresAt)
+          .run();
+      }
+    }
+
+    if (target) {
+      const reqId = `prq_${crypto.randomUUID()}`;
+      await c.env.DB_CONTROL.batch([
+        c.env.DB_CONTROL.prepare(
+          `INSERT INTO password_reset_requests
+           (id, user_id, user_role, actor_kind, user_name, email, username, phone, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`
+        ).bind(reqId, target.userId, target.userRole, target.actorKind, target.userName, target.email, target.username, target.phone),
+        c.env.DB_CONTROL.prepare(
+          `INSERT INTO admin_notifications (id, title, message, notif_type, related_id)
+           VALUES (?, ?, ?, 'password_reset_request', ?)`
+        ).bind(
+          `notif_${crypto.randomUUID()}`,
+          `🔑 Password Reset (${target.userRole.toUpperCase()})`,
+          `${target.userName} (${target.email}) requested a temporary WhatsApp password.`,
+          reqId
+        ),
+      ]);
+      await publishRealtimeEvent(c.env, 'admin:all', 'PASSWORD_RESET_REQUESTED', {
+        id: reqId,
+        userName: target.userName,
+        email: target.email,
+        userRole: target.userRole,
+      });
+    }
+
+    // Never leak whether email/username exists
     return c.json(
       okEnvelope(
         {
-          message: 'If the account exists, a password reset link has been issued.',
+          message:
+            'If your account exists, your password reset request has been sent to Admin. You will receive a one-time temporary password on your registered WhatsApp number.',
           ...(c.env.CASHFREE_ENV === 'sandbox' && resetToken ? { sandboxResetToken: resetToken } : {}),
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  // Mandatory New Password Setup Right After One-Time Temporary Password Login (ALL Roles & Portals)
+  app.post('/auth/force-change-password', async (c) => {
+    const session = c.get('session');
+    if (!session) {
+      throw new AppError('Authentication required.', 401, 'UNAUTHORIZED');
+    }
+    const body = forceChangePasswordSchema.parse(await c.req.json());
+    const newPassword = body.newPassword;
+
+    let currentHash = '';
+    let currentSalt = '';
+    if (session.kind === 'staff') {
+      const row = await c.env.DB_CONTROL.prepare('SELECT password_hash, password_salt FROM admin_users WHERE id = ?')
+        .bind(session.sub)
+        .first<{ password_hash: string; password_salt: string }>();
+      if (!row) throw new AppError('Account not found.', 404, 'NOT_FOUND');
+      currentHash = row.password_hash;
+      currentSalt = row.password_salt;
+    } else if (session.kind === 'seller') {
+      const row = await c.env.DB_CONTROL.prepare('SELECT password_hash, password_salt FROM store_profiles WHERE id = ?')
+        .bind(session.sub)
+        .first<{ password_hash: string; password_salt: string }>();
+      if (!row) throw new AppError('Seller account not found.', 404, 'NOT_FOUND');
+      currentHash = row.password_hash;
+      currentSalt = row.password_salt;
+    } else if (session.kind === 'verifier') {
+      const row = await c.env.DB_CONTROL.prepare('SELECT password_hash, password_salt FROM seller_verifiers WHERE id = ?')
+        .bind(session.sub)
+        .first<{ password_hash: string; password_salt: string }>();
+      if (!row) throw new AppError('Verifier account not found.', 404, 'NOT_FOUND');
+      currentHash = row.password_hash;
+      currentSalt = row.password_salt;
+    } else {
+      const row = await c.env.DB_CUSTOMERS.prepare('SELECT password_hash, password_salt FROM customers WHERE id = ?')
+        .bind(session.sub)
+        .first<{ password_hash: string; password_salt: string }>();
+      if (!row) throw new AppError('Customer account not found.', 404, 'NOT_FOUND');
+      currentHash = row.password_hash;
+      currentSalt = row.password_salt;
+    }
+
+    if (await verifyPassword(newPassword, currentHash, currentSalt)) {
+      throw new AppError('Your new password must be different from your temporary password.', 400, 'SAME_AS_TEMP_PASSWORD');
+    }
+
+    const { hash, salt } = await hashPassword(newPassword);
+    const ip = c.req.header('CF-Connecting-IP') ?? null;
+    const ua = c.req.header('User-Agent') ?? 'Browser';
+    const maxAge = session.kind === 'customer' ? 24 * 3600 : 12 * 3600;
+    const newSid = `${session.kind[0]}sess_${crypto.randomUUID()}`;
+    const newToken = await signSessionToken(
+      {
+        sub: session.sub,
+        sid: newSid,
+        email: session.email,
+        name: session.name,
+        role: session.role,
+        kind: session.kind,
+        storeId: session.storeId ?? null,
+        permissions: session.permissions,
+        mustChangePassword: false,
+        exp: Date.now() + maxAge * 1000,
+      },
+      await resolveSessionSecret(c.env)
+    );
+    const tokenHash = await sha256Hex(newToken);
+    const expiresAt = new Date(Date.now() + maxAge * 1000).toISOString();
+
+    if (session.kind === 'customer') {
+      await c.env.DB_CUSTOMERS.batch([
+        c.env.DB_CUSTOMERS.prepare(
+          'UPDATE customers SET password_hash = ?, password_salt = ?, must_change_password = 0, temp_password_claimed = 0, temp_password_issued_at = NULL WHERE id = ?'
+        ).bind(hash, salt, session.sub),
+        c.env.DB_CUSTOMERS.prepare(
+          `UPDATE customer_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE customer_id = ?`
+        ).bind(session.sub),
+        c.env.DB_CUSTOMERS.prepare(
+          `INSERT INTO customer_sessions (id, customer_id, token_hash, ip_address, expires_at) VALUES (?, ?, ?, ?, ?)`
+        ).bind(newSid, session.sub, tokenHash, ip, expiresAt),
+      ]);
+    } else if (session.kind === 'staff') {
+      await c.env.DB_CONTROL.batch([
+        c.env.DB_CONTROL.prepare(
+          'UPDATE admin_users SET password_hash = ?, password_salt = ?, must_change_password = 0, temp_password_claimed = 0, temp_password_issued_at = NULL WHERE id = ?'
+        ).bind(hash, salt, session.sub),
+        c.env.DB_CONTROL.prepare(
+          `UPDATE admin_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE admin_user_id = ?`
+        ).bind(session.sub),
+        c.env.DB_CONTROL.prepare(
+          `INSERT INTO admin_sessions (id, admin_user_id, token_hash, device_label, ip_address, expires_at) VALUES (?, ?, ?, ?, ?, ?)`
+        ).bind(newSid, session.sub, tokenHash, ua, ip, expiresAt),
+      ]);
+    } else {
+      const table = session.kind === 'seller' ? 'store_profiles' : 'seller_verifiers';
+      await c.env.DB_CONTROL.batch([
+        c.env.DB_CONTROL.prepare(
+          `UPDATE ${table} SET password_hash = ?, password_salt = ?, must_change_password = 0, temp_password_claimed = 0, temp_password_issued_at = NULL WHERE id = ?`
+        ).bind(hash, salt, session.sub),
+        c.env.DB_CONTROL.prepare(
+          `UPDATE portal_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE actor_id = ?`
+        ).bind(session.sub),
+        c.env.DB_CONTROL.prepare(
+          `INSERT INTO portal_sessions (id, actor_id, actor_kind, token_hash, device_label, ip_address, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).bind(newSid, session.sub, session.kind, tokenHash, ua, ip, expiresAt),
+      ]);
+    }
+
+    await c.env.DB_CONTROL.batch([
+      c.env.DB_CONTROL.prepare(
+        `UPDATE password_reset_requests
+         SET status = 'COMPLETED', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE user_id = ? AND status IN ('PENDING', 'TEMP_SENT')`
+      ).bind(session.sub),
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json, ip_address)
+         VALUES (?, ?, ?, 'FORCE_PASSWORD_CHANGED', ?, ?, '{}', ?)`
+      ).bind(`aud_${crypto.randomUUID()}`, session.sub, session.role, session.kind, session.sub, ip),
+    ]);
+
+    const redirectTo =
+      session.role === 'seller'
+        ? '/?view=seller'
+        : session.role === 'verifier' || session.role === 'payment_verifier'
+          ? '/verifier/'
+          : session.kind === 'staff'
+            ? '/admin/'
+            : '/';
+
+    c.header('Set-Cookie', cookieHeader('vkshop_session', newToken, maxAge));
+    return c.json(
+      okEnvelope(
+        {
+          passwordUpdated: true,
+          user: { ...session, sid: newSid, mustChangePassword: false },
+          token: newToken,
+          redirectTo,
         },
         c.get('requestId')
       )

@@ -1,5 +1,12 @@
 import { hashPassword, hasPermission } from '@vkshop/auth';
-import { AppError, calculateCommissionDuePaise, formatINR, lockInCommissionRateChange, okEnvelope } from '@vkshop/shared';
+import {
+  AppError,
+  buildWhatsAppDeepLink,
+  calculateCommissionDuePaise,
+  formatINR,
+  lockInCommissionRateChange,
+  okEnvelope,
+} from '@vkshop/shared';
 import { Hono } from 'hono';
 import { scheduleCatalogSync, syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
@@ -13,6 +20,17 @@ import {
 import { broadcastDeletesToPeers, type DeleteTombstone } from '../../infra-service/src/cluster-mesh.ts';
 import { createStorageRouter } from '../../storage-service/src/index.ts';
 import { buildSellerAgreementHtml, buildSellerAgreementPdf } from './seller-agreement.ts';
+
+function generateReadableTempPassword(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  const rnd = new Uint8Array(8);
+  crypto.getRandomValues(rnd);
+  let raw = '';
+  for (let i = 0; i < rnd.length; i += 1) {
+    raw += chars[rnd[i] % chars.length];
+  }
+  return `VK-${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+}
 
 const DEFAULT_REWARD_SETTINGS = {
   enableRewards: true,
@@ -125,6 +143,7 @@ export function createAdminRoutes() {
       notifCountRow,
       waPendingRow,
       recentOrdersRes,
+      pwdResetRes,
     ] = await Promise.all([
       c.env.DB_CONTROL.prepare('SELECT * FROM store_profiles ORDER BY created_at DESC').all(),
       c.env.DB_CATALOG.prepare('SELECT * FROM brands ORDER BY name ASC').all(),
@@ -153,6 +172,10 @@ export function createAdminRoutes() {
       c.env.DB_CONTROL.prepare('SELECT COUNT(*) AS cnt FROM admin_notifications WHERE is_read = 0').first<{ cnt: number }>(),
       c.env.DB_CONTROL.prepare("SELECT COUNT(*) AS cnt FROM whatsapp_messages WHERE status = 'PENDING'").first<{ cnt: number }>(),
       c.env.DB_ORDERS.prepare("SELECT total_paise, created_at, order_status FROM orders WHERE order_status != 'CANCELLED' ORDER BY created_at DESC LIMIT 200").all(),
+      c.env.DB_CONTROL.prepare(
+        `SELECT * FROM password_reset_requests
+         ORDER BY CASE status WHEN 'PENDING' THEN 0 WHEN 'TEMP_SENT' THEN 1 ELSE 2 END, created_at DESC LIMIT 60`
+      ).all().catch(() => ({ results: [] })),
     ]);
 
     const stores = (sellersRes.results ?? []).map((s) => ({
@@ -201,6 +224,7 @@ export function createAdminRoutes() {
           unreadNotifications: notifCountRow?.cnt ?? 0,
           pendingWhatsappCount: waPendingRow?.cnt ?? 0,
           recentOrdersSample: recentOrdersRes.results ?? [],
+          passwordResetRequests: pwdResetRes.results ?? [],
         },
         c.get('requestId')
       )
@@ -1276,6 +1300,152 @@ export function createAdminRoutes() {
     const body = (await c.req.json().catch(() => ({}))) as { storeId?: string };
     const res = await dispatchWeeklySellerSalesWhatsApp(c.env, body.storeId || null);
     return c.json(okEnvelope(res, c.get('requestId')));
+  });
+
+  // Admin: List All Password Reset Requests (Customer, Seller, Verifier, Admin / Sub-Admin)
+  app.get('/admin/password-resets', async (c) => {
+    requireAdminPerm(c.get('session'), 'whatsapp:*');
+    const rows = await c.env.DB_CONTROL.prepare(
+      `SELECT * FROM password_reset_requests
+       ORDER BY CASE status WHEN 'PENDING' THEN 0 WHEN 'TEMP_SENT' THEN 1 ELSE 2 END, created_at DESC LIMIT 80`
+    ).all();
+    return c.json(okEnvelope({ requests: rows.results ?? [] }, c.get('requestId')));
+  });
+
+  // Admin: Issue One-Time Temporary Password & Dispatch via WhatsApp
+  app.post('/admin/password-resets/:id/send-temp-password', async (c) => {
+    const actor = requireAdminPerm(c.get('session'), 'whatsapp:*');
+    const reqId = c.req.param('id');
+    const body = (await c.req.json().catch(() => ({}))) as { customPhone?: string };
+
+    const resetReq = await c.env.DB_CONTROL.prepare('SELECT * FROM password_reset_requests WHERE id = ?')
+      .bind(reqId)
+      .first<{
+        id: string;
+        user_id: string;
+        user_role: string;
+        actor_kind: 'customer' | 'seller' | 'verifier' | 'staff';
+        user_name: string;
+        email: string;
+        username: string | null;
+        phone: string | null;
+        status: string;
+      }>();
+    if (!resetReq) {
+      throw new AppError('Password reset request not found.', 404, 'RESET_REQUEST_NOT_FOUND');
+    }
+
+    const phoneToUse = (body.customPhone || resetReq.phone || '').trim();
+    if (!phoneToUse) {
+      throw new AppError('Enter a WhatsApp mobile number for this user before sending the temporary password.', 400, 'WHATSAPP_PHONE_REQUIRED');
+    }
+
+    const tempPassword = generateReadableTempPassword();
+    const { hash, salt } = await hashPassword(tempPassword);
+
+    if (resetReq.actor_kind === 'customer') {
+      await c.env.DB_CUSTOMERS.batch([
+        c.env.DB_CUSTOMERS.prepare(
+          `UPDATE customers SET password_hash = ?, password_salt = ?, failed_login_count = 0, locked_until = NULL,
+           must_change_password = 1, temp_password_claimed = 0, temp_password_issued_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           WHERE id = ?`
+        ).bind(hash, salt, resetReq.user_id),
+        c.env.DB_CUSTOMERS.prepare(
+          `UPDATE customer_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE customer_id = ?`
+        ).bind(resetReq.user_id),
+      ]);
+    } else if (resetReq.actor_kind === 'staff') {
+      await c.env.DB_CONTROL.batch([
+        c.env.DB_CONTROL.prepare(
+          `UPDATE admin_users SET password_hash = ?, password_salt = ?, failed_login_count = 0, locked_until = NULL,
+           must_change_password = 1, temp_password_claimed = 0, temp_password_issued_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           WHERE id = ?`
+        ).bind(hash, salt, resetReq.user_id),
+        c.env.DB_CONTROL.prepare(
+          `UPDATE admin_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE admin_user_id = ?`
+        ).bind(resetReq.user_id),
+      ]);
+    } else {
+      const table = resetReq.actor_kind === 'seller' ? 'store_profiles' : 'seller_verifiers';
+      await c.env.DB_CONTROL.batch([
+        c.env.DB_CONTROL.prepare(
+          `UPDATE ${table} SET password_hash = ?, password_salt = ?,
+           must_change_password = 1, temp_password_claimed = 0, temp_password_issued_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           WHERE id = ?`
+        ).bind(hash, salt, resetReq.user_id),
+        c.env.DB_CONTROL.prepare(
+          `UPDATE portal_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE actor_id = ?`
+        ).bind(resetReq.user_id),
+      ]);
+    }
+
+    await c.env.DB_CONTROL.batch([
+      c.env.DB_CONTROL.prepare(
+        `UPDATE password_reset_requests
+         SET status = 'TEMP_SENT', phone = ?, issued_by_admin_id = ?, issued_by_admin_name = ?,
+             issued_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?`
+      ).bind(phoneToUse, actor.sub, actor.name, reqId),
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
+         VALUES (?, ?, ?, 'TEMP_PASSWORD_ISSUED', ?, ?, ?)`
+      ).bind(
+        `aud_${crypto.randomUUID()}`,
+        actor.sub,
+        actor.role,
+        resetReq.actor_kind,
+        resetReq.user_id,
+        JSON.stringify({ email: resetReq.email, role: resetReq.user_role, phone: phoneToUse })
+      ),
+    ]);
+
+    const portalHint =
+      resetReq.actor_kind === 'staff'
+        ? '/admin/'
+        : resetReq.actor_kind === 'verifier'
+          ? '/verifier/'
+          : resetReq.actor_kind === 'seller'
+            ? '/?view=seller'
+            : '/';
+
+    const messageText = `VKSHOP Password Recovery (${resetReq.user_role.toUpperCase()})\nHello ${resetReq.user_name},\n\nYour ONE-TIME temporary password is:\n${tempPassword}\n\nAccount: ${resetReq.email}\nPortal: ${portalHint}\n\nNote: This temporary password works for ONE login only. Right after signing in, you must set a new password to unlock your account.`;
+
+    const waRes = await enqueueLiveWhatsAppActivity(c.env, {
+      eventType: 'PASSWORD_RESET_TEMP',
+      orderId: reqId,
+      orderNumber: `PWD-${resetReq.user_role.toUpperCase()}`,
+      customerId: resetReq.actor_kind === 'customer' ? resetReq.user_id : null,
+      sellerId: resetReq.actor_kind === 'seller' ? resetReq.user_id : null,
+      customerName: resetReq.user_name,
+      customerPhone: phoneToUse,
+      messageText,
+      metadata: { reqId, userRole: resetReq.user_role, email: resetReq.email },
+    });
+
+    const deepLink = waRes.deepLink || buildWhatsAppDeepLink(phoneToUse, messageText);
+    return c.json(
+      okEnvelope(
+        {
+          reqId,
+          tempPassword,
+          deepLink,
+          phone: phoneToUse,
+          whatsappStatus: waRes.status || 'PENDING',
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  app.post('/admin/password-resets/:id/cancel', async (c) => {
+    requireAdminPerm(c.get('session'), 'whatsapp:*');
+    const reqId = c.req.param('id');
+    await c.env.DB_CONTROL.prepare(
+      `UPDATE password_reset_requests SET status = 'CANCELLED', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
+    )
+      .bind(reqId)
+      .run();
+    return c.json(okEnvelope({ cancelled: true, reqId }, c.get('requestId')));
   });
 
   return app;

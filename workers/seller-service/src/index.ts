@@ -1,7 +1,7 @@
 import { hashPassword, sha256Hex, signSessionToken } from '@vkshop/auth';
 import { AppError, calculateCommissionDuePaise, formatINR, okEnvelope } from '@vkshop/shared';
 import { Hono } from 'hono';
-import { loadCatalogSnapshot, syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
+import { invalidateCatalogSnapshotCache, loadCatalogSnapshot, syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
 import { enqueueLiveWhatsAppActivity } from '../../notification-service/src/whatsapp.ts';
@@ -69,6 +69,7 @@ export function createSellerRoutes() {
     let photoKey = '';
     let signatureKey = '';
     let qrCodeKey: string | null = null;
+    let logoKey: string | null = null;
     const storeId = `str_${crypto.randomUUID()}`;
 
     if (contentType.includes('multipart/form-data')) {
@@ -90,6 +91,7 @@ export function createSellerRoutes() {
       const fPhoto = form.get('photo');
       const fSign = form.get('signature');
       const fQr = form.get('qr_code');
+      const fLogo = form.get('store_logo');
 
       if (!(fFront instanceof File) || !(fBack instanceof File) || !(fPhoto instanceof File) || !(fSign instanceof File)) {
         throw new AppError('Aadhaar Front, Aadhaar Back, Photo, and Signature uploads are required.', 400, 'MISSING_KYC_DOCS');
@@ -101,6 +103,9 @@ export function createSellerRoutes() {
       signatureKey = await uploadKycAsset(c.env, fSign, storeId, storeId, 'Seller Signature');
       if (fQr instanceof File && fQr.size > 0) {
         qrCodeKey = await uploadKycAsset(c.env, fQr, storeId, storeId, 'Payment QR');
+      }
+      if (fLogo instanceof File && fLogo.size > 0) {
+        logoKey = await uploadKycAsset(c.env, fLogo, storeId, storeId, 'Store Picture');
       }
     } else {
       const body = (await c.req.json()) as Record<string, unknown>;
@@ -119,6 +124,7 @@ export function createSellerRoutes() {
       photoKey = String(body.photoKey || '').trim();
       signatureKey = String(body.signatureKey || '').trim();
       qrCodeKey = body.qrCodeKey ? String(body.qrCodeKey).trim() : null;
+      logoKey = body.logoKey ? String(body.logoKey).trim() : null;
     }
 
     if (!ownerUsername || !ownerEmail || password.length < 6 || !storeContact || !upiId || !aadhaarNumber || !agreed) {
@@ -144,9 +150,9 @@ export function createSellerRoutes() {
       c.env.DB_CONTROL.prepare(
         `INSERT INTO store_profiles (
           id, owner_email, owner_username, owner_name, password_hash, password_salt, store_name,
-          aadhaar_number, aadhaar_front_key, aadhaar_back_key, photo_key, signature_key, agreed_to_terms,
+          logo_key, aadhaar_number, aadhaar_front_key, aadhaar_back_key, photo_key, signature_key, agreed_to_terms,
           store_address, store_contact, upi_id, qr_code_key, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'Pending')`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'Pending')`
       ).bind(
         storeId,
         ownerEmail,
@@ -155,6 +161,7 @@ export function createSellerRoutes() {
         hash,
         salt,
         storeName,
+        logoKey,
         aadhaarNumber,
         aadhaarFrontKey || 'kyc/pending-front',
         aadhaarBackKey || 'kyc/pending-back',
@@ -475,7 +482,7 @@ export function createSellerRoutes() {
     );
   });
 
-  // Update Seller Store Settings
+  // Update Seller Store Settings (including custom Store Logo or resetting to default VKSHOP logo)
   app.put('/seller/store', async (c) => {
     const { store } = await requireApprovedSeller(c);
     const body = (await c.req.json()) as {
@@ -484,32 +491,41 @@ export function createSellerRoutes() {
       storeAddress?: string;
       storeContact?: string;
       upiId?: string;
-      logoKey?: string;
+      logoKey?: string | null;
+      clearLogo?: boolean;
       bannerKey?: string;
     };
-    await c.env.DB_CONTROL.prepare(
+    const nextLogoSql = body.clearLogo ? 'NULL' : 'COALESCE(?, logo_key)';
+    const stmt = c.env.DB_CONTROL.prepare(
       `UPDATE store_profiles SET
         store_name = COALESCE(?, store_name),
         description = COALESCE(?, description),
         store_address = COALESCE(?, store_address),
         store_contact = COALESCE(?, store_contact),
         upi_id = COALESCE(?, upi_id),
-        logo_key = COALESCE(?, logo_key),
+        logo_key = ${nextLogoSql},
         banner_key = COALESCE(?, banner_key),
         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
        WHERE id = ?`
-    )
-      .bind(
-        body.storeName?.trim() || null,
-        body.description ?? null,
-        body.storeAddress ?? null,
-        body.storeContact ?? null,
-        body.upiId ?? null,
-        body.logoKey ?? null,
-        body.bannerKey ?? null,
-        store.id
-      )
-      .run();
+    );
+    const params: unknown[] = [
+      body.storeName?.trim() || null,
+      body.description ?? null,
+      body.storeAddress ?? null,
+      body.storeContact ?? null,
+      body.upiId ?? null,
+    ];
+    if (!body.clearLogo) {
+      params.push(body.logoKey ?? null);
+    }
+    params.push(body.bannerKey ?? null, store.id);
+    await stmt.bind(...params).run();
+
+    invalidateCatalogSnapshotCache(c.env);
+    await Promise.all([
+      syncCatalogToR2Snapshot(c.env),
+      publishRealtimeEvent(c.env, 'public', 'STORES_UPDATED', { storeId: store.id }),
+    ]);
     return c.json(okEnvelope({ updated: true }, c.get('requestId')));
   });
 

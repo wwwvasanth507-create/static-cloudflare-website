@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
 import {
   ErrorPanel,
+  ForcePasswordChangePage,
   GlobalLoadingIndicator,
   LoadingPanel,
   StatusBadge,
@@ -54,7 +55,14 @@ function parseAddress(raw?: string): Record<string, string> {
 }
 
 export function App() {
-  const [user, setUser] = useState<{ sub: string; name: string; email: string; role: string; storeId?: string | null } | null>(null);
+  const [user, setUser] = useState<{
+    sub: string;
+    name: string;
+    email: string;
+    role: string;
+    storeId?: string | null;
+    mustChangePassword?: boolean;
+  } | null>(null);
   const [superAdminExists, setSuperAdminExists] = useState(true);
   const [token, setToken] = useState<string | null>(() => getSessionToken());
   const [mode, setMode] = useState<'admin_verifier' | 'seller_verifier'>('admin_verifier');
@@ -115,7 +123,37 @@ export function App() {
 
   useEffect(() => {
     void loadAuth();
-  }, []);
+    try {
+      window.history.replaceState({ vkVerifierStatus: statusFilter }, '', window.location.href);
+    } catch {
+      // ignore
+    }
+    const onPop = (ev: PopStateEvent) => {
+      const st = ev.state as { vkVerifierStatus?: string; vkVerifierOrderId?: string } | null;
+      if (st?.vkVerifierOrderId) {
+        const found = items.find((x) => x.order_id === st.vkVerifierOrderId);
+        setSelected(found || null);
+      } else {
+        setSelected(null);
+      }
+      if (st?.vkVerifierStatus) {
+        setStatusFilter(st.vkVerifierStatus);
+      }
+    };
+    const onHwBack = (ev: Event) => {
+      if (selected) {
+        ev.preventDefault();
+        if (window.history.length > 1) window.history.back();
+        else setSelected(null);
+      }
+    };
+    window.addEventListener('popstate', onPop);
+    window.addEventListener('vk-hardware-back', onHwBack);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('vk-hardware-back', onHwBack);
+    };
+  }, [selected, statusFilter, items]);
 
   useEffect(() => {
     if (!user || !['payment_verifier', 'verifier', 'super_admin', 'admin'].includes(user.role)) return;
@@ -137,6 +175,24 @@ export function App() {
   }, [user, statusFilter, searchQ, token]);
 
   if (loading) return <div style={{ minHeight: '100vh', background: '#020617' }} />;
+
+  if (user?.mustChangePassword) {
+    return (
+      <ForcePasswordChangePage
+        userEmail={user.email}
+        userName={user.name}
+        userRole={user.role}
+        onPasswordUpdated={async () => {
+          await loadAuth();
+        }}
+        onLogout={async () => {
+          await api('/api/v1/auth/logout', { method: 'POST' });
+          clearSessionToken();
+          setUser(null);
+        }}
+      />
+    );
+  }
 
   if (!user || !['payment_verifier', 'verifier', 'super_admin', 'admin'].includes(user.role)) {
     return (
@@ -250,8 +306,22 @@ export function App() {
               </small>
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <a href="/" style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #334155', background: '#111827', color: '#7dd3fc', textDecoration: 'none', fontWeight: 600 }}>Storefront</a>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              type="button"
+              onClick={() => {
+                if (selected) {
+                  if (window.history.length > 1) window.history.back();
+                  else setSelected(null);
+                } else {
+                  window.location.href = '/';
+                }
+              }}
+              style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #334155', background: '#1e293b', color: '#e2e8f0', cursor: 'pointer', fontWeight: 700 }}
+            >
+              {selected ? '← Back to Queue' : '← Storefront'}
+            </button>
+            <a href="/" style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #334155', background: '#111827', color: '#7dd3fc', textDecoration: 'none', fontWeight: 600 }}>Shop</a>
             {['admin', 'super_admin'].includes(user.role) && (
               <a href="/admin/" style={{ padding: '8px 14px', borderRadius: 10, border: '1px solid #334155', background: '#111827', color: '#fcd34d', textDecoration: 'none', fontWeight: 600 }}>Admin Panel</a>
             )}
@@ -302,7 +372,15 @@ export function App() {
           {filterTabs.map((st) => (
             <button
               key={st}
-              onClick={() => setStatusFilter(st)}
+              onClick={() => {
+                setStatusFilter(st);
+                setSelected(null);
+                try {
+                  window.history.pushState({ vkVerifierStatus: st }, '', `/verifier/?status=${encodeURIComponent(st)}`);
+                } catch {
+                  // ignore
+                }
+              }}
               style={{
                 padding: '8px 13px',
                 borderRadius: 10,
@@ -334,7 +412,18 @@ export function App() {
                 return (
                   <div
                     key={`${row.id}-${row.order_id}`}
-                    onClick={() => setSelected(row)}
+                    onClick={() => {
+                      setSelected(row);
+                      try {
+                        window.history.pushState(
+                          { vkVerifierStatus: statusFilter, vkVerifierOrderId: row.order_id },
+                          '',
+                          `/verifier/?order=${encodeURIComponent(row.order_id)}`
+                        );
+                      } catch {
+                        // ignore
+                      }
+                    }}
                     style={{
                       padding: 12,
                       borderBottom: '1px solid #1e293b',
