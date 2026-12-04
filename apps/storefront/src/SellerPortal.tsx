@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge, beginGlobalLoading, getSessionToken, vkApiFetch, vkRawFetch } from '@vkshop/ui';
+import { ErrorPanel, LoadingPanel, StatusBadge, beginGlobalLoading, getSessionToken, resolveWsUrl, vkApiFetch, vkRawFetch } from '@vkshop/ui';
 
 type SellerTab =
   | 'overview'
@@ -159,8 +159,7 @@ export function SellerPortal({
     let ws: WebSocket | null = null;
     const token = getSessionToken();
     if (token) {
-      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/ws/realtime?token=${encodeURIComponent(token)}`);
+      ws = new WebSocket(resolveWsUrl(`/ws/realtime?token=${encodeURIComponent(token)}`));
       ws.onmessage = () => void loadDashboard(true);
     }
     return () => {

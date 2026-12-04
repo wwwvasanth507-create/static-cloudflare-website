@@ -306,5 +306,47 @@ describe('Multi-Worker Multi-Account Cluster — Auto-Announce, Free-Limit Failo
       .bind(peerCustAuth.user.id)
       .first<{ full_name: string }>();
     expect(h2After?.full_name).toBe('Newer Peer Name');
+
+    // 8. Mirror R2 binary file from h1 -> h2 via /cluster/media-upload & verify /cluster/apply-deletes removes deleted records + R2 file
+    const h2UploadHdrs = await signInternalHeaders({
+      secret: h2Secret,
+      method: 'POST',
+      path: '/api/v1/cluster/media-upload',
+      bodyText: '',
+    });
+    const mirrorForm = new FormData();
+    mirrorForm.set('objectKey', uploaded.objectKey);
+    mirrorForm.set('mimeType', 'image/png');
+    mirrorForm.set('file', new File([pngBytes], 'cluster-asset.png', { type: 'image/png' }));
+    const mirrorRes = await h2.request('/api/v1/cluster/media-upload', {
+      method: 'POST',
+      headers: h2UploadHdrs,
+      body: mirrorForm,
+    });
+    expect(mirrorRes.status).toBe(201);
+    expect((h2.env.R2_PRIMARY as unknown as MemoryR2Bucket).store.has(uploaded.objectKey)).toBe(true);
+
+    // Tombstone delete propagates removal to Peer DB & Peer R2!
+    const delBody = JSON.stringify({
+      deletes: [{ domain: 'catalog', table: 'brands', column: 'name', value: 'MultiCloud Audio' }],
+      r2Keys: [uploaded.objectKey],
+    });
+    const delRes = await h2.request('/api/v1/cluster/apply-deletes', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(await signInternalHeaders({
+          secret: h2Secret,
+          method: 'POST',
+          path: '/api/v1/cluster/apply-deletes',
+          bodyText: delBody,
+        })),
+      },
+      body: delBody,
+    });
+    expect(delRes.status).toBe(200);
+    const deletedBrand = await h2.env.DB_CATALOG.prepare("SELECT id FROM brands WHERE name = 'MultiCloud Audio'").first();
+    expect(deletedBrand).toBeNull();
+    expect((h2.env.R2_PRIMARY as unknown as MemoryR2Bucket).store.has(uploaded.objectKey)).toBe(false);
   });
 });

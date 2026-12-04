@@ -5,7 +5,7 @@ import { accountRegisterSchema, bucketRegisterSchema, storageReserveSchema } fro
 import { Hono } from 'hono';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { assertR2UploadAllowed, recordMetric } from '../../gateway/src/free-tier-guard.ts';
-import { resolveClusterSecret } from '../../infra-service/src/cluster-mesh.ts';
+import { replicateR2ObjectToPeers, resolveClusterSecret } from '../../infra-service/src/cluster-mesh.ts';
 
 export function buildCredentialResolver(env: VkshopEnv): (ref: string) => S3Credentials | null {
   let accessMap: Record<string, string> = {};
@@ -118,6 +118,18 @@ export function createStorageRoutes() {
     });
     recordMetric(c.env, 'r2ClassA', 1);
 
+    // Mirror uploaded binary immediately to Peer Workers' R2 buckets in waitUntil (0ms user latency)
+    const mirrorTask = replicateR2ObjectToPeers(c.env, {
+      objectKey: uploaded.objectKey,
+      mimeType: file.type,
+      bytes,
+    }).catch(() => {});
+    try {
+      c.executionCtx.waitUntil(mirrorTask);
+    } catch {
+      // test runtime without executionCtx
+    }
+
     return c.json(
       okEnvelope(
         {
@@ -228,7 +240,8 @@ export function createStorageRoutes() {
       }
     }
 
-    if (c.env.R2_PRIMARY && (obj.priority === 1 || obj.bucket_id === 'bkt-primary')) {
+    // Always check local R2_PRIMARY first because live & batch sync mirror media across all Workers
+    if (c.env.R2_PRIMARY) {
       const r2Obj = await c.env.R2_PRIMARY.get(obj.object_key);
       recordMetric(c.env, 'r2ClassB', 1);
       if (r2Obj) {
@@ -252,24 +265,28 @@ export function createStorageRoutes() {
       }
     }
 
-    // Cross-Worker R2 Media Bridge: if another Worker node holds this R2 bucket, stream directly via signed Peer call!
-    const peerNode = await c.env.DB_CONTROL.prepare(
-      `SELECT worker_endpoint FROM service_registry
+    // Cross-Worker R2 Media Bridge: stream from any healthy Peer Worker & self-heal into local R2!
+    const selfName = typeof c.env.NODE_SERVICE_NAME === 'string' ? c.env.NODE_SERVICE_NAME.trim() : '';
+    const peerNodes = await c.env.DB_CONTROL.prepare(
+      `SELECT service_name, worker_endpoint FROM service_registry
        WHERE resource_type = 'worker' AND is_enabled = 1 AND health_status != 'offline'
-         AND worker_endpoint IS NOT NULL AND (r2_bucket_id = ? OR account_uuid = ?)
-       ORDER BY priority ASC LIMIT 1`
+         AND worker_endpoint IS NOT NULL
+       ORDER BY CASE WHEN r2_bucket_id = ? THEN 0 ELSE 1 END, priority ASC`
     )
-      .bind(obj.bucket_id, obj.account_uuid)
-      .first<{ worker_endpoint: string | null }>()
-      .catch(() => null);
-    if (peerNode?.worker_endpoint && !peerNode.worker_endpoint.startsWith('http://local-')) {
-      const secret = await resolveClusterSecret(c.env);
-      if (secret) {
+      .bind(obj.bucket_id)
+      .all<{ service_name: string; worker_endpoint: string }>()
+      .catch(() => ({ results: [] }));
+    const secret = await resolveClusterSecret(c.env);
+    if (secret) {
+      for (const p of peerNodes.results ?? []) {
+        if (!p.worker_endpoint || p.worker_endpoint.startsWith('http://local-')) continue;
+        if (selfName && p.service_name === selfName) continue;
         const peerPath = `/api/v1/cluster/media/${encodeURIComponent(obj.id)}`;
         const headers = await signInternalHeaders({ secret, method: 'GET', path: peerPath });
-        const peerRes = await fetch(`${peerNode.worker_endpoint.replace(/\/+$/, '')}${peerPath}`, { headers }).catch(() => null);
+        const peerRes = await fetch(`${p.worker_endpoint.replace(/\/+$/, '')}${peerPath}`, { headers }).catch(() => null);
         if (peerRes && peerRes.ok) {
-          const out = new Response(peerRes.body, {
+          const buf = await peerRes.arrayBuffer();
+          const out = new Response(buf, {
             status: 200,
             headers: {
               'Content-Type': obj.mime_type,
@@ -277,6 +294,14 @@ export function createStorageRoutes() {
               'X-Content-Type-Options': 'nosniff',
             },
           });
+          if (c.env.R2_PRIMARY) {
+            const heal = c.env.R2_PRIMARY.put(obj.object_key, buf, { httpMetadata: { contentType: obj.mime_type } }).catch(() => {});
+            try {
+              c.executionCtx.waitUntil(heal);
+            } catch {
+              // ignore
+            }
+          }
           if (!isPrivateMedia && edgeCache) {
             try {
               c.executionCtx.waitUntil(edgeCache.put(cacheReq, out.clone()).catch(() => {}));

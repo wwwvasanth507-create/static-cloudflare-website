@@ -287,7 +287,9 @@ export function createGatewayApp() {
     ];
     const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(c.req.method);
     if (isMutation && !c.req.path.startsWith('/api/v1/cluster/') && c.res.status < 400) {
-      bgList.push(replicateDomainMutationsInBackground({ ...c.env, DB_CONTROL: rawControl }, c.req.path).catch(() => {}));
+      bgList.push(
+        replicateDomainMutationsInBackground({ ...c.env, DB_CONTROL: rawControl }, c.req.method, c.req.path).catch(() => {})
+      );
     }
     const bgTasks = Promise.all(bgList);
     try {

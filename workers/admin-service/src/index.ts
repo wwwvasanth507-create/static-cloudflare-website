@@ -10,6 +10,7 @@ import {
   getWhatsAppActivityConfig,
   invalidateWhatsAppConfigCache,
 } from '../../notification-service/src/whatsapp.ts';
+import { broadcastDeletesToPeers, type DeleteTombstone } from '../../infra-service/src/cluster-mesh.ts';
 import { createStorageRouter } from '../../storage-service/src/index.ts';
 import { buildSellerAgreementHtml, buildSellerAgreementPdf } from './seller-agreement.ts';
 
@@ -554,8 +555,23 @@ export function createAdminRoutes() {
       c.env.DB_CONTROL.batch(ctrlStmts),
     ]);
 
+    const peerDeleteTombstones: DeleteTombstone[] = [
+      { domain: 'control', table: 'store_profiles', column: 'id', value: storeId },
+      { domain: 'control', table: 'whatsapp_messages', column: 'seller_id', value: storeId },
+      { domain: 'control', table: 'complaints', column: 'seller_id', value: storeId },
+      { domain: 'control', table: 'seller_notices', column: 'seller_id', value: storeId },
+      { domain: 'control', table: 'seller_feedbacks', column: 'store_id', value: storeId },
+      { domain: 'control', table: 'commission_reports', column: 'store_id', value: storeId },
+      { domain: 'control', table: 'commission_payments', column: 'store_id', value: storeId },
+      { domain: 'control', table: 'seller_verifiers', column: 'store_id', value: storeId },
+      { domain: 'catalog', table: 'products', column: 'seller_id', value: storeId },
+      ...orderIds.map((oid) => ({ domain: 'orders' as const, table: 'orders', column: 'id', value: oid })),
+      ...orderIds.map((oid) => ({ domain: 'inventory' as const, table: 'stock_reservations', column: 'order_id', value: oid })),
+    ];
+
     await Promise.all([
       syncCatalogToR2Snapshot(c.env),
+      broadcastDeletesToPeers(c.env, peerDeleteTombstones, Array.from(r2ObjectKeys)).catch(() => {}),
       publishRealtimeEvent(c.env, 'public', 'STORE_DELETED', { storeId, deletedProducts: productIds.length }),
       publishRealtimeEvent(c.env, 'admin:all', 'STORE_DELETED', { storeId, storeName: store.store_name }),
     ]);

@@ -342,6 +342,12 @@ if (hubUrl) {
         console.log(`  ${repRes?.ok ? '✓' : '!'} [${domain}] Hub -> ${peer.node.workerName}: HTTP ${repRes?.status ?? 'ERR'}`);
       }
     }
+    const r2SyncHdr = await signClusterReq(sharedSecret, 'POST', '/api/v1/cluster/sync-r2', '');
+    const r2SyncRes = await fetchWithRetry(`${hubUrl}/api/v1/cluster/sync-r2`, {
+      method: 'POST',
+      headers: r2SyncHdr,
+    }).catch(() => null);
+    console.log(`  ${r2SyncRes?.ok ? '✓' : '!'} [R2 Media Mirror] Hub <-> Peers: HTTP ${r2SyncRes?.status ?? 'ERR'}`);
   }
 }
 

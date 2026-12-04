@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, GlobalLoadingIndicator, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, getSessionToken, useTheme, vkApiFetch } from '@vkshop/ui';
+import { ErrorPanel, GlobalLoadingIndicator, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, getSessionToken, resolveWsUrl, useTheme, vkApiFetch } from '@vkshop/ui';
 import { VkshopAdminTabs, type VkshopAdminSummary } from './VkshopAdminTabs.tsx';
 import { MultiCloudInfraTab, type InfraOverview } from './MultiCloudInfraTab.tsx';
 
@@ -172,8 +172,7 @@ export function App() {
       if (!document.hidden) void loadDashboardData(true);
     }, 15000);
     const token = getSessionToken();
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws/realtime${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+    const wsUrl = resolveWsUrl(`/ws/realtime${token ? `?token=${encodeURIComponent(token)}` : ''}`);
     let ws: WebSocket | null = null;
     let alive = true;
     try {
@@ -182,7 +181,7 @@ export function App() {
         if (!alive) return;
         try {
           const msg = JSON.parse(String(ev.data)) as { event?: string };
-          if (msg.event && ['WHATSAPP_ACTIVITY', 'WHATSAPP_CLAIMED', 'WHATSAPP_UPDATED', 'NEW_ORDER', 'RETURN_REQUESTED', 'STORE_DELETED', 'SELLER_APPLIED', 'PLATFORM_FEATURES_UPDATED', 'COMPLAINT_RAISED', 'COMPLAINT_UPDATED'].includes(msg.event)) {
+          if (msg.event && ['WHATSAPP_ACTIVITY', 'WHATSAPP_CLAIMED', 'WHATSAPP_UPDATED', 'NEW_ORDER', 'RETURN_REQUESTED', 'STORE_DELETED', 'SELLER_APPLIED', 'PLATFORM_FEATURES_UPDATED', 'COMPLAINT_RAISED', 'COMPLAINT_UPDATED', 'CATALOG_UPDATED', 'CUSTOMER_UPDATED', 'CLUSTER_SYNC_UPDATED'].includes(msg.event)) {
             void loadDashboardData(true);
           }
         } catch {

@@ -11,6 +11,7 @@ import {
   beginGlobalLoading,
   clearSessionToken,
   getSessionToken,
+  resolveWsUrl,
   useI18n,
   useTheme,
   vkApiFetch,
@@ -397,8 +398,7 @@ export function App() {
   // Real-Time WebSocket + Cross-Device Live Cart, Order, Return Toggle & WhatsApp Status Sync
   useEffect(() => {
     const token = user ? getSessionToken() : null;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws/realtime${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+    const wsUrl = resolveWsUrl(`/ws/realtime${token ? `?token=${encodeURIComponent(token)}` : ''}`);
     let ws: WebSocket | null = null;
     let alive = true;
 
@@ -435,8 +435,12 @@ export function App() {
         }
       } else if (msg.event === 'WHATSAPP_ACTIVITY' && user?.role === 'customer' && msg.data?.messageText) {
         setNotice(`📱 WhatsApp Live: ${String(msg.data.messageText).slice(0, 110)}`);
-      } else if (['STORES_UPDATED', 'STORE_DELETED'].includes(msg.event)) {
+      } else if (['STORES_UPDATED', 'STORE_DELETED', 'CATALOG_UPDATED', 'CLUSTER_SYNC_UPDATED'].includes(msg.event)) {
         void loadBootstrap();
+        if (msg.event === 'CLUSTER_SYNC_UPDATED' && user?.role === 'customer') {
+          void syncDbCartFromServer(false);
+          if (page === 'profile' || page === 'checkout') void loadCustomerDashboard();
+        }
         if (msg.event === 'STORE_DELETED' && selectedStoreId && msg.data?.storeId === selectedStoreId) {
           setSelectedStore(null);
           setSelectedStoreId(null);
@@ -485,6 +489,7 @@ export function App() {
           if (r.platformFeatures) setPlatformFeatures(r.platformFeatures);
         })
         .catch(() => {});
+      void loadBootstrap();
     }, 15000);
 
     return () => {

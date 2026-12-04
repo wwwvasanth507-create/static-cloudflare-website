@@ -9,6 +9,7 @@ import {
   VkLogo,
   clearSessionToken,
   getSessionToken,
+  resolveWsUrl,
   vkApiFetch,
 } from '@vkshop/ui';
 
@@ -123,8 +124,7 @@ export function App() {
 
     let ws: WebSocket | null = null;
     if (token) {
-      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/ws/realtime?token=${encodeURIComponent(token)}`);
+      ws = new WebSocket(resolveWsUrl(`/ws/realtime?token=${encodeURIComponent(token)}`));
       ws.onopen = () => setWsLive(true);
       ws.onclose = () => setWsLive(false);
       ws.onmessage = () => void loadQueue();

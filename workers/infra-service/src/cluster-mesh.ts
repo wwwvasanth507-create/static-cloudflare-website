@@ -18,6 +18,7 @@ import {
 } from '@vkshop/shared';
 import { Hono, type Context } from 'hono';
 import { syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
+import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { getFreeTierCountersSnapshot, unwrapD1 } from '../../gateway/src/free-tier-guard.ts';
 import { BUNDLED_MIGRATIONS } from '../../gateway/src/generated-migrations.ts';
@@ -43,7 +44,16 @@ const DEFAULT_CLUSTER_CONFIG: ClusterConfig = {
 const ROUTE_CACHE = new WeakMap<D1Database, { expiresAt: number; payload: unknown }>();
 const SELF_ANNOUNCED = new WeakSet<D1Database>();
 const LAST_HEARTBEAT_REQ_COUNT = new WeakMap<D1Database, number>();
-const LAST_DOMAIN_SYNC_AT = new WeakMap<D1Database, Map<string, number>>();
+const IN_FLIGHT_DOMAIN_SYNC = new WeakMap<D1Database, Set<string>>();
+const DIRTY_DOMAIN_REQUEUE = new WeakMap<D1Database, Set<string>>();
+
+export interface DeleteTombstone {
+  domain: ShardDomain;
+  table: string;
+  column: string;
+  value: string;
+  deletedAt?: string;
+}
 
 export function getLocalDomainDb(env: VkshopEnv, domain: string): D1Database | null {
   if (domain === 'control') return env.DB_CONTROL;
@@ -738,10 +748,25 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
     });
     if (body.domain === 'control') {
       invalidateFirewallPolicyCache(unwrapD1(c.env.DB_CONTROL));
+      // Replay any pending delete tombstones carried in cluster_delete_log
+      const delRow = await c.env.DB_CONTROL.prepare(
+        "SELECT setting_value_json FROM system_settings WHERE setting_key = 'cluster_delete_log'"
+      )
+        .first<{ setting_value_json: string }>()
+        .catch(() => null);
+      if (delRow?.setting_value_json) {
+        try {
+          const parsed = JSON.parse(delRow.setting_value_json) as { deletes?: DeleteTombstone[]; r2Keys?: string[] };
+          await applyTombstoneDeletes(c.env, parsed.deletes ?? [], parsed.r2Keys ?? []);
+        } catch {
+          // ignore malformed log
+        }
+      }
     }
     if (body.domain === 'catalog' || body.domain === 'control') {
       await syncCatalogToR2Snapshot(c.env).catch(() => {});
     }
+    await publishClusterSyncEvents(c.env, body.domain);
     await c.env.DB_CONTROL.prepare(
       `INSERT INTO cluster_sync_log (id, node_id, domain_name, direction, rows_synced, checksum_sha256, status)
        VALUES (?, 'local', ?, 'pull', ?, ?, 'SUCCESS')`
@@ -806,6 +831,44 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     await c.env.R2_PRIMARY.put(objectKey, bytes, { httpMetadata: { contentType: mimeType } });
     return c.json(okEnvelope({ stored: true, objectKey, sizeBytes: bytes.byteLength }, c.get('requestId')), 201);
+  });
+
+  // Check which R2 keys are missing locally on this node (0 redundant file uploads)
+  app.post('/cluster/media-sync-check', async (c) => {
+    const bodyText = await c.req.text();
+    await authorizePeerOrSuperAdmin(c, bodyText);
+    const parsed = JSON.parse(bodyText || '{}') as { keys?: string[] };
+    const keys = Array.isArray(parsed.keys) ? parsed.keys.slice(0, 200) : [];
+    const missingKeys: string[] = [];
+    if (c.env.R2_PRIMARY) {
+      for (const k of keys) {
+        if (!k) continue;
+        const head = await c.env.R2_PRIMARY.head(k).catch(() => null);
+        if (!head) missingKeys.push(k);
+      }
+    }
+    return c.json(okEnvelope({ missingKeys }, c.get('requestId')));
+  });
+
+  // Apply tombstone deletions (store/product/cart/address removal & R2 object wipe) cleanly on Peer
+  app.post('/cluster/apply-deletes', async (c) => {
+    const bodyText = await c.req.text();
+    await authorizePeerOrSuperAdmin(c, bodyText);
+    const parsed = JSON.parse(bodyText || '{}') as { deletes?: DeleteTombstone[]; r2Keys?: string[] };
+    const applied = await applyTombstoneDeletes(c.env, parsed.deletes ?? [], parsed.r2Keys ?? []);
+    if ((parsed.deletes ?? []).some((d) => d.domain === 'catalog' || d.domain === 'control')) {
+      await syncCatalogToR2Snapshot(c.env).catch(() => {});
+      await publishClusterSyncEvents(c.env, 'catalog');
+    }
+    return c.json(okEnvelope({ applied }, c.get('requestId')));
+  });
+
+  // Trigger bidirectional R2 file mirroring across Hub & Peers
+  app.post('/cluster/sync-r2', async (c) => {
+    const bodyText = await c.req.text().catch(() => '');
+    await authorizePeerOrSuperAdmin(c, bodyText);
+    const mirrored = await syncMissingR2ObjectsBetweenNodes(c.env, fetcher);
+    return c.json(okEnvelope({ r2ObjectsMirrored: mirrored }, c.get('requestId')));
   });
 
   // Super Admin: Configure Single Entry Domain & Auto-Switch Free-Tier Thresholds
@@ -895,6 +958,7 @@ export async function runBidirectionalClusterSync(
 ): Promise<{
   peersSynced: number;
   domainsSynced: number;
+  r2ObjectsMirrored: number;
   pullReport: Array<{ peerId: string; serviceName: string; domain: string; status: string; rowsSynced?: number }>;
   syncReport: Array<{ peerId: string; serviceName: string; domain: string; status: string; rowsSynced?: number }>;
 }> {
@@ -921,7 +985,7 @@ export async function runBidirectionalClusterSync(
   const pullReport: Array<{ peerId: string; serviceName: string; domain: string; status: string; rowsSynced?: number }> = [];
   const syncReport: Array<{ peerId: string; serviceName: string; domain: string; status: string; rowsSynced?: number }> = [];
   if (!secret || externalPeers.length === 0) {
-    return { peersSynced: 0, domainsSynced: domains.length, pullReport, syncReport };
+    return { peersSynced: 0, domainsSynced: domains.length, r2ObjectsMirrored: 0, pullReport, syncReport };
   }
 
   // Phase 1: Pull newer rows FROM Peers -> Local (Hub)
@@ -1004,20 +1068,336 @@ export async function runBidirectionalClusterSync(
     }
   }
 
+  const r2Synced = await syncMissingR2ObjectsBetweenNodes(env, fetcher).catch(() => 0);
+
   return {
     peersSynced: externalPeers.length,
     domainsSynced: domains.length,
+    r2ObjectsMirrored: r2Synced,
     pullReport,
     syncReport,
   };
 }
 
+const SAFE_IDENT_RE = /^[a-z_][a-z0-9_]*$/i;
+
+export async function applyTombstoneDeletes(
+  env: VkshopEnv,
+  deletes: DeleteTombstone[],
+  r2Keys: string[] = []
+): Promise<number> {
+  let count = 0;
+  for (const d of deletes) {
+    if (!SAFE_IDENT_RE.test(d.table) || !SAFE_IDENT_RE.test(d.column) || !d.value) continue;
+    const db = getLocalDomainDb(env, d.domain);
+    if (!db) continue;
+    try {
+      await db.prepare(`DELETE FROM ${d.table} WHERE ${d.column} = ?`).bind(d.value).run();
+      count += 1;
+    } catch {
+      // ignore FK/missing table cleanly
+    }
+  }
+  if (env.R2_PRIMARY && r2Keys.length > 0) {
+    for (const k of r2Keys) {
+      if (!k) continue;
+      await env.R2_PRIMARY.delete(k).catch(() => {});
+      await env.DB_CONTROL.prepare('DELETE FROM storage_objects WHERE object_key = ? OR id = ?')
+        .bind(k, k)
+        .run()
+        .catch(() => {});
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function isExternalLiveEndpoint(endpoint: string, selfName: string, serviceName: string): boolean {
+  if (!endpoint.startsWith('https://')) return false;
+  if (selfName && serviceName === selfName) return false;
+  if (/\.(?:test|example|invalid|localhost)(?::|\/|$)|\.acc\d+\.workers\.dev/i.test(endpoint)) return false;
+  return true;
+}
+
+function peerTimeoutSignal(): AbortSignal | undefined {
+  return typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(5000) : undefined;
+}
+
+export async function broadcastDeletesToPeers(
+  env: VkshopEnv,
+  deletes: DeleteTombstone[],
+  r2Keys: string[] = [],
+  fetcher: typeof fetch = fetch
+): Promise<void> {
+  if (deletes.length === 0 && r2Keys.length === 0) return;
+
+  // Persist compact ring buffer of recent tombstones in system_settings so offline/cold nodes catch up too
+  try {
+    const existing = await env.DB_CONTROL.prepare(
+      "SELECT setting_value_json FROM system_settings WHERE setting_key = 'cluster_delete_log'"
+    ).first<{ setting_value_json: string }>();
+    const prev = existing?.setting_value_json
+      ? (JSON.parse(existing.setting_value_json) as { deletes?: DeleteTombstone[]; r2Keys?: string[] })
+      : {};
+    const nowIso = new Date().toISOString();
+    const mergedDeletes = [
+      ...(prev.deletes ?? []),
+      ...deletes.map((d) => ({ ...d, deletedAt: d.deletedAt ?? nowIso })),
+    ].slice(-150);
+    const mergedR2 = Array.from(new Set([...(prev.r2Keys ?? []), ...r2Keys])).slice(-150);
+    await env.DB_CONTROL.prepare(
+      `INSERT INTO system_settings (setting_key, setting_value_json, updated_by, updated_at)
+       VALUES ('cluster_delete_log', ?, 'cluster-sync', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+       ON CONFLICT(setting_key) DO UPDATE SET setting_value_json = excluded.setting_value_json, updated_at = excluded.updated_at`
+    )
+      .bind(JSON.stringify({ deletes: mergedDeletes, r2Keys: mergedR2 }))
+      .run();
+  } catch {
+    // non-fatal
+  }
+
+  const secret = await resolveClusterSecret(env);
+  if (!secret) return;
+  const selfName = typeof env.NODE_SERVICE_NAME === 'string' ? env.NODE_SERVICE_NAME.trim() : '';
+  const peers = await env.DB_CONTROL.prepare(
+    "SELECT service_name, worker_endpoint FROM service_registry WHERE resource_type = 'worker' AND is_enabled = 1 AND health_status != 'offline' AND worker_endpoint IS NOT NULL"
+  )
+    .all<{ service_name: string; worker_endpoint: string }>()
+    .catch(() => ({ results: [] }));
+  const externalPeers = (peers.results ?? []).filter((p) => isExternalLiveEndpoint(p.worker_endpoint, selfName, p.service_name));
+  if (externalPeers.length === 0) return;
+
+  const bodyText = JSON.stringify({ deletes, r2Keys });
+  await Promise.all(
+    externalPeers.map(async (peer) => {
+      const ep = peer.worker_endpoint.replace(/\/+$/, '');
+      const hdrs = await signInternalHeaders({ secret, method: 'POST', path: '/api/v1/cluster/apply-deletes', bodyText });
+      await fetcher(`${ep}/api/v1/cluster/apply-deletes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...hdrs },
+        body: bodyText,
+        signal: peerTimeoutSignal(),
+      }).catch(() => {});
+    })
+  );
+}
+
+async function publishClusterSyncEvents(env: VkshopEnv, domain: ShardDomain): Promise<void> {
+  const evtMap: Record<ShardDomain, Array<[string, string]>> = {
+    catalog: [
+      ['public', 'STORES_UPDATED'],
+      ['admin:all', 'CATALOG_UPDATED'],
+    ],
+    control: [
+      ['public', 'STORES_UPDATED'],
+      ['public', 'PLATFORM_FEATURES_UPDATED'],
+      ['admin', 'WHATSAPP_ACTIVITY'],
+      ['admin:all', 'COMPLAINT_UPDATED'],
+    ],
+    orders: [
+      ['admin', 'NEW_ORDER'],
+      ['verifier', 'NEW_ORDER'],
+      ['public', 'ORDER_STATUS_UPDATED'],
+      ['public', 'CART_UPDATED'],
+    ],
+    customers: [
+      ['admin', 'CUSTOMER_UPDATED'],
+      ['public', 'WALLET_UPDATED'],
+    ],
+    inventory: [['public', 'CATALOG_UPDATED']],
+    analytics: [['admin:all', 'ANALYTICS_UPDATED']],
+  };
+  const pairs = evtMap[domain] ?? [['public', 'CLUSTER_SYNC_UPDATED']];
+  await Promise.all([
+    ...pairs.map(([ch, ev]) => publishRealtimeEvent(env, ch, ev, { domain, syncedAt: new Date().toISOString() })),
+    publishRealtimeEvent(env, 'public', 'CLUSTER_SYNC_UPDATED', { domain }),
+  ]);
+}
+
+export async function replicateR2ObjectToPeers(
+  env: VkshopEnv,
+  opts: { objectKey: string; mimeType: string; bytes: Uint8Array },
+  fetcher: typeof fetch = fetch
+): Promise<void> {
+  const secret = await resolveClusterSecret(env);
+  if (!secret || opts.bytes.byteLength > 25 * 1024 * 1024) return;
+  const selfName = typeof env.NODE_SERVICE_NAME === 'string' ? env.NODE_SERVICE_NAME.trim() : '';
+  const peers = await env.DB_CONTROL.prepare(
+    "SELECT service_name, worker_endpoint FROM service_registry WHERE resource_type = 'worker' AND is_enabled = 1 AND health_status != 'offline' AND worker_endpoint IS NOT NULL"
+  )
+    .all<{ service_name: string; worker_endpoint: string }>()
+    .catch(() => ({ results: [] }));
+  const externalPeers = (peers.results ?? []).filter((p) => isExternalLiveEndpoint(p.worker_endpoint, selfName, p.service_name));
+  if (externalPeers.length === 0) return;
+
+  await Promise.all(
+    externalPeers.map(async (peer) => {
+      const ep = peer.worker_endpoint.replace(/\/+$/, '');
+      const copyBuf = new Uint8Array(opts.bytes).buffer;
+      const form = new FormData();
+      form.set('objectKey', opts.objectKey);
+      form.set('mimeType', opts.mimeType || 'application/octet-stream');
+      form.set('file', new File([copyBuf], opts.objectKey.split('/').pop() || 'asset.bin', { type: opts.mimeType }));
+      const hdrs = await signInternalHeaders({
+        secret,
+        method: 'POST',
+        path: '/api/v1/cluster/media-upload',
+        bodyText: '',
+      });
+      await fetcher(`${ep}/api/v1/cluster/media-upload`, {
+        method: 'POST',
+        headers: hdrs,
+        body: form,
+        signal: peerTimeoutSignal(),
+      }).catch(() => {});
+    })
+  );
+}
+
+export async function syncMissingR2ObjectsBetweenNodes(env: VkshopEnv, fetcher: typeof fetch = fetch): Promise<number> {
+  if (!env.R2_PRIMARY) return 0;
+  const secret = await resolveClusterSecret(env);
+  if (!secret) return 0;
+
+  const selfName = typeof env.NODE_SERVICE_NAME === 'string' ? env.NODE_SERVICE_NAME.trim() : '';
+  const peers = await env.DB_CONTROL.prepare(
+    "SELECT service_name, worker_endpoint FROM service_registry WHERE resource_type = 'worker' AND is_enabled = 1 AND health_status != 'offline' AND worker_endpoint IS NOT NULL"
+  )
+    .all<{ service_name: string; worker_endpoint: string }>()
+    .catch(() => ({ results: [] }));
+  const externalPeers = (peers.results ?? []).filter(
+    (p) =>
+      p.worker_endpoint.startsWith('https://') &&
+      !p.worker_endpoint.startsWith('http://local-') &&
+      (!selfName || p.service_name !== selfName)
+  );
+  if (externalPeers.length === 0) return 0;
+
+  const activeObjs = await env.DB_CONTROL.prepare(
+    "SELECT id, object_key, mime_type FROM storage_objects WHERE status = 'ACTIVE' ORDER BY created_at DESC LIMIT 120"
+  )
+    .all<{ id: string; object_key: string; mime_type: string }>()
+    .catch(() => ({ results: [] }));
+  const objs = activeObjs.results ?? [];
+  if (objs.length === 0) return 0;
+
+  let mirrored = 0;
+
+  // 1. Pull objects present on Peer but missing in local R2_PRIMARY
+  for (const obj of objs) {
+    const localHead = await env.R2_PRIMARY.head(obj.object_key).catch(() => null);
+    if (localHead) continue;
+    for (const peer of externalPeers) {
+      const ep = peer.worker_endpoint.replace(/\/+$/, '');
+      const mediaPath = `/api/v1/cluster/media/${encodeURIComponent(obj.id)}`;
+      const hdrs = await signInternalHeaders({ secret, method: 'GET', path: mediaPath });
+      const res = await fetcher(`${ep}${mediaPath}`, { headers: hdrs }).catch(() => null);
+      if (res && res.ok) {
+        const buf = await res.arrayBuffer();
+        await env.R2_PRIMARY.put(obj.object_key, buf, { httpMetadata: { contentType: obj.mime_type } });
+        mirrored += 1;
+        break;
+      }
+    }
+  }
+
+  // 2. Push objects present in local R2_PRIMARY that any Peer is missing
+  const allKeys = objs.map((o) => o.object_key);
+  for (const peer of externalPeers) {
+    const ep = peer.worker_endpoint.replace(/\/+$/, '');
+    const chkBody = JSON.stringify({ keys: allKeys });
+    const chkHdrs = await signInternalHeaders({ secret, method: 'POST', path: '/api/v1/cluster/media-sync-check', bodyText: chkBody });
+    const chkRes = await fetcher(`${ep}/api/v1/cluster/media-sync-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...chkHdrs },
+      body: chkBody,
+    }).catch(() => null);
+    if (!chkRes || !chkRes.ok) continue;
+    const chkJson = (await chkRes.json().catch(() => null)) as { data?: { missingKeys?: string[] } } | null;
+    const missingSet = new Set(chkJson?.data?.missingKeys ?? []);
+    for (const obj of objs) {
+      if (!missingSet.has(obj.object_key)) continue;
+      const localObj = await env.R2_PRIMARY.get(obj.object_key).catch(() => null);
+      if (!localObj) continue;
+      const buf = await localObj.arrayBuffer();
+      const form = new FormData();
+      form.set('objectKey', obj.object_key);
+      form.set('mimeType', obj.mime_type || 'application/octet-stream');
+      form.set('file', new File([buf], obj.object_key.split('/').pop() || 'asset.bin', { type: obj.mime_type }));
+      const upHdrs = await signInternalHeaders({ secret, method: 'POST', path: '/api/v1/cluster/media-upload', bodyText: '' });
+      const upRes = await fetcher(`${ep}/api/v1/cluster/media-upload`, {
+        method: 'POST',
+        headers: upHdrs,
+        body: form,
+      }).catch(() => null);
+      if (upRes?.ok) mirrored += 1;
+    }
+  }
+
+  return mirrored;
+}
+
+function detectMutationDomains(reqPath: string): ShardDomain[] {
+  if (reqPath.startsWith('/api/v1/orders') || reqPath.startsWith('/api/v1/cart') || reqPath.startsWith('/api/v1/payments') || reqPath.startsWith('/api/v1/returns')) {
+    return ['orders', 'inventory', 'customers', 'control'];
+  }
+  if (reqPath.startsWith('/api/v1/verifier')) {
+    return ['orders', 'customers', 'control'];
+  }
+  if (reqPath.startsWith('/api/v1/auth') || reqPath.startsWith('/api/v1/customers')) {
+    return ['customers', 'control'];
+  }
+  if (reqPath.startsWith('/api/v1/seller') || reqPath.startsWith('/api/v1/sellers') || reqPath.startsWith('/api/v1/stores')) {
+    return ['control', 'catalog', 'inventory', 'orders'];
+  }
+  if (reqPath.startsWith('/api/v1/products') || reqPath.startsWith('/api/v1/categories') || reqPath.startsWith('/api/v1/ai')) {
+    return ['catalog', 'inventory'];
+  }
+  if (reqPath.startsWith('/api/v1/storage')) {
+    return ['control'];
+  }
+  if (reqPath.startsWith('/api/v1/admin')) {
+    return ['control', 'catalog', 'customers', 'orders', 'inventory'];
+  }
+  return [];
+}
+
+function detectDeleteTombstone(method: string, reqPath: string): DeleteTombstone | null {
+  if (method.toUpperCase() !== 'DELETE') return null;
+  const match = (rx: RegExp) => reqPath.match(rx)?.[1];
+  let id: string | undefined;
+  if ((id = match(/^\/api\/v1\/(?:admin|seller)\/products\/([^/]+)$/))) {
+    return { domain: 'catalog', table: 'products', column: 'id', value: id };
+  }
+  if ((id = match(/^\/api\/v1\/cart\/items\/([^/]+)$/))) {
+    return { domain: 'orders', table: 'cart_items', column: 'id', value: id };
+  }
+  if ((id = match(/^\/api\/v1\/customers\/addresses\/([^/]+)$/))) {
+    return { domain: 'customers', table: 'customer_addresses', column: 'id', value: id };
+  }
+  if ((id = match(/^\/api\/v1\/admin\/banners\/([^/]+)$/))) {
+    return { domain: 'control', table: 'banners', column: 'id', value: id };
+  }
+  if ((id = match(/^\/api\/v1\/admin\/brands\/([^/]+)$/))) {
+    return { domain: 'catalog', table: 'brands', column: 'id', value: id };
+  }
+  if ((id = match(/^\/api\/v1\/admin\/notices\/([^/]+)$/))) {
+    return { domain: 'control', table: 'seller_notices', column: 'id', value: id };
+  }
+  if ((id = match(/^\/api\/v1\/seller\/verifiers\/([^/]+)$/))) {
+    return { domain: 'control', table: 'seller_verifiers', column: 'id', value: id };
+  }
+  return null;
+}
+
 /**
- * Replicates newly written domain tables asynchronously in waitUntil() so data stays live
- * between Hub and Peers in both directions without blocking user response latency.
+ * Replicates newly written domain tables & deletes asynchronously in waitUntil()
+ * using per-domain coalescing so rapid sequential writes never get dropped and
+ * users/sellers/verifiers see changes live across ALL websites.
  */
 export async function replicateDomainMutationsInBackground(
   env: VkshopEnv,
+  method: string,
   reqPath: string,
   fetcher: typeof fetch = fetch
 ): Promise<void> {
@@ -1026,34 +1406,25 @@ export async function replicateDomainMutationsInBackground(
   const secret = await resolveClusterSecret(env);
   if (!secret) return;
 
-  const targetDomains = new Set<ShardDomain>();
-  if (reqPath.startsWith('/api/v1/orders') || reqPath.startsWith('/api/v1/cart') || reqPath.startsWith('/api/v1/payments') || reqPath.startsWith('/api/v1/returns')) {
-    targetDomains.add('orders');
-    targetDomains.add('inventory');
-    targetDomains.add('customers');
-  } else if (reqPath.startsWith('/api/v1/auth') || reqPath.startsWith('/api/v1/customers')) {
-    targetDomains.add('customers');
-    targetDomains.add('control');
-  } else if (reqPath.startsWith('/api/v1/products') || reqPath.startsWith('/api/v1/categories') || reqPath.startsWith('/api/v1/stores')) {
-    targetDomains.add('catalog');
-  } else if (reqPath.startsWith('/api/v1/sellers') || reqPath.startsWith('/api/v1/admin') || reqPath.startsWith('/api/v1/verifier')) {
-    targetDomains.add('control');
-    targetDomains.add('orders');
-  } else {
-    return;
+  const tombstone = detectDeleteTombstone(method, reqPath);
+  if (tombstone) {
+    await broadcastDeletesToPeers(env, [tombstone], [], fetcher).catch(() => {});
   }
+
+  const targetDomains = detectMutationDomains(reqPath);
+  if (targetDomains.length === 0) return;
 
   const rawControl = unwrapD1(env.DB_CONTROL);
-  let domainTimers = LAST_DOMAIN_SYNC_AT.get(rawControl);
-  if (!domainTimers) {
-    domainTimers = new Map();
-    LAST_DOMAIN_SYNC_AT.set(rawControl, domainTimers);
+  let inFlight = IN_FLIGHT_DOMAIN_SYNC.get(rawControl);
+  if (!inFlight) {
+    inFlight = new Set();
+    IN_FLIGHT_DOMAIN_SYNC.set(rawControl, inFlight);
   }
-
-  const now = Date.now();
-  const domainsToPush = [...targetDomains].filter((d) => now - (domainTimers!.get(d) ?? 0) > 2500);
-  if (domainsToPush.length === 0) return;
-  for (const d of domainsToPush) domainTimers.set(d, now);
+  let dirtyQueue = DIRTY_DOMAIN_REQUEUE.get(rawControl);
+  if (!dirtyQueue) {
+    dirtyQueue = new Set();
+    DIRTY_DOMAIN_REQUEUE.set(rawControl, dirtyQueue);
+  }
 
   const selfName = typeof env.NODE_SERVICE_NAME === 'string' ? env.NODE_SERVICE_NAME.trim() : '';
   const peers = await env.DB_CONTROL.prepare(
@@ -1062,30 +1433,38 @@ export async function replicateDomainMutationsInBackground(
     .all<{ service_name: string; worker_endpoint: string }>()
     .catch(() => ({ results: [] }));
 
-  const externalPeers = (peers.results ?? []).filter(
-    (p) =>
-      p.worker_endpoint.startsWith('https://') &&
-      !p.worker_endpoint.startsWith('http://local-') &&
-      (!selfName || p.service_name !== selfName)
-  );
+  const externalPeers = (peers.results ?? []).filter((p) => isExternalLiveEndpoint(p.worker_endpoint, selfName, p.service_name));
   if (externalPeers.length === 0) return;
 
-  for (const domain of domainsToPush) {
-    const db = getLocalDomainDb(env, domain);
-    if (!db) continue;
-    const tables = await listDomainTableNames(db);
-    const snapshot = await exportShardSnapshot(db, domain, tables);
-    const bodyText = JSON.stringify({ domain, snapshot });
-    await Promise.all(
-      externalPeers.map(async (peer) => {
-        const ep = peer.worker_endpoint.replace(/\/+$/, '');
-        const hdrs = await signInternalHeaders({ secret, method: 'POST', path: '/api/v1/cluster/replicate', bodyText });
-        await fetcher(`${ep}/api/v1/cluster/replicate`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...hdrs },
-          body: bodyText,
-        }).catch(() => {});
-      })
-    );
+  for (const domain of targetDomains) {
+    if (inFlight.has(domain)) {
+      dirtyQueue.add(domain);
+      continue;
+    }
+    inFlight.add(domain);
+    try {
+      do {
+        dirtyQueue.delete(domain);
+        const db = getLocalDomainDb(env, domain);
+        if (!db) break;
+        const tables = await listDomainTableNames(db);
+        const snapshot = await exportShardSnapshot(db, domain, tables);
+        const bodyText = JSON.stringify({ domain, snapshot });
+        await Promise.all(
+          externalPeers.map(async (peer) => {
+            const ep = peer.worker_endpoint.replace(/\/+$/, '');
+            const hdrs = await signInternalHeaders({ secret, method: 'POST', path: '/api/v1/cluster/replicate', bodyText });
+            await fetcher(`${ep}/api/v1/cluster/replicate`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...hdrs },
+              body: bodyText,
+              signal: peerTimeoutSignal(),
+            }).catch(() => {});
+          })
+        );
+      } while (dirtyQueue.has(domain));
+    } finally {
+      inFlight.delete(domain);
+    }
   }
 }

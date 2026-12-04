@@ -201,6 +201,14 @@ export function resolveApiUrl(urlPath: string): string {
   return `${base}${urlPath}`;
 }
 
+export function resolveWsUrl(wsPath: string): string {
+  if (typeof window === 'undefined') return wsPath;
+  const active = getActiveApiBaseUrl();
+  const originUrl = new URL(active && active.startsWith('http') ? active : window.location.origin);
+  const proto = originUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${originUrl.host}${wsPath}`;
+}
+
 async function fetchStaticClusterManifest(): Promise<string[]> {
   if (typeof window === 'undefined') return [];
   try {
