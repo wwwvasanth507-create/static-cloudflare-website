@@ -106,19 +106,64 @@ export function useTheme() {
   return useContext(ThemeContext);
 }
 
+export interface CachedSessionUser {
+  sub?: string;
+  id?: string;
+  name: string;
+  email: string;
+  role: string;
+  storeId?: string | null;
+  storeStatus?: string | null;
+  mustChangePassword?: boolean;
+}
+
 export function getSessionToken(): string | null {
   try {
-    return sessionStorage.getItem('vkshop_token');
+    const persisted = localStorage.getItem('vkshop_token');
+    if (persisted) return persisted;
+    const legacy = sessionStorage.getItem('vkshop_token');
+    if (legacy) {
+      localStorage.setItem('vkshop_token', legacy);
+      localStorage.setItem('vkshop_logged_in', '1');
+      return legacy;
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-export function saveSessionToken(token: string | null | undefined): void {
+export function saveCachedSessionUser(user: CachedSessionUser | null | undefined): void {
+  if (!user) return;
+  try {
+    localStorage.setItem('vkshop_user_cache', JSON.stringify(user));
+    localStorage.setItem('vkshop_logged_in', '1');
+  } catch {
+    // ignore
+  }
+}
+
+export function getCachedSessionUser(): CachedSessionUser | null {
+  try {
+    const raw = localStorage.getItem('vkshop_user_cache');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedSessionUser | null;
+    return parsed && typeof parsed === 'object' && parsed.role ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSessionToken(
+  token: string | null | undefined,
+  user?: CachedSessionUser | null
+): void {
   if (!token) return;
   try {
-    sessionStorage.setItem('vkshop_token', token);
+    localStorage.setItem('vkshop_token', token);
     localStorage.setItem('vkshop_logged_in', '1');
+    sessionStorage.setItem('vkshop_token', token);
+    if (user) saveCachedSessionUser(user);
   } catch {
     // ignore
   }
@@ -126,8 +171,10 @@ export function saveSessionToken(token: string | null | undefined): void {
 
 export function clearSessionToken(): void {
   try {
-    sessionStorage.removeItem('vkshop_token');
+    localStorage.removeItem('vkshop_token');
     localStorage.removeItem('vkshop_logged_in');
+    localStorage.removeItem('vkshop_user_cache');
+    sessionStorage.removeItem('vkshop_token');
   } catch {
     // ignore
   }
@@ -819,7 +866,10 @@ export function ForcePasswordChangePage({
       if (!res.ok || !json.ok || !json.data) {
         throw new Error(json.error?.message || 'Unable to update password');
       }
-      saveSessionToken(json.data.token);
+      saveSessionToken(json.data.token, {
+        ...json.data.user,
+        sub: json.data.user.id,
+      });
       onPasswordUpdated({
         user: json.data.user,
         token: json.data.token,
@@ -1022,7 +1072,10 @@ export function UnifiedAuthPage({
         if (json.error?.code === 'MFA_REQUIRED') setNeedMfa(true);
         throw new Error(json.error?.message || 'Sign in failed');
       }
-      saveSessionToken(json.data.token);
+      saveSessionToken(json.data.token, {
+        ...json.data.user,
+        sub: json.data.user.id,
+      });
       if (json.data.user.mustChangePassword) {
         setPendingTempAuth(json.data);
         return;
@@ -1064,16 +1117,17 @@ export function UnifiedAuthPage({
         if (!res.ok || !json.ok || !json.data) {
           throw new Error(json.error?.message || 'Seller registration failed');
         }
-        saveSessionToken(json.data.token);
+        const regUser: UnifiedUserPayload = {
+          id: json.data.storeId,
+          name: json.data.storeName,
+          email: String(fd.get('email') || ''),
+          role: 'seller',
+          storeId: json.data.storeId,
+          storeStatus: json.data.status,
+        };
+        saveSessionToken(json.data.token, { ...regUser, sub: regUser.id });
         onAuthenticated({
-          user: {
-            id: json.data.storeId,
-            name: json.data.storeName,
-            email: String(fd.get('email') || ''),
-            role: 'seller',
-            storeId: json.data.storeId,
-            storeStatus: json.data.status,
-          },
+          user: regUser,
           token: json.data.token,
           redirectTo: '/?view=seller',
         });
@@ -1112,14 +1166,15 @@ export function UnifiedAuthPage({
       if (!res.ok || !json.ok || !json.data) {
         throw new Error(json.error?.message || 'Registration failed');
       }
-      saveSessionToken(json.data.token);
+      const custUser: UnifiedUserPayload = {
+        id: json.data.user.id,
+        name: json.data.user.fullName,
+        email: json.data.user.email,
+        role: 'customer',
+      };
+      saveSessionToken(json.data.token, { ...custUser, sub: custUser.id });
       onAuthenticated({
-        user: {
-          id: json.data.user.id,
-          name: json.data.user.fullName,
-          email: json.data.user.email,
-          role: 'customer',
-        },
+        user: custUser,
         token: json.data.token,
         redirectTo: '/',
       });
@@ -1155,7 +1210,7 @@ export function UnifiedAuthPage({
       if (!res.ok || !json.ok || !json.data) {
         throw new Error(json.error?.message || 'Bootstrap failed');
       }
-      saveSessionToken(json.data.token);
+      saveSessionToken(json.data.token, { ...json.data.user, sub: json.data.user.id });
       onAuthenticated({
         user: json.data.user,
         token: json.data.token,

@@ -17,7 +17,7 @@ import {
 } from '../../inventory-service/src/index.ts';
 import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
 import { enqueueLiveWhatsAppActivity } from '../../notification-service/src/whatsapp.ts';
-import { scheduleCatalogSync } from '../../catalog-service/src/r2-catalog.ts';
+import { scheduleCatalogSync, syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
 import { creditSellerForOrder, reverseSellerCreditForOrder } from '../../order-service/src/order-helpers.ts';
 
 async function markPaymentPaidAtomically(params: {
@@ -1165,27 +1165,37 @@ export function createPaymentRoutes() {
     );
   });
 
-  // Super Admin Payment Provider Configuration (Payment Verifier strictly blocked!)
+  // Super Admin / Admin Payment Provider Configuration (Payment Verifier strictly blocked!)
   app.put('/admin/payment-configs/upi', async (c) => {
     const session = c.get('session');
-    if (!session || session.role !== 'super_admin') {
-      throw new AppError('Only Super Admin can modify merchant UPI settings.', 403, 'FORBIDDEN');
+    if (
+      !session ||
+      !(['super_admin', 'admin'].includes(session.role) || (session.role === 'sub_admin' && hasPermission(session.role, 'manage_payments', session.permissions)))
+    ) {
+      throw new AppError('Admin permission required to modify merchant UPI settings.', 403, 'FORBIDDEN');
     }
     const cfg = upiConfigUpdateSchema.parse(await c.req.json());
-    await c.env.DB_CONTROL.prepare(
-      `UPDATE payment_provider_configs
-       SET public_config_json = ?, updated_by = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-       WHERE provider = 'direct_upi'`
-    )
-      .bind(JSON.stringify(cfg), session.sub)
-      .run();
+    await c.env.DB_CONTROL.batch([
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO payment_provider_configs (id, provider, is_enabled, mode, public_config_json, updated_by)
+         VALUES ('pp_direct_upi', 'direct_upi', 1, 'live', ?, ?)
+         ON CONFLICT(provider) DO UPDATE SET
+           public_config_json = excluded.public_config_json,
+           is_enabled = 1,
+           mode = 'live',
+           updated_by = excluded.updated_by,
+           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+      ).bind(JSON.stringify(cfg), session.sub),
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
+         VALUES (?, ?, ?, 'UPI_CONFIG_UPDATED', 'payment_provider', 'direct_upi', ?)`
+      ).bind(`aud_${crypto.randomUUID()}`, session.sub, session.role, JSON.stringify({ upiId: cfg.upiId })),
+    ]);
 
-    await c.env.DB_CONTROL.prepare(
-      `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
-       VALUES (?, ?, ?, 'UPI_CONFIG_UPDATED', 'payment_provider', 'direct_upi', ?)`
-    )
-      .bind(`aud_${crypto.randomUUID()}`, session.sub, session.role, JSON.stringify({ upiId: cfg.upiId }))
-      .run();
+    await Promise.all([
+      syncCatalogToR2Snapshot(c.env),
+      publishRealtimeEvent(c.env, 'public', 'PLATFORM_FEATURES_UPDATED', { upiUpdated: true, upiId: cfg.upiId }),
+    ]);
 
     return c.json(okEnvelope({ updated: true, config: cfg }, c.get('requestId')));
   });

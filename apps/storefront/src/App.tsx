@@ -17,10 +17,12 @@ import {
   VkLogo,
   beginGlobalLoading,
   clearSessionToken,
+  getCachedSessionUser,
   getSessionToken,
   isNativeAndroidApp,
   resolveApiUrl,
   resolveWsUrl,
+  saveCachedSessionUser,
   useI18n,
   useTheme,
   vkApiFetch,
@@ -172,7 +174,21 @@ export function App() {
     role: string;
     storeId?: string | null;
     mustChangePassword?: boolean;
-  } | null>(null);
+  } | null>(() => {
+    const hasToken = Boolean(getSessionToken());
+    const cached = hasToken ? getCachedSessionUser() : null;
+    if (cached) {
+      return {
+        sub: cached.sub || cached.id || '',
+        name: cached.name,
+        email: cached.email,
+        role: cached.role,
+        storeId: cached.storeId ?? null,
+        mustChangePassword: cached.mustChangePassword,
+      };
+    }
+    return null;
+  });
   const [superAdminExists, setSuperAdminExists] = useState(true);
   const [platformFeatures, setPlatformFeatures] = useState<Record<string, unknown>>(
     () => initialSnap?.platformFeatures ?? { enableReturns: true }
@@ -415,15 +431,13 @@ export function App() {
       const authTask = hasSessionHint
         ? apiFetch<{ user: typeof user }>('/api/v1/auth/me')
             .then((meRes) => {
-              setUser(meRes.user);
               if (!meRes.user) {
-                try {
-                  localStorage.removeItem('vkshop_logged_in');
-                } catch {
-                  // ignore
-                }
+                clearSessionToken();
+                setUser(null);
                 return;
               }
+              setUser(meRes.user);
+              saveCachedSessionUser(meRes.user);
               if (meRes.user.mustChangePassword) return;
               if (meRes.user.role === 'customer') {
                 void Promise.all([loadCustomerDashboard(), syncDbCartFromServer(true)]);
@@ -606,6 +620,10 @@ export function App() {
         void syncDbCartFromServer(false);
       } else if (msg.event === 'PLATFORM_FEATURES_UPDATED' && msg.data) {
         setPlatformFeatures(msg.data);
+        if (msg.data.upiUpdated) {
+          void loadBootstrap(true, true);
+          void loadPaymentMethods();
+        }
         if (msg.data.enableReturns === false) {
           setNotice('Admin turned OFF customer Return option live.');
         }

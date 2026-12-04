@@ -181,6 +181,7 @@ export function createSellerRoutes() {
     await publishRealtimeEvent(c.env, 'admin:all', 'SELLER_APPLIED', { storeId, storeName, ownerEmail });
 
     const sessionId = `ssess_${crypto.randomUUID()}`;
+    const persistMs = 365 * 24 * 3600 * 1000;
     const token = await signSessionToken(
       {
         sub: storeId,
@@ -190,7 +191,7 @@ export function createSellerRoutes() {
         role: 'seller',
         kind: 'seller',
         storeId,
-        exp: Date.now() + 12 * 3600 * 1000,
+        exp: Date.now() + persistMs,
       },
       await resolveSessionSecret(c.env)
     );
@@ -204,9 +205,20 @@ export function createSellerRoutes() {
         await sha256Hex(token),
         c.req.header('User-Agent') ?? 'Browser',
         c.req.header('CF-Connecting-IP') ?? null,
-        new Date(Date.now() + 12 * 3600 * 1000).toISOString()
+        new Date(Date.now() + persistMs).toISOString()
       )
       .run();
+
+    const expDate = new Date(Date.now() + persistMs).toUTCString();
+    c.header(
+      'Set-Cookie',
+      `vkshop_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=${365 * 24 * 3600}; Expires=${expDate}`
+    );
+    c.header(
+      'Set-Cookie',
+      `vkshop_logged_in=1; Path=/; SameSite=Lax; Secure; Max-Age=${365 * 24 * 3600}; Expires=${expDate}`,
+      { append: true }
+    );
 
     return c.json(
       okEnvelope(

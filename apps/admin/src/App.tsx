@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, ForcePasswordChangePage, GlobalLoadingIndicator, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, getSessionToken, resolveWsUrl, useTheme, vkApiFetch } from '@vkshop/ui';
+import { ErrorPanel, ForcePasswordChangePage, GlobalLoadingIndicator, LoadingPanel, StatusBadge, UnifiedAuthPage, VkLogo, clearSessionToken, getCachedSessionUser, getSessionToken, resolveWsUrl, saveCachedSessionUser, useTheme, vkApiFetch } from '@vkshop/ui';
 import { VkshopAdminTabs, type VkshopAdminSummary } from './VkshopAdminTabs.tsx';
 import { MultiCloudInfraTab, type InfraOverview } from './MultiCloudInfraTab.tsx';
 
@@ -34,7 +34,20 @@ const cardStyle: React.CSSProperties = {
 
 export function App() {
   const { theme, toggleTheme } = useTheme();
-  const [user, setUser] = useState<{ sub: string; name: string; email: string; role: string; mustChangePassword?: boolean } | null>(null);
+  const [user, setUser] = useState<{ sub: string; name: string; email: string; role: string; mustChangePassword?: boolean } | null>(() => {
+    const hasToken = Boolean(getSessionToken());
+    const cached = hasToken ? getCachedSessionUser() : null;
+    if (cached && ['super_admin', 'admin', 'sub_admin'].includes(cached.role)) {
+      return {
+        sub: cached.sub || cached.id || '',
+        name: cached.name,
+        email: cached.email,
+        role: cached.role,
+        mustChangePassword: cached.mustChangePassword,
+      };
+    }
+    return null;
+  });
   const [superAdminExists, setSuperAdminExists] = useState(true);
   const [tab, setTabState] = useState<AdminTab>(() => {
     const t = new URLSearchParams(window.location.search).get('tab') as AdminTab | null;
@@ -96,9 +109,11 @@ export function App() {
     nodeStats: Array<Record<string, unknown>>;
     totalBlockedTodayCluster: number;
   } | null>(null);
+  const upiDirtyRef = React.useRef(false);
+  const [upiStatusMsg, setUpiStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !(Boolean(getSessionToken()) && Boolean(getCachedSessionUser())));
   const [dashboardBusy, setDashboardBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -110,10 +125,18 @@ export function App() {
         api<{ user: typeof user }>('/api/v1/auth/me'),
         api<{ superAdminExists: boolean }>('/api/v1/auth/staff/bootstrap-status'),
       ]);
-      setUser(me.user);
+      if (me.user) {
+        setUser(me.user);
+        saveCachedSessionUser(me.user);
+      } else {
+        clearSessionToken();
+        setUser(null);
+      }
       setSuperAdminExists(boot.superAdminExists);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to verify session');
+      if (!getSessionToken()) {
+        setError(e instanceof Error ? e.message : 'Failed to verify session');
+      }
     } finally {
       if (!silent) setLoading(false);
     }
@@ -153,15 +176,17 @@ export function App() {
       setNotifications(bundle.notifications ?? []);
       if (bundle.paymentConfigs) {
         setPaymentConfigs(bundle.paymentConfigs);
-        const upi = bundle.paymentConfigs.providers?.direct_upi?.config ?? {};
-        setUpiDraft({
-          upiId: String(upi.upiId || 'vkshop@upi'),
-          merchantName: String(upi.merchantName || 'VKSHOP INDIA'),
-          expiryMinutes: String(upi.expiryMinutes || 20),
-          minInr: String(Math.round(Number(upi.minAmountPaise || 1000) / 100)),
-          maxInr: String(Math.round(Number(upi.maxAmountPaise || 10000000) / 100)),
-          instructions: String(upi.instructions || 'Scan QR with any UPI app and submit your 12-digit UTR for verification.'),
-        });
+        if (!upiDirtyRef.current) {
+          const upi = bundle.paymentConfigs.providers?.direct_upi?.config ?? {};
+          setUpiDraft({
+            upiId: String(upi.upiId || 'vkshop@upi'),
+            merchantName: String(upi.merchantName || 'VKSHOP INDIA'),
+            expiryMinutes: String(upi.expiryMinutes || 20),
+            minInr: String(Math.round(Number(upi.minAmountPaise || 1000) / 100)),
+            maxInr: String(Math.round(Number(upi.maxAmountPaise || 10000000) / 100)),
+            instructions: String(upi.instructions || 'Scan QR with any UPI app and submit your 12-digit UTR for verification.'),
+          });
+        }
       }
 
       if (isSuper) {
@@ -836,50 +861,100 @@ export function App() {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
+                  setUpiStatusMsg(null);
                   void runAdminTask('Saving Live Admin UPI Configuration...', async () => {
-                    await api('/api/v1/admin/payment-configs/upi', {
-                      method: 'PUT',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        upiId: upiDraft.upiId.trim(),
-                        merchantName: upiDraft.merchantName.trim(),
-                        storeName: 'VKSHOP',
-                        instructions: upiDraft.instructions.trim(),
-                        expiryMinutes: Number(upiDraft.expiryMinutes),
-                        minAmountPaise: Math.max(100, Number(upiDraft.minInr) * 100),
-                        maxAmountPaise: Math.max(1000, Number(upiDraft.maxInr) * 100),
-                        manualVerificationEnabled: true,
-                      }),
-                    });
-                    setNotice(`Live Admin UPI ID updated to ${upiDraft.upiId}!`);
-                    await loadDashboardData();
+                    try {
+                      const nextUpiId = upiDraft.upiId.trim();
+                      const res = await api<{
+                        updated: boolean;
+                        config: {
+                          upiId: string;
+                          merchantName: string;
+                          expiryMinutes: number;
+                          minAmountPaise: number;
+                          maxAmountPaise: number;
+                          instructions: string;
+                        };
+                      }>('/api/v1/admin/payment-configs/upi', {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          upiId: nextUpiId,
+                          merchantName: upiDraft.merchantName.trim() || 'VKSHOP INDIA',
+                          storeName: 'VKSHOP',
+                          instructions:
+                            upiDraft.instructions.trim() ||
+                            'Scan QR with any UPI app and submit your 12-digit UTR for verification.',
+                          expiryMinutes: Math.max(5, Math.min(120, Number(upiDraft.expiryMinutes) || 20)),
+                          minAmountPaise: Math.max(100, Math.round((Number(upiDraft.minInr) || 1) * 100)),
+                          maxAmountPaise: Math.max(1000, Math.round((Number(upiDraft.maxInr) || 100000) * 100)),
+                          manualVerificationEnabled: true,
+                        }),
+                      });
+                      upiDirtyRef.current = false;
+                      if (res?.config) {
+                        setUpiDraft({
+                          upiId: String(res.config.upiId || nextUpiId),
+                          merchantName: String(res.config.merchantName || upiDraft.merchantName),
+                          expiryMinutes: String(res.config.expiryMinutes || 20),
+                          minInr: String(Math.round(Number(res.config.minAmountPaise || 100) / 100)),
+                          maxInr: String(Math.round(Number(res.config.maxAmountPaise || 10000000) / 100)),
+                          instructions: String(res.config.instructions || upiDraft.instructions),
+                        });
+                      }
+                      const msg = `Live Admin UPI ID saved & synced: ${res?.config?.upiId || nextUpiId}`;
+                      setNotice(msg);
+                      setUpiStatusMsg({ kind: 'ok', text: msg });
+                      await loadDashboardData();
+                    } catch (err) {
+                      const errText = err instanceof Error ? err.message : 'Failed saving UPI ID';
+                      setUpiStatusMsg({ kind: 'err', text: errText });
+                      throw err;
+                    }
                   });
                 }}
               >
               <div className="vk-grid-2">
                   <div>
                     <label style={{ fontSize: 12, fontWeight: 700 }}>Admin Live UPI ID *</label>
-                    <input value={upiDraft.upiId} onChange={(e) => setUpiDraft((p) => ({ ...p, upiId: e.target.value }))} placeholder="merchant@upi" required style={{ width: '100%', padding: 8 }} />
+                    <input value={upiDraft.upiId} onChange={(e) => { upiDirtyRef.current = true; setUpiStatusMsg(null); setUpiDraft((p) => ({ ...p, upiId: e.target.value })); }} placeholder="merchant@upi" required style={{ width: '100%', padding: 8 }} />
                   </div>
                   <div>
                     <label style={{ fontSize: 12, fontWeight: 700 }}>Merchant Display Name *</label>
-                    <input value={upiDraft.merchantName} onChange={(e) => setUpiDraft((p) => ({ ...p, merchantName: e.target.value }))} placeholder="Merchant Name" required style={{ width: '100%', padding: 8 }} />
+                    <input value={upiDraft.merchantName} onChange={(e) => { upiDirtyRef.current = true; setUpiStatusMsg(null); setUpiDraft((p) => ({ ...p, merchantName: e.target.value })); }} placeholder="Merchant Name" required style={{ width: '100%', padding: 8 }} />
                   </div>
                   <div>
                     <label style={{ fontSize: 12, fontWeight: 700 }}>QR Expiry (Minutes)</label>
-                    <input type="number" value={upiDraft.expiryMinutes} onChange={(e) => setUpiDraft((p) => ({ ...p, expiryMinutes: e.target.value }))} required style={{ width: '100%', padding: 8 }} />
+                    <input type="number" value={upiDraft.expiryMinutes} onChange={(e) => { upiDirtyRef.current = true; setUpiStatusMsg(null); setUpiDraft((p) => ({ ...p, expiryMinutes: e.target.value })); }} required style={{ width: '100%', padding: 8 }} />
                   </div>
                   <div>
                     <label style={{ fontSize: 12, fontWeight: 700 }}>Min Order (₹)</label>
-                    <input type="number" value={upiDraft.minInr} onChange={(e) => setUpiDraft((p) => ({ ...p, minInr: e.target.value }))} required style={{ width: '100%', padding: 8 }} />
+                    <input type="number" value={upiDraft.minInr} onChange={(e) => { upiDirtyRef.current = true; setUpiStatusMsg(null); setUpiDraft((p) => ({ ...p, minInr: e.target.value })); }} required style={{ width: '100%', padding: 8 }} />
                   </div>
                   <div>
                     <label style={{ fontSize: 12, fontWeight: 700 }}>Max Order (₹)</label>
-                    <input type="number" value={upiDraft.maxInr} onChange={(e) => setUpiDraft((p) => ({ ...p, maxInr: e.target.value }))} required style={{ width: '100%', padding: 8 }} />
+                    <input type="number" value={upiDraft.maxInr} onChange={(e) => { upiDirtyRef.current = true; setUpiStatusMsg(null); setUpiDraft((p) => ({ ...p, maxInr: e.target.value })); }} required style={{ width: '100%', padding: 8 }} />
                   </div>
                 </div>
-                <textarea value={upiDraft.instructions} onChange={(e) => setUpiDraft((p) => ({ ...p, instructions: e.target.value }))} style={{ width: '100%', marginTop: 10, padding: 8 }} />
-                <button type="submit" className="vk-btn-grad" style={{ marginTop: 10 }}>Save Live UPI ID &amp; Settings</button>
+                <textarea value={upiDraft.instructions} onChange={(e) => { upiDirtyRef.current = true; setUpiStatusMsg(null); setUpiDraft((p) => ({ ...p, instructions: e.target.value })); }} style={{ width: '100%', marginTop: 10, padding: 8 }} />
+                {upiStatusMsg && (
+                  <div
+                    style={{
+                      marginTop: 10,
+                      padding: '8px 12px',
+                      borderRadius: 8,
+                      fontSize: 13,
+                      fontWeight: 700,
+                      background: upiStatusMsg.kind === 'ok' ? '#dcfce7' : '#fee2e2',
+                      color: upiStatusMsg.kind === 'ok' ? '#166534' : '#991b1b',
+                    }}
+                  >
+                    {upiStatusMsg.text}
+                  </div>
+                )}
+                <button type="submit" className="vk-btn-grad" disabled={Boolean(actionBusy)} style={{ marginTop: 10 }}>
+                  {actionBusy?.includes('UPI') ? 'Saving Live UPI ID...' : 'Save Live UPI ID & Settings'}
+                </button>
               </form>
             </div>
           </div>

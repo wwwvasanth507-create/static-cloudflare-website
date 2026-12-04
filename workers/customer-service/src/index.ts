@@ -22,8 +22,15 @@ import { resolveSessionSecret } from '../../gateway/src/session-secret.ts';
 import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
 import { enqueueLiveWhatsAppActivity } from '../../notification-service/src/whatsapp.ts';
 
+const PERSISTENT_SESSION_MAX_AGE_SEC = 365 * 24 * 3600;
+const PERSISTENT_SESSION_MS = PERSISTENT_SESSION_MAX_AGE_SEC * 1000;
+
 function cookieHeader(name: string, value: string, maxAgeSeconds: number): string {
-  return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=${maxAgeSeconds}`;
+  const expires =
+    maxAgeSeconds > 0
+      ? new Date(Date.now() + maxAgeSeconds * 1000).toUTCString()
+      : 'Thu, 01 Jan 1970 00:00:00 GMT';
+  return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=${maxAgeSeconds}; Expires=${expires}`;
 }
 
 function setSessionCookies(
@@ -33,9 +40,17 @@ function setSessionCookies(
 ): void {
   c.header('Set-Cookie', cookieHeader('vkshop_session', token, maxAgeSeconds));
   const hint = maxAgeSeconds > 0 ? '1' : '';
-  c.header('Set-Cookie', `vkshop_logged_in=${hint}; Path=/; SameSite=Lax; Secure; Max-Age=${maxAgeSeconds}`, {
-    append: true,
-  });
+  const expires =
+    maxAgeSeconds > 0
+      ? new Date(Date.now() + maxAgeSeconds * 1000).toUTCString()
+      : 'Thu, 01 Jan 1970 00:00:00 GMT';
+  c.header(
+    'Set-Cookie',
+    `vkshop_logged_in=${hint}; Path=/; SameSite=Lax; Secure; Max-Age=${maxAgeSeconds}; Expires=${expires}`,
+    {
+      append: true,
+    }
+  );
 }
 
 interface StaffRow {
@@ -112,12 +127,12 @@ async function completeCustomerLogin(params: {
       role: 'customer',
       kind: 'customer',
       ...(mustChangePassword ? { mustChangePassword: true } : {}),
-      exp: Date.now() + 24 * 3600 * 1000,
+      exp: Date.now() + PERSISTENT_SESSION_MS,
     },
     await resolveSessionSecret(env)
   );
   const tokenHash = await sha256Hex(token);
-  const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+  const expiresAt = new Date(Date.now() + PERSISTENT_SESSION_MS).toISOString();
 
   await env.DB_CUSTOMERS.batch([
     env.DB_CUSTOMERS.prepare(
@@ -141,7 +156,7 @@ async function completeCustomerLogin(params: {
       mustChangePassword,
     },
     token,
-    maxAge: 24 * 3600,
+    maxAge: PERSISTENT_SESSION_MAX_AGE_SEC,
     redirectTo: '/',
   };
 }
@@ -214,7 +229,7 @@ async function completeStaffLogin(params: {
       kind: 'staff',
       permissions: customPerms,
       ...(mustChangePassword ? { mustChangePassword: true } : {}),
-      exp: Date.now() + 12 * 3600 * 1000,
+      exp: Date.now() + PERSISTENT_SESSION_MS,
     },
     await resolveSessionSecret(env)
   );
@@ -234,7 +249,7 @@ async function completeStaffLogin(params: {
       await sha256Hex(token),
       params.userAgent,
       params.ip,
-      new Date(Date.now() + 12 * 3600 * 1000).toISOString()
+      new Date(Date.now() + PERSISTENT_SESSION_MS).toISOString()
     ),
     env.DB_CONTROL.prepare(
       `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json, ip_address)
@@ -245,7 +260,7 @@ async function completeStaffLogin(params: {
   return {
     user: { id: staff.id, name: staff.name, email: staff.email, role: effectiveRole, permissions: customPerms, mustChangePassword },
     token,
-    maxAge: 12 * 3600,
+    maxAge: PERSISTENT_SESSION_MAX_AGE_SEC,
     redirectTo: effectiveRole === 'payment_verifier' ? '/verifier/' : '/admin/',
   };
 }
@@ -278,12 +293,12 @@ export function createAuthAndCustomerRoutes() {
         name: body.fullName,
         role: 'customer',
         kind: 'customer',
-        exp: Date.now() + 24 * 3600 * 1000,
+        exp: Date.now() + PERSISTENT_SESSION_MS,
       },
       await resolveSessionSecret(c.env)
     );
     const tokenHash = await sha256Hex(token);
-    const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+    const expiresAt = new Date(Date.now() + PERSISTENT_SESSION_MS).toISOString();
 
     const stmts: D1PreparedStatement[] = [
       c.env.DB_CUSTOMERS.prepare(
@@ -337,7 +352,7 @@ export function createAuthAndCustomerRoutes() {
 
     await c.env.DB_CUSTOMERS.batch(stmts);
 
-    setSessionCookies(c, token, 24 * 3600);
+    setSessionCookies(c, token, PERSISTENT_SESSION_MAX_AGE_SEC);
     return c.json(
       okEnvelope(
         {
@@ -427,7 +442,7 @@ export function createAuthAndCustomerRoutes() {
           kind: 'seller',
           storeId: seller.id,
           ...(mustChangePassword ? { mustChangePassword: true } : {}),
-          exp: Date.now() + 12 * 3600 * 1000,
+          exp: Date.now() + PERSISTENT_SESSION_MS,
         },
         await resolveSessionSecret(c.env)
       );
@@ -441,7 +456,7 @@ export function createAuthAndCustomerRoutes() {
           await sha256Hex(token),
           ua,
           ip,
-          new Date(Date.now() + 12 * 3600 * 1000).toISOString()
+          new Date(Date.now() + PERSISTENT_SESSION_MS).toISOString()
         ),
       ];
       if (mustChangePassword) {
@@ -450,7 +465,7 @@ export function createAuthAndCustomerRoutes() {
         );
       }
       await c.env.DB_CONTROL.batch(sellerStmts);
-      setSessionCookies(c, token, 12 * 3600);
+      setSessionCookies(c, token, PERSISTENT_SESSION_MAX_AGE_SEC);
       return c.json(
         okEnvelope(
           {
@@ -516,7 +531,7 @@ export function createAuthAndCustomerRoutes() {
           kind: 'verifier',
           storeId: sver.store_id,
           ...(mustChangePassword ? { mustChangePassword: true } : {}),
-          exp: Date.now() + 12 * 3600 * 1000,
+          exp: Date.now() + PERSISTENT_SESSION_MS,
         },
         await resolveSessionSecret(c.env)
       );
@@ -530,7 +545,7 @@ export function createAuthAndCustomerRoutes() {
           await sha256Hex(token),
           ua,
           ip,
-          new Date(Date.now() + 12 * 3600 * 1000).toISOString()
+          new Date(Date.now() + PERSISTENT_SESSION_MS).toISOString()
         ),
       ];
       if (mustChangePassword) {
@@ -539,7 +554,7 @@ export function createAuthAndCustomerRoutes() {
         );
       }
       await c.env.DB_CONTROL.batch(verStmts);
-      setSessionCookies(c, token, 12 * 3600);
+      setSessionCookies(c, token, PERSISTENT_SESSION_MAX_AGE_SEC);
       return c.json(
         okEnvelope(
           {
@@ -577,7 +592,7 @@ export function createAuthAndCustomerRoutes() {
       password,
       ip,
     });
-    c.header('Set-Cookie', cookieHeader('vkshop_session', result.token, result.maxAge));
+    setSessionCookies(c, result.token, result.maxAge);
     return c.json(
       okEnvelope({ user: result.user, token: result.token, redirectTo: result.redirectTo }, c.get('requestId'))
     );
@@ -809,7 +824,7 @@ export function createAuthAndCustomerRoutes() {
     const { hash, salt } = await hashPassword(newPassword);
     const ip = c.req.header('CF-Connecting-IP') ?? null;
     const ua = c.req.header('User-Agent') ?? 'Browser';
-    const maxAge = session.kind === 'customer' ? 24 * 3600 : 12 * 3600;
+    const maxAge = PERSISTENT_SESSION_MAX_AGE_SEC;
     const newSid = `${session.kind[0]}sess_${crypto.randomUUID()}`;
     const newToken = await signSessionToken(
       {
@@ -976,7 +991,7 @@ export function createAuthAndCustomerRoutes() {
         name,
         role: 'super_admin',
         kind: 'staff',
-        exp: Date.now() + 12 * 3600 * 1000,
+        exp: Date.now() + PERSISTENT_SESSION_MS,
       },
       await resolveSessionSecret(c.env)
     );
@@ -990,11 +1005,11 @@ export function createAuthAndCustomerRoutes() {
         await sha256Hex(token),
         c.req.header('User-Agent') ?? 'Browser',
         c.req.header('CF-Connecting-IP') ?? null,
-        new Date(Date.now() + 12 * 3600 * 1000).toISOString()
+        new Date(Date.now() + PERSISTENT_SESSION_MS).toISOString()
       )
       .run();
 
-    setSessionCookies(c, token, 12 * 3600);
+    setSessionCookies(c, token, PERSISTENT_SESSION_MAX_AGE_SEC);
     return c.json(okEnvelope({ user: { id, name, email, role: 'super_admin' }, token }, c.get('requestId')), 201);
   });
 

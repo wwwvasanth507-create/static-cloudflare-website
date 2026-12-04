@@ -143,14 +143,22 @@ export const verifierDecisionSchema = z.object({
 });
 
 export const upiConfigUpdateSchema = z.object({
-  upiId: z.string().trim().regex(/^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+$/, 'Valid UPI ID required'),
-  merchantName: z.string().trim().min(2).max(60),
-  storeName: z.string().trim().min(2).max(60),
-  instructions: z.string().trim().min(5).max(500),
-  expiryMinutes: z.number().int().min(5).max(120),
-  minAmountPaise: z.number().int().min(100),
-  maxAmountPaise: z.number().int().min(1000),
-  manualVerificationEnabled: z.boolean(),
+  upiId: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9.+_-]+@[a-zA-Z0-9.-]+$/, 'Valid UPI ID required (example: name@upi)'),
+  merchantName: z.string().trim().min(1).max(60).default('VKSHOP INDIA'),
+  storeName: z.string().trim().min(1).max(60).optional().default('VKSHOP'),
+  instructions: z
+    .string()
+    .trim()
+    .max(500)
+    .optional()
+    .default('Scan QR with any UPI app and submit your 12-digit UTR for verification.'),
+  expiryMinutes: z.coerce.number().int().min(5).max(120).default(20),
+  minAmountPaise: z.coerce.number().int().min(100).default(100),
+  maxAmountPaise: z.coerce.number().int().min(1000).default(10000000),
+  manualVerificationEnabled: z.boolean().optional().default(true),
 });
 
 export const storageReserveSchema = z.object({

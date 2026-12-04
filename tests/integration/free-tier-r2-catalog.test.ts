@@ -149,4 +149,123 @@ describe('$0 Free-Tier Guardrails & R2 JSON Catalog Offloading', () => {
       .first<{ clicks: number }>();
     expect(Number(afterRow?.clicks ?? 0)).toBe(Number(beforeRow?.clicks ?? 0) + 1);
   });
+
+  it('persists live Admin UPI ID updates immediately into R2 bootstrap + payment methods and issues 365-day persistent sessions', async () => {
+    const { request } = await createVkshopTestHarness();
+
+    const boot = await request('/api/v1/auth/staff/bootstrap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Root', email: 'root@vkshop.test', password: 'SuperSecretPassword123' }),
+    });
+    expect(boot.status).toBe(201);
+    const bootCookie = boot.headers.get('set-cookie') ?? '';
+    expect(bootCookie).toContain('Max-Age=31536000');
+    expect(bootCookie).toContain('vkshop_logged_in=1');
+    const { data: superAuth } = (await boot.json()) as { data: { token: string } };
+
+    // Create regular Admin staff user and verify they can also update live UPI ID
+    const createStaff = await request('/api/v1/admin/staff', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superAuth.token}` },
+      body: JSON.stringify({
+        name: 'Store Admin',
+        email: 'admin1@vkshop.test',
+        password: 'AdminPassword123',
+        roleCode: 'admin',
+      }),
+    });
+    expect(createStaff.status).toBe(201);
+
+    const adminLogin = await request('/api/v1/auth/unified-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'admin1@vkshop.test', password: 'AdminPassword123' }),
+    });
+    expect(adminLogin.status).toBe(200);
+    expect(adminLogin.headers.get('set-cookie') ?? '').toContain('Max-Age=31536000');
+    const { data: adminAuth } = (await adminLogin.json()) as { data: { token: string } };
+
+    // Warm storefront bootstrap BEFORE updating UPI ID so R2 + gateway caches exist
+    const warmBoot = await request('/api/v1/storefront/bootstrap');
+    expect(warmBoot.status).toBe(200);
+
+    // Admin updates Live UPI ID (with minimal instructions to verify schema tolerance)
+    const upiPut = await request('/api/v1/admin/payment-configs/upi', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminAuth.token}` },
+      body: JSON.stringify({
+        upiId: 'newlive.merchant@okaxis',
+        merchantName: 'VKSHOP LIVE',
+        instructions: '',
+        expiryMinutes: 25,
+        minAmountPaise: 100,
+        maxAmountPaise: 5000000,
+      }),
+    });
+    expect(upiPut.status).toBe(200);
+    const upiJson = (await upiPut.json()) as { data: { updated: boolean; config: { upiId: string } } };
+    expect(upiJson.data.updated).toBe(true);
+    expect(upiJson.data.config.upiId).toBe('newlive.merchant@okaxis');
+
+    // Immediately verify storefront bootstrap, payment methods, and admin bundle ALL reflect the new UPI ID
+    const [freshBoot, freshMethods, freshBundle] = await Promise.all([
+      request('/api/v1/storefront/bootstrap'),
+      request('/api/v1/payments/methods'),
+      request('/api/v1/admin/dashboard-bundle', {
+        headers: { Authorization: `Bearer ${superAuth.token}` },
+      }),
+    ]);
+    const freshBootJson = (await freshBoot.json()) as {
+      data: { paymentMethods: Array<{ provider: string; config: { upiId?: string } }> };
+    };
+    const freshMethodsJson = (await freshMethods.json()) as {
+      data: { methods: Array<{ provider: string; config: { upiId?: string } }> };
+    };
+    const freshBundleJson = (await freshBundle.json()) as {
+      data: { paymentConfigs: { providers: { direct_upi: { config: { upiId?: string } } } } };
+    };
+
+    expect(freshBootJson.data.paymentMethods.find((m) => m.provider === 'direct_upi')?.config.upiId).toBe(
+      'newlive.merchant@okaxis'
+    );
+    expect(freshMethodsJson.data.methods.find((m) => m.provider === 'direct_upi')?.config.upiId).toBe(
+      'newlive.merchant@okaxis'
+    );
+    expect(freshBundleJson.data.paymentConfigs.providers.direct_upi.config.upiId).toBe('newlive.merchant@okaxis');
+
+    // Verify customer persistent session stays active until explicit /auth/logout
+    const reg = await request('/api/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'App User',
+        email: 'appuser@vkshop.test',
+        password: 'Password123',
+      }),
+    });
+    expect(reg.status).toBe(201);
+    expect(reg.headers.get('set-cookie') ?? '').toContain('Max-Age=31536000');
+    const { data: custAuth } = (await reg.json()) as { data: { token: string } };
+
+    const meBeforeLogout = await request('/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${custAuth.token}` },
+    });
+    const meJson = (await meBeforeLogout.json()) as { data: { user: { exp: number; email: string } } };
+    expect(meJson.data.user.email).toBe('appuser@vkshop.test');
+    expect(meJson.data.user.exp - Date.now()).toBeGreaterThan(300 * 24 * 3600 * 1000);
+
+    const logoutRes = await request('/api/v1/auth/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${custAuth.token}` },
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get('set-cookie') ?? '').toContain('Max-Age=0');
+
+    const meAfterLogout = await request('/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${custAuth.token}` },
+    });
+    const afterLogoutJson = (await meAfterLogout.json()) as { data: { user: unknown } };
+    expect(afterLogoutJson.data.user).toBeNull();
+  });
 });

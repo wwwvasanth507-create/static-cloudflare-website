@@ -9,8 +9,10 @@ import {
   UnifiedAuthPage,
   VkLogo,
   clearSessionToken,
+  getCachedSessionUser,
   getSessionToken,
   resolveWsUrl,
+  saveCachedSessionUser,
   vkApiFetch,
 } from '@vkshop/ui';
 
@@ -62,7 +64,21 @@ export function App() {
     role: string;
     storeId?: string | null;
     mustChangePassword?: boolean;
-  } | null>(null);
+  } | null>(() => {
+    const hasToken = Boolean(getSessionToken());
+    const cached = hasToken ? getCachedSessionUser() : null;
+    if (cached && ['payment_verifier', 'verifier', 'super_admin', 'admin'].includes(cached.role)) {
+      return {
+        sub: cached.sub || cached.id || '',
+        name: cached.name,
+        email: cached.email,
+        role: cached.role,
+        storeId: cached.storeId ?? null,
+        mustChangePassword: cached.mustChangePassword,
+      };
+    }
+    return null;
+  });
   const [superAdminExists, setSuperAdminExists] = useState(true);
   const [token, setToken] = useState<string | null>(() => getSessionToken());
   const [mode, setMode] = useState<'admin_verifier' | 'seller_verifier'>('admin_verifier');
@@ -74,7 +90,7 @@ export function App() {
   const [reason, setReason] = useState('');
   const [note, setNote] = useState('');
   const [wsLive, setWsLive] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !(Boolean(getSessionToken()) && Boolean(getCachedSessionUser())));
   const [queueLoading, setQueueLoading] = useState(false);
   const [decisionBusy, setDecisionBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -87,12 +103,18 @@ export function App() {
         api<{ user: typeof user }>('/api/v1/auth/me'),
         api<{ superAdminExists: boolean }>('/api/v1/auth/staff/bootstrap-status'),
       ]);
-      setUser(me.user);
+      if (me.user) {
+        setUser(me.user);
+        saveCachedSessionUser(me.user);
+      } else {
+        clearSessionToken();
+        setUser(null);
+      }
       setSuperAdminExists(boot.superAdminExists);
       const t = getSessionToken();
       if (t) setToken(t);
     } catch {
-      // ignore
+      // ignore transient network errors; keep cached session until explicit logout
     } finally {
       if (!silent) setLoading(false);
     }

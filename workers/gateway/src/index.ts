@@ -407,6 +407,7 @@ export function createGatewayApp() {
           '/api/v1/products',
           '/api/v1/stores',
           '/api/v1/site-features',
+          '/api/v1/payments/methods',
         ];
         void Promise.all(purgePaths.map((p) => edgeCache.delete(new Request(`https://vkshop-edge.internal${p}`)).catch(() => {})));
       }
