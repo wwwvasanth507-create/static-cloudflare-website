@@ -254,4 +254,31 @@ describe('Security: RBAC Isolation, Injection Defense, Error Hygiene & Rate Limi
     expect((await h2.request('/api/v1/products', { headers: { 'CF-IPCountry': 'KP', 'CF-Connecting-IP': '1.2.3.4' } })).status).toBe(403);
     expect((await h2.request('/api/v1/blocked-probe', { headers: { 'CF-Connecting-IP': '1.2.3.5' } })).status).toBe(403);
   });
+
+  it('never false-blocks passive /auth/me or auto-bans IPs into edge-shield lockout on rate-limit bursts', async () => {
+    const { request } = await createVkshopTestHarness();
+    const adminIp = '203.0.113.77';
+
+    // 70 rapid passive session-check GETs never trigger 429 or edge-shield block
+    for (let i = 0; i < 70; i += 1) {
+      const me = await request('/api/v1/auth/me', { headers: { 'CF-Connecting-IP': adminIp } });
+      expect(me.status).toBe(200);
+      const boot = await request('/api/v1/auth/staff/bootstrap-status', { headers: { 'CF-Connecting-IP': adminIp } });
+      expect(boot.status).toBe(200);
+    }
+
+    // Even if POST auth bursts hit 429, normal storefront/admin routes are NEVER permanently auto-banned with 403
+    for (let i = 0; i < 75; i += 1) {
+      await request('/api/v1/auth/unified-login', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '203.0.113.88', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: 'nobody@vkshop.test', password: 'wrong' }),
+      });
+    }
+    const normalAfterBurst = await request('/api/v1/products', {
+      headers: { 'CF-Connecting-IP': '203.0.113.88', 'User-Agent': 'Mozilla/5.0' },
+    });
+    expect(normalAfterBurst.status).toBe(200);
+    expect(normalAfterBurst.headers.get('X-VKSHOP-Blocked-By')).toBeNull();
+  });
 });

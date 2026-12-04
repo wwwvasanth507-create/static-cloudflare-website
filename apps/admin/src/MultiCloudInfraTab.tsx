@@ -102,7 +102,7 @@ export function MultiCloudInfraTab({
     return () => {
       active = false;
     };
-  }, [infra, api]);
+  }, [infra?.accounts?.length, infra?.workers?.length]);
 
   if (!infra) return null;
 

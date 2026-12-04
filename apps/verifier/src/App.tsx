@@ -80,8 +80,8 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const loadAuth = async () => {
-    setLoading(true);
+  const loadAuth = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [me, boot] = await Promise.all([
         api<{ user: typeof user }>('/api/v1/auth/me'),
@@ -94,7 +94,7 @@ export function App() {
     } catch {
       // ignore
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -122,12 +122,15 @@ export function App() {
   };
 
   useEffect(() => {
-    void loadAuth();
+    void loadAuth(false);
     try {
       window.history.replaceState({ vkVerifierStatus: statusFilter }, '', window.location.href);
     } catch {
       // ignore
     }
+  }, []);
+
+  useEffect(() => {
     const onPop = (ev: PopStateEvent) => {
       const st = ev.state as { vkVerifierStatus?: string; vkVerifierOrderId?: string } | null;
       if (st?.vkVerifierOrderId) {
@@ -156,7 +159,7 @@ export function App() {
   }, [selected, statusFilter, items]);
 
   useEffect(() => {
-    if (!user || !['payment_verifier', 'verifier', 'super_admin', 'admin'].includes(user.role)) return;
+    if (!user || !['payment_verifier', 'verifier', 'super_admin', 'admin'].includes(user.role) || user.mustChangePassword) return;
     void loadQueue();
     const timer = setInterval(() => void loadQueue(), 8000);
 
@@ -172,7 +175,7 @@ export function App() {
       clearInterval(timer);
       ws?.close();
     };
-  }, [user, statusFilter, searchQ, token]);
+  }, [user?.sub, user?.role, user?.mustChangePassword, statusFilter, searchQ, token]);
 
   if (loading) return <div style={{ minHeight: '100vh', background: '#020617' }} />;
 
@@ -182,8 +185,17 @@ export function App() {
         userEmail={user.email}
         userName={user.name}
         userRole={user.role}
-        onPasswordUpdated={async () => {
-          await loadAuth();
+        onPasswordUpdated={async (res) => {
+          setUser({
+            sub: res.user.id,
+            name: res.user.name,
+            email: res.user.email,
+            role: res.user.role,
+            storeId: res.user.storeId,
+            mustChangePassword: false,
+          });
+          setToken(res.token);
+          await loadAuth(true);
         }}
         onLogout={async () => {
           await api('/api/v1/auth/logout', { method: 'POST' });
@@ -207,8 +219,16 @@ export function App() {
             window.location.href = res.user.role === 'seller' ? '/?view=seller' : '/';
             return;
           }
+          setUser({
+            sub: res.user.id,
+            name: res.user.name,
+            email: res.user.email,
+            role: res.user.role,
+            storeId: res.user.storeId,
+            mustChangePassword: res.user.mustChangePassword,
+          });
           setToken(res.token);
-          await loadAuth();
+          await loadAuth(true);
         }}
       />
     );

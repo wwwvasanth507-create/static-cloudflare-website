@@ -41,8 +41,8 @@ export const DEFAULT_FIREWALL_POLICY: EdgeFirewallPolicy = {
   blockScannerAgents: true,
   blockEmptyUserAgent: false,
   blockInvalidMethods: true,
-  perIpRpmLimit: 240,
-  authRpmLimit: 30,
+  perIpRpmLimit: 600,
+  authRpmLimit: 60,
   maxJsonBodyBytes: 262_144,
   autoBanStrikes: 5,
   autoBanMinutes: 30,
@@ -159,8 +159,8 @@ export function normalizeFirewallPolicy(input: unknown, fallback: EdgeFirewallPo
     blockScannerAgents: typeof src.blockScannerAgents === 'boolean' ? src.blockScannerAgents : fallback.blockScannerAgents,
     blockEmptyUserAgent: typeof src.blockEmptyUserAgent === 'boolean' ? src.blockEmptyUserAgent : fallback.blockEmptyUserAgent,
     blockInvalidMethods: typeof src.blockInvalidMethods === 'boolean' ? src.blockInvalidMethods : fallback.blockInvalidMethods,
-    perIpRpmLimit: Math.min(2000, Math.max(10, Number(src.perIpRpmLimit ?? fallback.perIpRpmLimit) || fallback.perIpRpmLimit)),
-    authRpmLimit: Math.min(500, Math.max(5, Number(src.authRpmLimit ?? fallback.authRpmLimit) || fallback.authRpmLimit)),
+    perIpRpmLimit: Math.min(2000, Math.max(60, Number(src.perIpRpmLimit ?? fallback.perIpRpmLimit) || fallback.perIpRpmLimit)),
+    authRpmLimit: Math.min(500, Math.max(15, Number(src.authRpmLimit ?? fallback.authRpmLimit) || fallback.authRpmLimit)),
     maxJsonBodyBytes: Math.min(5_242_880, Math.max(4096, Number(src.maxJsonBodyBytes ?? fallback.maxJsonBodyBytes) || fallback.maxJsonBodyBytes)),
     autoBanStrikes: Math.min(50, Math.max(0, Number(src.autoBanStrikes ?? fallback.autoBanStrikes))),
     autoBanMinutes: Math.min(1440, Math.max(1, Number(src.autoBanMinutes ?? fallback.autoBanMinutes) || fallback.autoBanMinutes)),
@@ -397,10 +397,12 @@ export async function evaluateEdgeFirewall(request: Request, env: VkshopEnv): Pr
     });
   }
 
-  // 3. Active isolate auto-ban
+  // 3. Active isolate auto-ban (ignore/clear legacy rate-limit bans so legitimate users/admins are never locked out)
   const ban = state.autoBans.get(ip);
   if (ban) {
-    if (ban.until > Date.now()) {
+    if (ban.reason === 'AUTH_RATE_LIMIT' || ban.reason === 'API_RATE_LIMIT') {
+      state.autoBans.delete(ip);
+    } else if (ban.until > Date.now()) {
       return recordBlockedEvent(state, {
         ip,
         country,
@@ -410,8 +412,9 @@ export async function evaluateEdgeFirewall(request: Request, env: VkshopEnv): Pr
         reason: `AUTO_BANNED:${ban.reason}`,
         status: 403,
       });
+    } else {
+      state.autoBans.delete(ip);
     }
-    state.autoBans.delete(ip);
   }
 
   // 4. Country blocklist (via Cloudflare edge CF-IPCountry header)
@@ -495,8 +498,15 @@ export async function evaluateEdgeFirewall(request: Request, env: VkshopEnv): Pr
     });
   }
 
-  // 8. Oversized request body guard on non-upload API routes
-  if (path.startsWith('/api/') && !path.startsWith('/api/v1/storage/upload') && !path.startsWith('/api/v1/cluster/')) {
+  // 8. Oversized JSON payload guard on non-upload/non-multipart API routes
+  const reqCt = (request.headers.get('Content-Type') ?? '').toLowerCase();
+  if (
+    path.startsWith('/api/') &&
+    !path.startsWith('/api/v1/storage/upload') &&
+    !path.startsWith('/api/v1/sellers/register') &&
+    !path.startsWith('/api/v1/cluster/') &&
+    !reqCt.includes('multipart/form-data')
+  ) {
     const contentLen = Number(request.headers.get('Content-Length') ?? 0);
     if (Number.isFinite(contentLen) && contentLen > policy.maxJsonBodyBytes) {
       return recordBlockedEvent(state, {
@@ -511,8 +521,10 @@ export async function evaluateEdgeFirewall(request: Request, env: VkshopEnv): Pr
     }
   }
 
-  // 9. Per-IP burst rate limit before D1/KV usage (auth routes tighter than general API)
-  if (path.startsWith('/api/v1/auth/') && !checkBucket(state.rateBuckets, `auth:${ip}`, policy.authRpmLimit, 60_000)) {
+  // 9. Per-IP burst rate limit before D1/KV usage (passive session-check GETs excluded; rate-limits never auto-ban CGNAT IPs)
+  const isPassiveAuthCheck =
+    method === 'GET' && (path === '/api/v1/auth/me' || path === '/api/v1/auth/staff/bootstrap-status');
+  if (path.startsWith('/api/v1/auth/') && !isPassiveAuthCheck && !checkBucket(state.rateBuckets, `auth:${ip}`, policy.authRpmLimit, 60_000)) {
     return recordBlockedEvent(state, {
       ip,
       country,
@@ -521,11 +533,11 @@ export async function evaluateEdgeFirewall(request: Request, env: VkshopEnv): Pr
       userAgent: ua,
       reason: 'AUTH_RATE_LIMIT',
       status: 429,
-      addStrike: true,
+      addStrike: false,
     });
   }
 
-  if ((path.startsWith('/api/') || path.startsWith('/ws/')) && !checkBucket(state.rateBuckets, `api:${ip}`, policy.perIpRpmLimit, 60_000)) {
+  if ((path.startsWith('/api/') || path.startsWith('/ws/')) && !isPassiveAuthCheck && !checkBucket(state.rateBuckets, `api:${ip}`, policy.perIpRpmLimit, 60_000)) {
     return recordBlockedEvent(state, {
       ip,
       country,
@@ -534,7 +546,7 @@ export async function evaluateEdgeFirewall(request: Request, env: VkshopEnv): Pr
       userAgent: ua,
       reason: 'API_RATE_LIMIT',
       status: 429,
-      addStrike: true,
+      addStrike: false,
     });
   }
 

@@ -388,10 +388,17 @@ export function createGatewayApp() {
     }
   });
 
-  // Rate limiting on sensitive auth & payment endpoints (0 KV writes)
+  // Rate limiting on sensitive mutating auth endpoints (passive /auth/me & /bootstrap-status checks excluded)
   app.use('/api/v1/auth/*', async (c, next) => {
+    if (
+      c.req.method === 'GET' &&
+      (c.req.path === '/api/v1/auth/me' || c.req.path === '/api/v1/auth/staff/bootstrap-status')
+    ) {
+      await next();
+      return;
+    }
     const ip = c.req.header('CF-Connecting-IP') ?? 'local';
-    const allowed = await checkRateLimit(`auth:${ip}`, 30, 60);
+    const allowed = await checkRateLimit(`auth:${ip}`, 60, 60);
     if (!allowed) {
       throw new AppError('Too many authentication requests. Please slow down.', 429, 'RATE_LIMITED');
     }

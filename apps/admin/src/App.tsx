@@ -99,8 +99,8 @@ export function App() {
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const loadAuth = async () => {
-    setLoading(true);
+  const loadAuth = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [me, boot] = await Promise.all([
         api<{ user: typeof user }>('/api/v1/auth/me'),
@@ -111,7 +111,7 @@ export function App() {
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to verify session');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -190,13 +190,16 @@ export function App() {
   };
 
   useEffect(() => {
-    void loadAuth();
+    void loadAuth(false);
     try {
       const curTab = new URLSearchParams(window.location.search).get('tab') || 'overview';
       window.history.replaceState({ vkAdminTab: curTab }, '', window.location.href);
     } catch {
       // ignore
     }
+  }, []);
+
+  useEffect(() => {
     const onPop = (ev: PopStateEvent) => {
       const st = ev.state as { vkAdminTab?: AdminTab } | null;
       const fromUrl = new URLSearchParams(window.location.search).get('tab') as AdminTab | null;
@@ -227,11 +230,13 @@ export function App() {
   }, [tab, mobileMenuOpen]);
 
   useEffect(() => {
-    if (user) void loadDashboardData();
-  }, [user, whatsappFilter]);
+    if (user && ['super_admin', 'admin', 'sub_admin'].includes(user.role) && !user.mustChangePassword) {
+      void loadDashboardData();
+    }
+  }, [user?.sub, user?.role, user?.mustChangePassword, whatsappFilter]);
 
   useEffect(() => {
-    if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role)) return;
+    if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role) || user.mustChangePassword) return;
     const poll = setInterval(() => {
       if (!document.hidden) void loadDashboardData(true);
     }, 30000);
@@ -239,6 +244,7 @@ export function App() {
     const wsUrl = resolveWsUrl(`/ws/realtime${token ? `?token=${encodeURIComponent(token)}` : ''}`);
     let ws: WebSocket | null = null;
     let alive = true;
+    let lastWsRefresh = 0;
     try {
       ws = new WebSocket(wsUrl);
       ws.onmessage = (ev) => {
@@ -246,7 +252,11 @@ export function App() {
         try {
           const msg = JSON.parse(String(ev.data)) as { event?: string };
           if (msg.event && ['WHATSAPP_ACTIVITY', 'WHATSAPP_CLAIMED', 'WHATSAPP_UPDATED', 'PASSWORD_RESET_REQUESTED', 'NEW_ORDER', 'RETURN_REQUESTED', 'STORE_DELETED', 'SELLER_APPLIED', 'PLATFORM_FEATURES_UPDATED', 'COMPLAINT_RAISED', 'COMPLAINT_UPDATED', 'CATALOG_UPDATED', 'CUSTOMER_UPDATED', 'CLUSTER_SYNC_UPDATED'].includes(msg.event)) {
-            void loadDashboardData(true);
+            const now = Date.now();
+            if (now - lastWsRefresh > 2000) {
+              lastWsRefresh = now;
+              void loadDashboardData(true);
+            }
           }
         } catch {
           // ignore
@@ -260,7 +270,7 @@ export function App() {
       clearInterval(poll);
       ws?.close();
     };
-  }, [user]);
+  }, [user?.sub, user?.role, user?.mustChangePassword]);
 
   if (loading) return <div style={{ minHeight: '100vh', background: 'var(--bg-primary)' }} />;
 
@@ -270,8 +280,15 @@ export function App() {
         userEmail={user.email}
         userName={user.name}
         userRole={user.role}
-        onPasswordUpdated={async () => {
-          await loadAuth();
+        onPasswordUpdated={async (res) => {
+          setUser({
+            sub: res.user.id,
+            name: res.user.name,
+            email: res.user.email,
+            role: res.user.role,
+            mustChangePassword: false,
+          });
+          await loadAuth(true);
         }}
         onLogout={async () => {
           await api('/api/v1/auth/logout', { method: 'POST' });
@@ -296,7 +313,14 @@ export function App() {
             window.location.href = res.redirectTo;
             return;
           }
-          await loadAuth();
+          setUser({
+            sub: res.user.id,
+            name: res.user.name,
+            email: res.user.email,
+            role: res.user.role,
+            mustChangePassword: res.user.mustChangePassword,
+          });
+          await loadAuth(true);
         }}
       />
     );
