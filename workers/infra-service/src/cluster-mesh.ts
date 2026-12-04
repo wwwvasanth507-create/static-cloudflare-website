@@ -604,7 +604,7 @@ export async function maybeSelfAnnounceAndHeartbeat(env: VkshopEnv, reqOrigin: s
 
   // Periodically update local request counter & announce/heartbeat to Hub if separate worker
   const lastReported = LAST_HEARTBEAT_REQ_COUNT.get(rawControl) ?? 0;
-  if (counters.workersRequestsToday - lastReported >= 20) {
+  if (counters.workersRequestsToday - lastReported >= 50) {
     LAST_HEARTBEAT_REQ_COUNT.set(rawControl, counters.workersRequestsToday);
     await env.DB_CONTROL.prepare(
       `UPDATE service_registry

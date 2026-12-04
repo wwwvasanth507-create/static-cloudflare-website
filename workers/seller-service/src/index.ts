@@ -226,7 +226,7 @@ export function createSellerRoutes() {
   // Public Stores Directory & Single Store Showcase (Edge Cache / R2 JSON with enriched products)
   app.get('/stores', async (c) => {
     const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
-    c.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+    c.header('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=300');
     return c.json(okEnvelope({ stores: snapshot.stores ?? [], servedFrom }, c.get('requestId')));
   });
 
@@ -247,7 +247,7 @@ export function createSellerRoutes() {
     const products = (snapshot.products ?? []).filter(
       (p) => (p.seller_id || 'store-vkshop-official') === storeId
     );
-    c.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+    c.header('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=300');
     return c.json(okEnvelope({ store, products, servedFrom }, c.get('requestId')));
   });
 

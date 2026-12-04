@@ -204,12 +204,28 @@ export function SellerPortal({
 
   useEffect(() => {
     void loadDashboard();
-    const timer = setInterval(() => void loadDashboard(true), 12000);
     let ws: WebSocket | null = null;
+    let wsLive = false;
+    let lastWsAt = 0;
+    const timer = setInterval(() => {
+      if (!document.hidden && !wsLive) void loadDashboard(true);
+    }, 90_000);
     const token = getSessionToken();
     if (token) {
       ws = new WebSocket(resolveWsUrl(`/ws/realtime?token=${encodeURIComponent(token)}`));
-      ws.onmessage = () => void loadDashboard(true);
+      ws.onopen = () => {
+        wsLive = true;
+      };
+      ws.onclose = () => {
+        wsLive = false;
+      };
+      ws.onmessage = () => {
+        const now = Date.now();
+        if (now - lastWsAt > 1500) {
+          lastWsAt = now;
+          void loadDashboard(true);
+        }
+      };
     }
     return () => {
       clearInterval(timer);

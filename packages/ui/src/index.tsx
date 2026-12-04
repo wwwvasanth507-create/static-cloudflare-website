@@ -118,6 +118,7 @@ export function saveSessionToken(token: string | null | undefined): void {
   if (!token) return;
   try {
     sessionStorage.setItem('vkshop_token', token);
+    localStorage.setItem('vkshop_logged_in', '1');
   } catch {
     // ignore
   }
@@ -126,6 +127,7 @@ export function saveSessionToken(token: string | null | undefined): void {
 export function clearSessionToken(): void {
   try {
     sessionStorage.removeItem('vkshop_token');
+    localStorage.removeItem('vkshop_logged_in');
   } catch {
     // ignore
   }

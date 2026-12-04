@@ -92,6 +92,10 @@ export function App() {
     r2Storage: { used_bytes: number; reserved_bytes: number; bucket_count: number };
     r2CatalogSnapshot: { servedFrom: string; generatedAt: string; productCount: number; categoryCount: number };
   } | null>(null);
+  const [firewallBundle, setFirewallBundle] = useState<{
+    nodeStats: Array<Record<string, unknown>>;
+    totalBlockedTodayCluster: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -120,50 +124,36 @@ export function App() {
     setDashboardBusy(false);
     try {
       const isSuper = user.role === 'super_admin';
-      const [
-        ov,
-        cat,
-        prd,
-        inv,
-        ord,
-        vks,
-        wa,
-        notif,
-        payCfg,
-        reg,
-        inf,
-        stf,
-        aud,
-        bkp,
-        ft,
-      ] = await Promise.all([
-        api<Record<string, unknown>>('/api/v1/analytics/overview').catch(() => null),
-        api<{ categories: Array<Record<string, unknown>> }>('/api/v1/categories'),
-        api<{ items: Array<Record<string, unknown>> }>('/api/v1/products'),
-        api<{ items: Array<Record<string, unknown>> }>('/api/v1/inventory').catch(() => ({ items: [] })),
-        api<{ orders: Array<Record<string, unknown>> }>('/api/v1/admin/orders').catch(() => ({ orders: [] })),
-        api<VkshopAdminSummary>('/api/v1/admin/vkshop-summary').catch(() => null),
-        api<{ messages: Array<Record<string, unknown>> }>(`/api/v1/admin/whatsapp/messages?status=${whatsappFilter}`).catch(() => ({ messages: [] })),
-        api<{ notifications: Array<Record<string, unknown>> }>('/api/v1/admin/notifications').catch(() => ({ notifications: [] })),
-        api<NonNullable<typeof paymentConfigs>>('/api/v1/admin/payment-configs').catch(() => null),
-        isSuper ? api<NonNullable<typeof registry>>('/api/v1/admin/storage/registry').catch(() => null) : Promise.resolve(null),
-        isSuper ? api<InfraOverview>('/api/v1/admin/infra/overview').catch(() => null) : Promise.resolve(null),
-        isSuper ? api<{ staff: Array<Record<string, unknown>> }>('/api/v1/admin/staff').catch(() => ({ staff: [] })) : Promise.resolve({ staff: [] }),
-        isSuper ? api<{ logs: Array<Record<string, unknown>> }>('/api/v1/admin/audit-logs').catch(() => ({ logs: [] })) : Promise.resolve({ logs: [] }),
-        isSuper ? api<{ backups: Array<Record<string, unknown>> }>('/api/v1/admin/backups').catch(() => ({ backups: [] })) : Promise.resolve({ backups: [] }),
-        isSuper ? api<NonNullable<typeof freeTier>>('/api/v1/admin/free-tier-status').catch(() => null) : Promise.resolve(null),
-      ]);
-      setOverview(ov);
-      setCategories(cat.categories);
-      setProducts(prd.items);
-      setInventory(inv.items);
-      setOrders(ord.orders);
-      setVkSummary(vks);
-      setWhatsappMsgs(wa.messages);
-      setNotifications(notif.notifications);
-      if (payCfg) {
-        setPaymentConfigs(payCfg);
-        const upi = payCfg.providers?.direct_upi?.config ?? {};
+      const bundle = await api<{
+        overview: Record<string, unknown> | null;
+        categories: Array<Record<string, unknown>>;
+        products: Array<Record<string, unknown>>;
+        inventory: Array<Record<string, unknown>>;
+        orders: Array<Record<string, unknown>>;
+        vkSummary: VkshopAdminSummary | null;
+        whatsappMessages: Array<Record<string, unknown>>;
+        notifications: Array<Record<string, unknown>>;
+        paymentConfigs: NonNullable<typeof paymentConfigs> | null;
+        registry: NonNullable<typeof registry> | null;
+        infra: InfraOverview | null;
+        staff: Array<Record<string, unknown>>;
+        auditLogs: Array<Record<string, unknown>>;
+        backups: Array<Record<string, unknown>>;
+        freeTier: NonNullable<typeof freeTier> | null;
+        firewall: { nodeStats: Array<Record<string, unknown>>; totalBlockedTodayCluster: number } | null;
+      }>(`/api/v1/admin/dashboard-bundle?whatsappStatus=${encodeURIComponent(whatsappFilter)}`);
+
+      setOverview(bundle.overview);
+      setCategories(bundle.categories ?? []);
+      setProducts(bundle.products ?? []);
+      setInventory(bundle.inventory ?? []);
+      setOrders(bundle.orders ?? []);
+      setVkSummary(bundle.vkSummary);
+      setWhatsappMsgs(bundle.whatsappMessages ?? []);
+      setNotifications(bundle.notifications ?? []);
+      if (bundle.paymentConfigs) {
+        setPaymentConfigs(bundle.paymentConfigs);
+        const upi = bundle.paymentConfigs.providers?.direct_upi?.config ?? {};
         setUpiDraft({
           upiId: String(upi.upiId || 'vkshop@upi'),
           merchantName: String(upi.merchantName || 'VKSHOP INDIA'),
@@ -175,12 +165,13 @@ export function App() {
       }
 
       if (isSuper) {
-        if (reg) setRegistry(reg);
-        if (inf) setInfra(inf);
-        setStaff(stf.staff);
-        setLogs(aud.logs);
-        setBackups(bkp.backups);
-        if (ft) setFreeTier(ft);
+        if (bundle.registry) setRegistry(bundle.registry);
+        if (bundle.infra) setInfra(bundle.infra);
+        setStaff(bundle.staff ?? []);
+        setLogs(bundle.auditLogs ?? []);
+        setBackups(bundle.backups ?? []);
+        if (bundle.freeTier) setFreeTier(bundle.freeTier);
+        if (bundle.firewall) setFirewallBundle(bundle.firewall);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed loading admin data');
@@ -237,9 +228,10 @@ export function App() {
 
   useEffect(() => {
     if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role) || user.mustChangePassword) return;
+    let wsConnected = false;
     const poll = setInterval(() => {
-      if (!document.hidden) void loadDashboardData(true);
-    }, 30000);
+      if (!document.hidden && !wsConnected) void loadDashboardData(true);
+    }, 180_000);
     const token = getSessionToken();
     const wsUrl = resolveWsUrl(`/ws/realtime${token ? `?token=${encodeURIComponent(token)}` : ''}`);
     let ws: WebSocket | null = null;
@@ -247,6 +239,12 @@ export function App() {
     let lastWsRefresh = 0;
     try {
       ws = new WebSocket(wsUrl);
+      ws.onopen = () => {
+        wsConnected = true;
+      };
+      ws.onclose = () => {
+        wsConnected = false;
+      };
       ws.onmessage = (ev) => {
         if (!alive) return;
         try {
@@ -765,6 +763,7 @@ export function App() {
         {tab === 'storage' && (
           <MultiCloudInfraTab
             infra={infra}
+            initialFirewall={firewallBundle as { nodeStats: never[]; totalBlockedTodayCluster: number } | null}
             actionBusy={actionBusy}
             runAdminTask={runAdminTask}
             api={api}

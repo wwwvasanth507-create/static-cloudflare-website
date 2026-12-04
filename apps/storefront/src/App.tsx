@@ -129,6 +129,7 @@ interface CachedBootstrapSnapshot {
     minOrderForRewardsPaise?: number;
   };
   paymentMethods?: Array<{ provider: string; enabled: boolean; mode: string; config: Record<string, unknown> }>;
+  _cachedAt?: number;
 }
 
 function readCachedBootstrap(): CachedBootstrapSnapshot | null {
@@ -401,41 +402,59 @@ export function App() {
     }
   };
 
-  const loadBootstrap = async (silent = false) => {
+  const loadBootstrap = async (silent = false, forceRemote = false) => {
+    const cachedSnap = readCachedBootstrap();
+    const cacheFresh = !forceRemote && cachedSnap?._cachedAt && Date.now() - cachedSnap._cachedAt < 90_000;
     if (!silent && products.length === 0) setLoading(true);
     try {
-      // Never block initial product render waiting on auth/me: launch auth check concurrently!
-      const authTask = apiFetch<{ user: typeof user }>('/api/v1/auth/me')
-        .then((meRes) => {
-          setUser(meRes.user);
-          if (meRes.user?.mustChangePassword) return;
-          if (meRes.user?.role === 'customer') {
-            void Promise.all([loadCustomerDashboard(), syncDbCartFromServer(true)]);
-          } else if (meRes.user?.role === 'seller' && page === 'home') {
-            setPage('seller');
-          }
-        })
-        .catch(() => {});
+      const hasSessionHint =
+        Boolean(getSessionToken()) ||
+        (typeof document !== 'undefined' && document.cookie.includes('vkshop_logged_in=1')) ||
+        (typeof localStorage !== 'undefined' && localStorage.getItem('vkshop_logged_in') === '1');
 
-      const snap = await apiFetch<CachedBootstrapSnapshot>('/api/v1/storefront/bootstrap');
-      setCategories(snap.categories ?? []);
-      setBrands(snap.brands ?? []);
-      setBanners(snap.banners ?? []);
-      setStores(snap.stores ?? []);
-      setProducts(snap.products ?? []);
-      if (snap.platformFeatures) setPlatformFeatures(snap.platformFeatures);
-      if (snap.rewardSettings) setRewardSettings(snap.rewardSettings);
-      if (snap.paymentMethods) {
-        setPaymentMethods(snap.paymentMethods);
-        const enabled = snap.paymentMethods.filter((m) => m.enabled);
-        if (enabled.length > 0 && !enabled.some((m) => m.provider === paymentMethod)) {
-          setPaymentMethod(enabled[0].provider as typeof paymentMethod);
+      const authTask = hasSessionHint
+        ? apiFetch<{ user: typeof user }>('/api/v1/auth/me')
+            .then((meRes) => {
+              setUser(meRes.user);
+              if (!meRes.user) {
+                try {
+                  localStorage.removeItem('vkshop_logged_in');
+                } catch {
+                  // ignore
+                }
+                return;
+              }
+              if (meRes.user.mustChangePassword) return;
+              if (meRes.user.role === 'customer') {
+                void Promise.all([loadCustomerDashboard(), syncDbCartFromServer(true)]);
+              } else if (meRes.user.role === 'seller' && page === 'home') {
+                setPage('seller');
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve();
+
+      if (!cacheFresh || products.length === 0) {
+        const snap = await apiFetch<CachedBootstrapSnapshot>('/api/v1/storefront/bootstrap');
+        setCategories(snap.categories ?? []);
+        setBrands(snap.brands ?? []);
+        setBanners(snap.banners ?? []);
+        setStores(snap.stores ?? []);
+        setProducts(snap.products ?? []);
+        if (snap.platformFeatures) setPlatformFeatures(snap.platformFeatures);
+        if (snap.rewardSettings) setRewardSettings(snap.rewardSettings);
+        if (snap.paymentMethods) {
+          setPaymentMethods(snap.paymentMethods);
+          const enabled = snap.paymentMethods.filter((m) => m.enabled);
+          if (enabled.length > 0 && !enabled.some((m) => m.provider === paymentMethod)) {
+            setPaymentMethod(enabled[0].provider as typeof paymentMethod);
+          }
         }
-      }
-      try {
-        localStorage.setItem(BOOTSTRAP_CACHE_KEY, JSON.stringify(snap));
-      } catch {
-        // ignore quota errors
+        try {
+          localStorage.setItem(BOOTSTRAP_CACHE_KEY, JSON.stringify({ ...snap, _cachedAt: Date.now() }));
+        } catch {
+          // ignore quota errors
+        }
       }
       setLoading(false);
       await authTask;
@@ -615,7 +634,7 @@ export function App() {
       } else if (msg.event === 'WHATSAPP_ACTIVITY' && user?.role === 'customer' && msg.data?.messageText) {
         setNotice(`📱 WhatsApp Live: ${String(msg.data.messageText).slice(0, 110)}`);
       } else if (['STORES_UPDATED', 'STORE_DELETED', 'CATALOG_UPDATED', 'CLUSTER_SYNC_UPDATED'].includes(msg.event)) {
-        void loadBootstrap(true);
+        void loadBootstrap(true, true);
         if (msg.event === 'CLUSTER_SYNC_UPDATED' && user?.role === 'customer') {
           void syncDbCartFromServer(false);
           if (page === 'profile' || page === 'checkout') void loadCustomerDashboard();
@@ -628,8 +647,15 @@ export function App() {
       }
     };
 
+    let wsConnected = false;
     try {
       ws = new WebSocket(wsUrl);
+      ws.onopen = () => {
+        wsConnected = true;
+      };
+      ws.onclose = () => {
+        wsConnected = false;
+      };
       ws.onmessage = (ev) => {
         try {
           handleLiveSignal(JSON.parse(String(ev.data)) as { event?: string; data?: Record<string, unknown> });
@@ -641,8 +667,10 @@ export function App() {
       // ignore if WS blocked; focus & interval fallback handle live sync
     }
 
+    let lastFocusSyncAt = Date.now();
     const onFocusSync = () => {
-      if (!alive) return;
+      if (!alive || Date.now() - lastFocusSyncAt < 60_000) return;
+      lastFocusSyncAt = Date.now();
       if (user?.role === 'customer') {
         void syncDbCartFromServer(false);
         if (page === 'profile') void loadCustomerDashboard();
@@ -655,16 +683,17 @@ export function App() {
     };
     window.addEventListener('focus', onFocusSync);
 
+    // Fallback refresh only every 3 minutes when tab is visible and WebSocket isn't active
     const pollId = setInterval(() => {
-      if (!alive || document.hidden) return;
+      if (!alive || document.hidden || wsConnected) return;
       if (user?.role === 'customer') {
         void syncDbCartFromServer(false);
         if (page === 'profile' || page === 'checkout') {
           void loadCustomerDashboard();
         }
       }
-      void loadBootstrap(true);
-    }, 30000);
+      void loadBootstrap(true, true);
+    }, 180_000);
 
     return () => {
       alive = false;
@@ -680,11 +709,28 @@ export function App() {
     setTimeout(() => setNotice(null), 5000);
   };
 
-  // Search autocomplete (R2 JSON cached, 0 D1 reads)
+  // Instant Local Search Autocomplete (0 Worker requests when products are loaded!)
   useEffect(() => {
-    const q = searchQ.trim();
+    const q = searchQ.trim().toLowerCase();
     if (q.length < 2) {
       setSuggestions([]);
+      return;
+    }
+    if (products.length > 0) {
+      const localMatches = products
+        .filter((p) =>
+          `${p.title_en} ${p.title_ta} ${p.brand} ${p.category_name_en} ${p.sku} ${p.seller_name ?? ''}`
+            .toLowerCase()
+            .includes(q)
+        )
+        .slice(0, 8)
+        .map((p) => ({
+          id: p.id,
+          slug: p.slug,
+          title: lang === 'ta' ? p.title_ta : p.title_en,
+          pricePaise: p.price_paise,
+        }));
+      setSuggestions(localMatches);
       return;
     }
     const timer = setTimeout(async () => {
@@ -694,9 +740,9 @@ export function App() {
       } catch {
         setSuggestions([]);
       }
-    }, 180);
+    }, 350);
     return () => clearTimeout(timer);
-  }, [searchQ]);
+  }, [searchQ, products, lang]);
 
   const startVoiceSearch = () => {
     const SpeechRec =
@@ -836,14 +882,9 @@ export function App() {
     setPage('product', true, { prodSlug: cachedProd?.slug || slugOrId });
     window.scrollTo({ top: 0, behavior: 'smooth' });
     try {
-      const data = await apiFetch<{ product: ProductItem }>(`/api/v1/products/${slugOrId}`);
+      const data = await apiFetch<{ product: ProductItem }>(`/api/v1/products/${slugOrId}?track=click`);
       setSelectedProduct(data.product);
       setSelectedVariantId(data.product.variants?.[0]?.id ?? null);
-      void apiFetch(`/api/v1/products/${data.product.id}/track`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ event: 'click' }),
-      }).catch(() => {});
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Product unavailable');
     } finally {
@@ -1310,7 +1351,7 @@ export function App() {
             storeId: updatedUser.storeId,
             mustChangePassword: false,
           });
-          await loadBootstrap(true);
+          await loadBootstrap(true, true);
           setPage(updatedUser.role === 'seller' ? 'seller' : 'home');
         }}
         onLogout={handleLogout}
@@ -3224,7 +3265,7 @@ export function App() {
 
         {/* SELLER PORTAL */}
         {!loading && page === 'seller' && user?.role === 'seller' && (
-          <SellerPortal categories={categories} onCatalogChanged={loadBootstrap} onLogout={handleLogout} />
+          <SellerPortal categories={categories} onCatalogChanged={() => loadBootstrap(true, true)} onLogout={handleLogout} />
         )}
 
         {/* POLICY PAGES */}

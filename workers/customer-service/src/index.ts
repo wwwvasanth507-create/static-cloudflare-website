@@ -26,6 +26,18 @@ function cookieHeader(name: string, value: string, maxAgeSeconds: number): strin
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=${maxAgeSeconds}`;
 }
 
+function setSessionCookies(
+  c: { header: (name: string, value: string, options?: { append?: boolean }) => void },
+  token: string,
+  maxAgeSeconds: number
+): void {
+  c.header('Set-Cookie', cookieHeader('vkshop_session', token, maxAgeSeconds));
+  const hint = maxAgeSeconds > 0 ? '1' : '';
+  c.header('Set-Cookie', `vkshop_logged_in=${hint}; Path=/; SameSite=Lax; Secure; Max-Age=${maxAgeSeconds}`, {
+    append: true,
+  });
+}
+
 interface StaffRow {
   id: string;
   name: string;
@@ -325,7 +337,7 @@ export function createAuthAndCustomerRoutes() {
 
     await c.env.DB_CUSTOMERS.batch(stmts);
 
-    c.header('Set-Cookie', cookieHeader('vkshop_session', token, 24 * 3600));
+    setSessionCookies(c, token, 24 * 3600);
     return c.json(
       okEnvelope(
         {
@@ -366,7 +378,7 @@ export function createAuthAndCustomerRoutes() {
         ip,
         userAgent: ua,
       });
-      c.header('Set-Cookie', cookieHeader('vkshop_session', result.token, result.maxAge));
+      setSessionCookies(c, result.token, result.maxAge);
       return c.json(
         okEnvelope({ user: result.user, token: result.token, redirectTo: result.redirectTo }, c.get('requestId'))
       );
@@ -438,7 +450,7 @@ export function createAuthAndCustomerRoutes() {
         );
       }
       await c.env.DB_CONTROL.batch(sellerStmts);
-      c.header('Set-Cookie', cookieHeader('vkshop_session', token, 12 * 3600));
+      setSessionCookies(c, token, 12 * 3600);
       return c.json(
         okEnvelope(
           {
@@ -527,7 +539,7 @@ export function createAuthAndCustomerRoutes() {
         );
       }
       await c.env.DB_CONTROL.batch(verStmts);
-      c.header('Set-Cookie', cookieHeader('vkshop_session', token, 12 * 3600));
+      setSessionCookies(c, token, 12 * 3600);
       return c.json(
         okEnvelope(
           {
@@ -591,7 +603,7 @@ export function createAuthAndCustomerRoutes() {
       password: body.password,
       ip: c.req.header('CF-Connecting-IP') ?? null,
     });
-    c.header('Set-Cookie', cookieHeader('vkshop_session', result.token, result.maxAge));
+    setSessionCookies(c, result.token, result.maxAge);
     return c.json(okEnvelope({ user: result.user, token: result.token }, c.get('requestId')));
   });
 
@@ -877,7 +889,7 @@ export function createAuthAndCustomerRoutes() {
             ? '/admin/'
             : '/';
 
-    c.header('Set-Cookie', cookieHeader('vkshop_session', newToken, maxAge));
+    setSessionCookies(c, newToken, maxAge);
     return c.json(
       okEnvelope(
         {
@@ -982,7 +994,7 @@ export function createAuthAndCustomerRoutes() {
       )
       .run();
 
-    c.header('Set-Cookie', cookieHeader('vkshop_session', token, 12 * 3600));
+    setSessionCookies(c, token, 12 * 3600);
     return c.json(okEnvelope({ user: { id, name, email, role: 'super_admin' }, token }, c.get('requestId')), 201);
   });
 
@@ -1007,7 +1019,7 @@ export function createAuthAndCustomerRoutes() {
       ip: c.req.header('CF-Connecting-IP') ?? null,
       userAgent: c.req.header('User-Agent') ?? 'Browser',
     });
-    c.header('Set-Cookie', cookieHeader('vkshop_session', result.token, result.maxAge));
+    setSessionCookies(c, result.token, result.maxAge);
     return c.json(okEnvelope({ user: result.user, token: result.token }, c.get('requestId')));
   });
 
@@ -1055,7 +1067,7 @@ export function createAuthAndCustomerRoutes() {
           .run();
       }
     }
-    c.header('Set-Cookie', cookieHeader('vkshop_session', '', 0));
+    setSessionCookies(c, '', 0);
     return c.json(okEnvelope({ loggedOut: true }, c.get('requestId')));
   });
 

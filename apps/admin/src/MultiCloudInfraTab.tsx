@@ -72,6 +72,7 @@ const cardStyle: React.CSSProperties = {
 
 export function MultiCloudInfraTab({
   infra,
+  initialFirewall,
   actionBusy,
   runAdminTask,
   api,
@@ -79,6 +80,7 @@ export function MultiCloudInfraTab({
   setNotice,
 }: {
   infra: InfraOverview | null;
+  initialFirewall?: { nodeStats: FirewallNodeStat[]; totalBlockedTodayCluster: number } | null;
   actionBusy: string | null;
   runAdminTask: (label: string, fn: () => Promise<void>) => Promise<void>;
   api: <T>(url: string, opts?: RequestInit) => Promise<T>;
@@ -86,10 +88,17 @@ export function MultiCloudInfraTab({
   setNotice: (msg: string) => void;
 }) {
   const [capMbEdit, setCapMbEdit] = useState<Record<string, string>>({});
-  const [fwNodeStats, setFwNodeStats] = useState<FirewallNodeStat[]>([]);
-  const [fwTotalClusterBlocked, setFwTotalClusterBlocked] = useState<number | null>(null);
+  const [fwNodeStats, setFwNodeStats] = useState<FirewallNodeStat[]>(() => initialFirewall?.nodeStats ?? []);
+  const [fwTotalClusterBlocked, setFwTotalClusterBlocked] = useState<number | null>(
+    () => initialFirewall?.totalBlockedTodayCluster ?? null
+  );
 
   useEffect(() => {
+    if (initialFirewall) {
+      setFwNodeStats(initialFirewall.nodeStats ?? []);
+      setFwTotalClusterBlocked(initialFirewall.totalBlockedTodayCluster ?? 0);
+      return;
+    }
     if (!infra) return;
     let active = true;
     void api<{ nodeStats: FirewallNodeStat[]; totalBlockedTodayCluster: number }>('/api/v1/admin/infra/firewall')
@@ -102,7 +111,7 @@ export function MultiCloudInfraTab({
     return () => {
       active = false;
     };
-  }, [infra?.accounts?.length, infra?.workers?.length]);
+  }, [infra?.accounts?.length, infra?.workers?.length, initialFirewall]);
 
   if (!infra) return null;
 

@@ -161,14 +161,30 @@ export function App() {
   useEffect(() => {
     if (!user || !['payment_verifier', 'verifier', 'super_admin', 'admin'].includes(user.role) || user.mustChangePassword) return;
     void loadQueue();
-    const timer = setInterval(() => void loadQueue(), 8000);
+    let liveNow = false;
+    let lastWsAt = 0;
+    const timer = setInterval(() => {
+      if (!document.hidden && !liveNow) void loadQueue();
+    }, 90_000);
 
     let ws: WebSocket | null = null;
     if (token) {
       ws = new WebSocket(resolveWsUrl(`/ws/realtime?token=${encodeURIComponent(token)}`));
-      ws.onopen = () => setWsLive(true);
-      ws.onclose = () => setWsLive(false);
-      ws.onmessage = () => void loadQueue();
+      ws.onopen = () => {
+        liveNow = true;
+        setWsLive(true);
+      };
+      ws.onclose = () => {
+        liveNow = false;
+        setWsLive(false);
+      };
+      ws.onmessage = () => {
+        const now = Date.now();
+        if (now - lastWsAt > 1000) {
+          lastWsAt = now;
+          void loadQueue();
+        }
+      };
     }
 
     return () => {

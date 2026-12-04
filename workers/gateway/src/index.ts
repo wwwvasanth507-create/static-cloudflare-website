@@ -168,6 +168,11 @@ async function checkRateLimit(key: string, maxRequests = 60, windowSec = 60): Pr
 
 export function createGatewayApp() {
   const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
+  const ISOLATE_BUNDLE_NONCE = crypto.randomUUID();
+  const getEdgeCache = (): Cache | null =>
+    typeof caches !== 'undefined' && 'default' in caches
+      ? (caches as unknown as { default: Cache }).default
+      : null;
 
   // Global Request ID, Security Headers & Multi-Worker Single-Domain CORS
   app.use('*', async (c, next) => {
@@ -202,6 +207,13 @@ export function createGatewayApp() {
       });
     }
 
+    // Internal in-process bundle subcalls skip firewall, rate limits, and duplicate Worker counters
+    const isInternalBundleSubcall = c.req.header('X-VKSHOP-Internal-Bundle') === ISOLATE_BUNDLE_NONCE;
+    if (isInternalBundleSubcall) {
+      await next();
+      return;
+    }
+
     // Multi-Account Edge Firewall: blocks scanners, abusers & disallowed methods with 0 D1/KV/R2 reads
     const blockedRes = await evaluateEdgeFirewall(c.req.raw, c.env);
     if (blockedRes) {
@@ -213,14 +225,14 @@ export function createGatewayApp() {
       return blockedRes;
     }
 
-    // Ultra-fast Public GET Micro-Cache (serves warm catalog/bootstrap/stores/features in <1ms without hitting D1 or R2)
+    // Ultra-fast Public GET Micro-Cache + Edge Cache API (serves warm catalog/bootstrap/stores/features in <1ms)
     const rawCtrlForCache = unwrapD1(c.env.DB_CONTROL);
     const hasAuthHeader = Boolean(c.req.header('Authorization') || extractBearerOrCookie(c.req.raw));
     if (isPublicCacheableGet(c.req.method, c.req.path, hasAuthHeader)) {
       const bucket = PUBLIC_GET_CACHE.get(rawCtrlForCache);
       const cacheKey = `${c.req.path}${new URL(c.req.url).search}`;
       const hit = bucket?.get(cacheKey);
-      if (hit && Date.now() - hit.cachedAt < 25_000) {
+      if (hit && Date.now() - hit.cachedAt < 60_000) {
         if (
           c.req.path.startsWith('/api/v1/products') ||
           c.req.path.startsWith('/api/v1/storefront/bootstrap') ||
@@ -243,6 +255,31 @@ export function createGatewayApp() {
           resHeaders.set('Vary', 'Origin');
         }
         return new Response(hit.body, { status: 200, headers: resHeaders });
+      }
+      const edgeCache = getEdgeCache();
+      if (edgeCache && !c.req.path.startsWith('/api/v1/cluster/route')) {
+        const edgeUrl = `https://vkshop-edge.internal${cacheKey}`;
+        const edgeHit = await edgeCache.match(new Request(edgeUrl)).catch(() => null);
+        if (edgeHit) {
+          const body = await edgeHit.text();
+          const ct = edgeHit.headers.get('Content-Type') || 'application/json; charset=utf-8';
+          const cc = edgeHit.headers.get('Cache-Control') || 'public, max-age=45, s-maxage=120, stale-while-revalidate=300';
+          const resHeaders = new Headers({
+            'Content-Type': ct,
+            'Cache-Control': cc,
+            'X-Request-Id': requestId,
+            'X-VKSHOP-Edge-Cache': 'POP-HIT',
+            'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'DENY',
+            'Referrer-Policy': 'strict-origin-when-cross-origin',
+          });
+          if (origin && isTrustedClusterOrigin) {
+            resHeaders.set('Access-Control-Allow-Origin', origin);
+            resHeaders.set('Access-Control-Allow-Credentials', 'true');
+            resHeaders.set('Vary', 'Origin');
+          }
+          return new Response(body, { status: 200, headers: resHeaders });
+        }
       }
     }
 
@@ -343,9 +380,20 @@ export function createGatewayApp() {
     const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(c.req.method);
     const hasAuthHdr = Boolean(c.req.header('Authorization') || extractBearerOrCookie(c.req.raw));
 
-    // Populate or invalidate ultra-fast Public GET Micro-Cache cleanly
+    // Populate or invalidate ultra-fast Public GET Micro-Cache + Edge Cache cleanly
+    const edgeCache = getEdgeCache();
     if (isMutation && c.res.status < 400) {
       invalidatePublicResponseCache(rawControl);
+      if (edgeCache) {
+        const purgePaths = [
+          '/api/v1/storefront/bootstrap',
+          '/api/v1/categories',
+          '/api/v1/products',
+          '/api/v1/stores',
+          '/api/v1/site-features',
+        ];
+        void Promise.all(purgePaths.map((p) => edgeCache.delete(new Request(`https://vkshop-edge.internal${p}`)).catch(() => {})));
+      }
     } else if (
       c.res.status === 200 &&
       isPublicCacheableGet(c.req.method, c.req.path, hasAuthHdr) &&
@@ -354,18 +402,34 @@ export function createGatewayApp() {
       try {
         const cloned = c.res.clone();
         const bodyText = await cloned.text();
+        const cacheKey = `${c.req.path}${new URL(c.req.url).search}`;
+        const contentType = c.res.headers.get('content-type') || 'application/json; charset=utf-8';
+        const cacheControl = c.res.headers.get('cache-control') || 'public, max-age=45, s-maxage=120, stale-while-revalidate=300';
         let bucket = PUBLIC_GET_CACHE.get(rawControl);
         if (!bucket) {
           bucket = new Map();
           PUBLIC_GET_CACHE.set(rawControl, bucket);
         }
         if (bucket.size > 80) bucket.clear();
-        bucket.set(`${c.req.path}${new URL(c.req.url).search}`, {
+        bucket.set(cacheKey, {
           body: bodyText,
-          contentType: c.res.headers.get('content-type') || 'application/json; charset=utf-8',
-          cacheControl: c.res.headers.get('cache-control') || 'public, max-age=15',
+          contentType,
+          cacheControl,
           cachedAt: Date.now(),
         });
+        if (edgeCache && !c.req.path.startsWith('/api/v1/cluster/route')) {
+          void edgeCache
+            .put(
+              new Request(`https://vkshop-edge.internal${cacheKey}`),
+              new Response(bodyText, {
+                headers: {
+                  'Content-Type': contentType,
+                  'Cache-Control': 'public, max-age=60',
+                },
+              })
+            )
+            .catch(() => {});
+        }
       } catch {
         // non-fatal cache store skip
       }
@@ -680,6 +744,101 @@ export function createGatewayApp() {
           synced: true,
           generatedAt: snapshot.generatedAt,
           productCount: snapshot.products.length,
+        },
+        c.get('requestId')
+      )
+    );
+  });
+
+  // Single Bundled Admin Dashboard Endpoint (collapses 16 HTTP Worker requests into 1!)
+  app.get('/api/v1/admin/dashboard-bundle', async (c) => {
+    const session = c.get('session');
+    if (!session || !['super_admin', 'admin', 'sub_admin'].includes(session.role)) {
+      throw new AppError('Admin privileges required.', 403, 'FORBIDDEN');
+    }
+    const isSuper = session.role === 'super_admin';
+    const whatsappStatus = encodeURIComponent(c.req.query('whatsappStatus') || 'ALL');
+    const origin = new URL(c.req.url).origin;
+    const subHeaders = new Headers();
+    const authHdr = c.req.header('Authorization');
+    const cookieHdr = c.req.header('Cookie');
+    if (authHdr) subHeaders.set('Authorization', authHdr);
+    if (cookieHdr) subHeaders.set('Cookie', cookieHdr);
+    subHeaders.set('X-VKSHOP-Internal-Bundle', ISOLATE_BUNDLE_NONCE);
+
+    let execCtx: typeof c.executionCtx | undefined;
+    try {
+      execCtx = c.executionCtx;
+    } catch {
+      execCtx = undefined;
+    }
+
+    const callSub = async <T>(path: string, fallback: T): Promise<T> => {
+      try {
+        const res = await app.fetch(new Request(`${origin}${path}`, { headers: subHeaders }), c.env, execCtx);
+        if (!res.ok) return fallback;
+        const json = (await res.json()) as { ok?: boolean; data?: T };
+        return json?.ok && json.data !== undefined ? json.data : fallback;
+      } catch {
+        return fallback;
+      }
+    };
+
+    const [
+      overview,
+      categoriesRes,
+      productsRes,
+      inventoryRes,
+      ordersRes,
+      vkSummary,
+      whatsappRes,
+      notificationsRes,
+      paymentConfigs,
+      registry,
+      infra,
+      staffRes,
+      auditRes,
+      backupsRes,
+      freeTier,
+      firewall,
+    ] = await Promise.all([
+      callSub<Record<string, unknown> | null>('/api/v1/analytics/overview', null),
+      callSub<{ categories: Array<Record<string, unknown>> }>('/api/v1/categories', { categories: [] }),
+      callSub<{ items: Array<Record<string, unknown>> }>('/api/v1/products', { items: [] }),
+      callSub<{ items: Array<Record<string, unknown>> }>('/api/v1/inventory', { items: [] }),
+      callSub<{ orders: Array<Record<string, unknown>> }>('/api/v1/admin/orders', { orders: [] }),
+      callSub<Record<string, unknown> | null>('/api/v1/admin/vkshop-summary', null),
+      callSub<{ messages: Array<Record<string, unknown>> }>(`/api/v1/admin/whatsapp/messages?status=${whatsappStatus}`, { messages: [] }),
+      callSub<{ notifications: Array<Record<string, unknown>> }>('/api/v1/admin/notifications', { notifications: [] }),
+      callSub<Record<string, unknown> | null>('/api/v1/admin/payment-configs', null),
+      isSuper ? callSub<Record<string, unknown> | null>('/api/v1/admin/storage/registry', null) : Promise.resolve(null),
+      isSuper ? callSub<Record<string, unknown> | null>('/api/v1/admin/infra/overview', null) : Promise.resolve(null),
+      isSuper ? callSub<{ staff: Array<Record<string, unknown>> }>('/api/v1/admin/staff', { staff: [] }) : Promise.resolve({ staff: [] }),
+      isSuper ? callSub<{ logs: Array<Record<string, unknown>> }>('/api/v1/admin/audit-logs', { logs: [] }) : Promise.resolve({ logs: [] }),
+      isSuper ? callSub<{ backups: Array<Record<string, unknown>> }>('/api/v1/admin/backups', { backups: [] }) : Promise.resolve({ backups: [] }),
+      isSuper ? callSub<Record<string, unknown> | null>('/api/v1/admin/free-tier-status', null) : Promise.resolve(null),
+      isSuper ? callSub<Record<string, unknown> | null>('/api/v1/admin/infra/firewall', null) : Promise.resolve(null),
+    ]);
+
+    return c.json(
+      okEnvelope(
+        {
+          overview,
+          categories: categoriesRes.categories ?? [],
+          products: productsRes.items ?? [],
+          inventory: inventoryRes.items ?? [],
+          orders: ordersRes.orders ?? [],
+          vkSummary,
+          whatsappMessages: whatsappRes.messages ?? [],
+          notifications: notificationsRes.notifications ?? [],
+          paymentConfigs,
+          registry,
+          infra,
+          staff: staffRes.staff ?? [],
+          auditLogs: auditRes.logs ?? [],
+          backups: backupsRes.backups ?? [],
+          freeTier,
+          firewall,
         },
         c.get('requestId')
       )

@@ -111,7 +111,7 @@ export function createCatalogRoutes() {
   // Combined Storefront Bootstrap from Edge Cache / R2 JSON (1 fast HTTP call, 0 D1 reads steady state!)
   app.get('/storefront/bootstrap', async (c) => {
     const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
-    c.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+    c.header('Cache-Control', 'public, max-age=45, s-maxage=120, stale-while-revalidate=300');
     return c.json(
       okEnvelope(
         {
@@ -149,7 +149,7 @@ export function createCatalogRoutes() {
   // Categories, Brands & Banners served from Edge Cache / R2 JSON Snapshot (0 D1 reads on steady state)
   app.get('/categories', async (c) => {
     const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
-    c.header('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
+    c.header('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=300');
     return c.json(
       okEnvelope(
         {
@@ -197,7 +197,7 @@ export function createCatalogRoutes() {
       limit: Number(c.req.query('limit') || 48),
     });
 
-    c.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+    c.header('Cache-Control', 'public, max-age=45, s-maxage=120, stale-while-revalidate=300');
     return c.json(
       okEnvelope(
         { ...result, servedFrom, snapshotGeneratedAt: snapshot.generatedAt },
@@ -208,6 +208,7 @@ export function createCatalogRoutes() {
 
   app.get('/products/:idOrSlug', async (c) => {
     const idOrSlug = c.req.param('idOrSlug');
+    const track = c.req.query('track');
     const { snapshot, servedFrom } = await loadCatalogSnapshot(c.env);
     const product = snapshot.products.find((p) => p.id === idOrSlug || p.slug === idOrSlug);
     if (!product) throw new AppError('Product not found.', 404, 'PRODUCT_NOT_FOUND');
@@ -223,6 +224,16 @@ export function createCatalogRoutes() {
       )
         .bind(product.id)
         .all(),
+      ...(track === 'click'
+        ? [
+            c.env.DB_CATALOG.prepare(
+              'UPDATE products SET clicks_count = COALESCE(clicks_count, 0) + 1 WHERE id = ?'
+            )
+              .bind(product.id)
+              .run()
+              .catch(() => null),
+          ]
+        : []),
     ]);
 
     const related = snapshot.products

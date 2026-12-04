@@ -96,4 +96,57 @@ describe('$0 Free-Tier Guardrails & R2 JSON Catalog Offloading', () => {
     });
     expect(blockedUpload.status).toBe(507);
   });
+
+  it('bundles admin dashboard endpoints, tracks product click inline, and sets guest-skip session hint cookie', async () => {
+    const { request, env } = await createVkshopTestHarness();
+
+    const boot = await request('/api/v1/auth/staff/bootstrap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Root', email: 'root@vkshop.test', password: 'SuperSecretPassword123' }),
+    });
+    expect(boot.status).toBe(201);
+    expect(boot.headers.get('set-cookie') ?? '').toContain('vkshop_logged_in=1');
+    const { data: adminAuth } = (await boot.json()) as { data: { token: string } };
+
+    const bundleRes = await request('/api/v1/admin/dashboard-bundle?whatsappStatus=ALL', {
+      headers: { Authorization: `Bearer ${adminAuth.token}` },
+    });
+    expect(bundleRes.status).toBe(200);
+    const bundleJson = (await bundleRes.json()) as {
+      data: {
+        overview: unknown;
+        categories: unknown[];
+        products: Array<{ id: string; slug: string; clicks_count?: number }>;
+        orders: unknown[];
+        vkSummary: unknown;
+        infra: unknown;
+        firewall: unknown;
+      };
+    };
+    expect(bundleJson.data.overview).toBeTruthy();
+    expect(Array.isArray(bundleJson.data.categories)).toBe(true);
+    expect(bundleJson.data.products.length).toBeGreaterThan(0);
+    expect(Array.isArray(bundleJson.data.orders)).toBe(true);
+    expect(bundleJson.data.vkSummary).toBeTruthy();
+    expect(bundleJson.data.infra).toBeTruthy();
+    expect(bundleJson.data.firewall).toBeTruthy();
+
+    const target = bundleJson.data.products[0];
+    const beforeRow = await env.DB_CATALOG.prepare('SELECT COALESCE(clicks_count, 0) AS clicks FROM products WHERE id = ?')
+      .bind(target.id)
+      .first<{ clicks: number }>();
+
+    const trackedRes = await request(`/api/v1/products/${target.slug}?track=click`);
+    expect(trackedRes.status).toBe(200);
+    const trackedJson = (await trackedRes.json()) as {
+      data: { product: { slug: string } };
+    };
+    expect(trackedJson.data.product.slug).toBe(target.slug);
+
+    const afterRow = await env.DB_CATALOG.prepare('SELECT COALESCE(clicks_count, 0) AS clicks FROM products WHERE id = ?')
+      .bind(target.id)
+      .first<{ clicks: number }>();
+    expect(Number(afterRow?.clicks ?? 0)).toBe(Number(beforeRow?.clicks ?? 0) + 1);
+  });
 });
