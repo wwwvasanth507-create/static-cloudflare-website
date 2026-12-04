@@ -245,7 +245,7 @@ export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2Catalog
   }));
 
   const snapshot: R2CatalogSnapshot = {
-    version: 5,
+    version: 6,
     generatedAt: new Date().toISOString(),
     source: 'r2_json_snapshot',
     categories: catRes.results ?? [],
@@ -306,7 +306,7 @@ export async function loadCatalogSnapshot(env: VkshopEnv): Promise<{
     const hit = await cacheStorage.match(new Request(EDGE_CACHE_URL));
     if (hit) {
       const snapshot = (await hit.json()) as R2CatalogSnapshot;
-      if ((snapshot.version ?? 1) >= 5) {
+      if ((snapshot.version ?? 1) >= 6) {
         ISOLATE_SNAPSHOT_CACHE.set(rawCatalogDb, { snapshot, cachedAt: Date.now() });
         recordMetric(env, 'r2CatalogHit', 1);
         return { snapshot, servedFrom: 'edge_cache' };
@@ -319,7 +319,7 @@ export async function loadCatalogSnapshot(env: VkshopEnv): Promise<{
     recordMetric(env, 'r2ClassB', 1);
     if (r2Obj) {
       const snapshot = JSON.parse(await r2Obj.text()) as R2CatalogSnapshot;
-      if ((snapshot.version ?? 1) >= 5) {
+      if ((snapshot.version ?? 1) >= 6) {
         ISOLATE_SNAPSHOT_CACHE.set(rawCatalogDb, { snapshot, cachedAt: Date.now() });
         recordMetric(env, 'r2CatalogHit', 1);
         return { snapshot, servedFrom: 'r2_json' };
