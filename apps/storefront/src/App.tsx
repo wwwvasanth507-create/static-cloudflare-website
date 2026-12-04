@@ -11,6 +11,8 @@ import {
   beginGlobalLoading,
   clearSessionToken,
   getSessionToken,
+  isNativeAndroidApp,
+  resolveApiUrl,
   resolveWsUrl,
   useI18n,
   useTheme,
@@ -102,8 +104,38 @@ const POLICY_COPY: Record<string, { title: string; body: string }> = {
 };
 
 const apiFetch = vkApiFetch;
+const BOOTSTRAP_CACHE_KEY = 'vkshop_storefront_snapshot_v1';
+
+interface CachedBootstrapSnapshot {
+  categories?: Array<{ id: string; slug: string; name_en: string; name_ta: string; icon?: string }>;
+  brands?: Array<{ id: string; name: string; slug: string }>;
+  banners?: Array<{ id: string; title: string; subtitle: string; badge_text: string; link_url: string }>;
+  stores?: Array<Record<string, unknown>>;
+  products?: ProductItem[];
+  platformFeatures?: Record<string, unknown>;
+  rewardSettings?: {
+    enableRewards?: boolean;
+    pointsPer100Inr?: number;
+    pointValuePaise?: number;
+    maxRedeemPercent?: number;
+    minOrderForRewardsPaise?: number;
+  };
+  paymentMethods?: Array<{ provider: string; enabled: boolean; mode: string; config: Record<string, unknown> }>;
+}
+
+function readCachedBootstrap(): CachedBootstrapSnapshot | null {
+  try {
+    const raw = localStorage.getItem(BOOTSTRAP_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedBootstrapSnapshot;
+    return Array.isArray(parsed.products) && parsed.products.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 export function App() {
+  const initialSnap = React.useMemo(() => readCachedBootstrap(), []);
   const { lang, setLang, t } = useI18n();
   const { theme, toggleTheme } = useTheme();
   const [page, setPage] = useState<Page>(() => {
@@ -125,13 +157,19 @@ export function App() {
     storeId?: string | null;
   } | null>(null);
   const [superAdminExists, setSuperAdminExists] = useState(true);
-  const [platformFeatures, setPlatformFeatures] = useState<Record<string, unknown>>({ enableReturns: true });
-  const [categories, setCategories] = useState<Array<{ id: string; slug: string; name_en: string; name_ta: string; icon?: string }>>([]);
-  const [brands, setBrands] = useState<Array<{ id: string; name: string; slug: string }>>([]);
-  const [banners, setBanners] = useState<Array<{ id: string; title: string; subtitle: string; badge_text: string; link_url: string }>>([]);
+  const [platformFeatures, setPlatformFeatures] = useState<Record<string, unknown>>(
+    () => initialSnap?.platformFeatures ?? { enableReturns: true }
+  );
+  const [categories, setCategories] = useState<Array<{ id: string; slug: string; name_en: string; name_ta: string; icon?: string }>>(
+    () => initialSnap?.categories ?? []
+  );
+  const [brands, setBrands] = useState<Array<{ id: string; name: string; slug: string }>>(() => initialSnap?.brands ?? []);
+  const [banners, setBanners] = useState<Array<{ id: string; title: string; subtitle: string; badge_text: string; link_url: string }>>(
+    () => initialSnap?.banners ?? []
+  );
   const [bannerIdx, setBannerIdx] = useState(0);
-  const [products, setProducts] = useState<ProductItem[]>([]);
-  const [stores, setStores] = useState<Array<Record<string, unknown>>>([]);
+  const [products, setProducts] = useState<ProductItem[]>(() => initialSnap?.products ?? []);
+  const [stores, setStores] = useState<Array<Record<string, unknown>>>(() => initialSnap?.stores ?? []);
   const [selectedStoreId, setSelectedStoreId] = useState<string | null>(() => new URLSearchParams(window.location.search).get('store'));
   const [selectedStore, setSelectedStore] = useState<Record<string, unknown> | null>(null);
   const [storeProducts, setStoreProducts] = useState<ProductItem[]>([]);
@@ -214,7 +252,7 @@ export function App() {
   } | null>(null);
   const [utrInput, setUtrInput] = useState('');
   const [utrNote, setUtrNote] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !initialSnap);
   const [productLoading, setProductLoading] = useState(false);
   const [pinChecking, setPinChecking] = useState(false);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
@@ -307,23 +345,22 @@ export function App() {
     }
   };
 
-  const loadBootstrap = async () => {
-    setLoading(true);
+  const loadBootstrap = async (silent = false) => {
+    if (!silent && products.length === 0) setLoading(true);
     try {
-      const [meRes, snap] = await Promise.all([
-        apiFetch<{ user: typeof user }>('/api/v1/auth/me'),
-        apiFetch<{
-          categories: Array<{ id: string; slug: string; name_en: string; name_ta: string; icon?: string }>;
-          brands?: Array<{ id: string; name: string; slug: string }>;
-          banners?: Array<{ id: string; title: string; subtitle: string; badge_text: string; link_url: string }>;
-          stores?: Array<Record<string, unknown>>;
-          products: ProductItem[];
-          platformFeatures?: Record<string, unknown>;
-          rewardSettings?: typeof rewardSettings;
-          paymentMethods?: Array<{ provider: string; enabled: boolean; mode: string; config: Record<string, unknown> }>;
-        }>('/api/v1/storefront/bootstrap'),
-      ]);
-      setUser(meRes.user);
+      // Never block initial product render waiting on auth/me: launch auth check concurrently!
+      const authTask = apiFetch<{ user: typeof user }>('/api/v1/auth/me')
+        .then((meRes) => {
+          setUser(meRes.user);
+          if (meRes.user?.role === 'customer') {
+            void Promise.all([loadCustomerDashboard(), syncDbCartFromServer(true)]);
+          } else if (meRes.user?.role === 'seller' && page === 'home') {
+            setPage('seller');
+          }
+        })
+        .catch(() => {});
+
+      const snap = await apiFetch<CachedBootstrapSnapshot>('/api/v1/storefront/bootstrap');
       setCategories(snap.categories ?? []);
       setBrands(snap.brands ?? []);
       setBanners(snap.banners ?? []);
@@ -338,14 +375,17 @@ export function App() {
           setPaymentMethod(enabled[0].provider as typeof paymentMethod);
         }
       }
-
-      if (meRes.user?.role === 'customer') {
-        void Promise.all([loadCustomerDashboard(), syncDbCartFromServer(true)]);
-      } else if (meRes.user?.role === 'seller' && page === 'home') {
-        setPage('seller');
+      try {
+        localStorage.setItem(BOOTSTRAP_CACHE_KEY, JSON.stringify(snap));
+      } catch {
+        // ignore quota errors
       }
+      setLoading(false);
+      await authTask;
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Unable to load VKSHOP');
+      if (products.length === 0) {
+        setError(e instanceof Error ? e.message : 'Unable to load VKSHOP');
+      }
     } finally {
       setLoading(false);
     }
@@ -376,7 +416,7 @@ export function App() {
   };
 
   useEffect(() => {
-    void loadBootstrap();
+    void loadBootstrap(true);
   }, []);
 
   // Load superAdminExists lazily only when Auth page opens
@@ -436,7 +476,7 @@ export function App() {
       } else if (msg.event === 'WHATSAPP_ACTIVITY' && user?.role === 'customer' && msg.data?.messageText) {
         setNotice(`📱 WhatsApp Live: ${String(msg.data.messageText).slice(0, 110)}`);
       } else if (['STORES_UPDATED', 'STORE_DELETED', 'CATALOG_UPDATED', 'CLUSTER_SYNC_UPDATED'].includes(msg.event)) {
-        void loadBootstrap();
+        void loadBootstrap(true);
         if (msg.event === 'CLUSTER_SYNC_UPDATED' && user?.role === 'customer') {
           void syncDbCartFromServer(false);
           if (page === 'profile' || page === 'checkout') void loadCustomerDashboard();
@@ -484,13 +524,8 @@ export function App() {
           void loadCustomerDashboard();
         }
       }
-      void apiFetch<{ platformFeatures: Record<string, unknown> }>('/api/v1/site-features')
-        .then((r) => {
-          if (r.platformFeatures) setPlatformFeatures(r.platformFeatures);
-        })
-        .catch(() => {});
-      void loadBootstrap();
-    }, 15000);
+      void loadBootstrap(true);
+    }, 30000);
 
     return () => {
       alive = false;
@@ -1056,7 +1091,7 @@ export function App() {
 
         <div className="vk-thumb" onClick={() => openProduct(p.slug)}>
           {primaryMedia ? (
-            <img src={`/api/v1/storage/objects/${primaryMedia.storage_object_id || primaryMedia.id}`} alt={p.title_en} loading="lazy" />
+            <img src={resolveApiUrl(`/api/v1/storage/objects/${primaryMedia.storage_object_id || primaryMedia.id}`)} alt={p.title_en} loading="lazy" />
           ) : (
             <img src="/vkshop-logo.jpg" alt={p.title_en} style={{ padding: 24, opacity: 0.9 }} />
           )}
@@ -1203,6 +1238,11 @@ export function App() {
             <button type="button" className="vk-nav-btn" onClick={() => setPage('stores')}>
               🏪 Sellers
             </button>
+            {!isNativeAndroidApp() && (
+              <a href="/VKSHOP.apk" download className="vk-nav-btn" title="Install VKSHOP Android App (APK)" style={{ textDecoration: 'none' }}>
+                📱 App
+              </a>
+            )}
             <button type="button" className="vk-nav-btn" onClick={() => setPage('cart')}>
               🛒 {t('cart')}
               {cart.length > 0 && (
@@ -1353,7 +1393,7 @@ export function App() {
                       <div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
                           <img
-                            src={s.logo_key ? `/api/v1/storage/objects/${String(s.logo_key)}` : '/vkshop-logo.jpg'}
+                            src={s.logo_key ? resolveApiUrl(`/api/v1/storage/objects/${String(s.logo_key)}`) : '/vkshop-logo.jpg'}
                             alt={String(s.store_name)}
                             style={{ width: 42, height: 42, borderRadius: 10, objectFit: 'cover', border: '1px solid var(--border-color)' }}
                           />
@@ -1412,7 +1452,7 @@ export function App() {
                 <img
                   src={
                     selectedProduct.media?.[0]
-                      ? `/api/v1/storage/objects/${selectedProduct.media[0].storage_object_id || selectedProduct.media[0].id}`
+                      ? resolveApiUrl(`/api/v1/storage/objects/${selectedProduct.media[0].storage_object_id || selectedProduct.media[0].id}`)
                       : '/vkshop-logo.jpg'
                   }
                   alt={selectedProduct.title_en}
@@ -2781,7 +2821,7 @@ export function App() {
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
                       <img
-                        src={s.logo_key ? `/api/v1/storage/objects/${String(s.logo_key)}` : '/vkshop-logo.jpg'}
+                        src={s.logo_key ? resolveApiUrl(`/api/v1/storage/objects/${String(s.logo_key)}`) : '/vkshop-logo.jpg'}
                         alt={String(s.store_name)}
                         style={{ width: 48, height: 48, borderRadius: 12, objectFit: 'cover', border: '1px solid var(--border-color)' }}
                       />
@@ -2831,7 +2871,7 @@ export function App() {
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
                         <img
-                          src={selectedStore.logo_key ? `/api/v1/storage/objects/${String(selectedStore.logo_key)}` : '/vkshop-logo.jpg'}
+                          src={selectedStore.logo_key ? resolveApiUrl(`/api/v1/storage/objects/${String(selectedStore.logo_key)}`) : '/vkshop-logo.jpg'}
                           alt={String(selectedStore.store_name)}
                           style={{ width: 72, height: 72, borderRadius: 16, objectFit: 'cover', border: '1px solid var(--border-color)' }}
                         />

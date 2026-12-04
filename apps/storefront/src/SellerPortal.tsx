@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge, beginGlobalLoading, getSessionToken, resolveWsUrl, vkApiFetch, vkRawFetch } from '@vkshop/ui';
+import { ErrorPanel, LoadingPanel, StatusBadge, beginGlobalLoading, getSessionToken, resolveApiUrl, resolveWsUrl, vkApiFetch, vkRawFetch } from '@vkshop/ui';
 
 type SellerTab =
   | 'overview'
@@ -730,7 +730,7 @@ export function SellerPortal({
                   <div key={String(p.id)} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 0', borderBottom: '1px solid var(--border-color)', gap: 12, flexWrap: 'wrap' }}>
                     <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
                       <img
-                        src={imgId ? `/api/v1/storage/objects/${imgId}` : '/vkshop-logo.jpg'}
+                        src={imgId ? resolveApiUrl(`/api/v1/storage/objects/${imgId}`) : '/vkshop-logo.jpg'}
                         alt={String(p.title_en)}
                         style={{ width: 58, height: 58, objectFit: 'cover', borderRadius: 10, border: '1px solid var(--border-color)', background: '#fff' }}
                       />

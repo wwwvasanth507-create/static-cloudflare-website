@@ -339,9 +339,12 @@ export async function evaluateEdgeFirewall(request: Request, env: VkshopEnv): Pr
   const rawControl = unwrapD1(env.DB_CONTROL);
   const state = getState(rawControl);
 
-  // Lazy load policy at most every 30s (does not block if fresh empty DB)
-  if (state.policyLoadedAt === 0 || Date.now() - state.policyLoadedAt > 30_000) {
-    await refreshFirewallPolicyFromDb(rawControl);
+  // Non-blocking policy refresh every 60s so cold edge requests never stall waiting on D1!
+  if (state.policyLoadedAt === 0) {
+    state.policyLoadedAt = Date.now();
+    void refreshFirewallPolicyFromDb(rawControl);
+  } else if (Date.now() - state.policyLoadedAt > 60_000) {
+    void refreshFirewallPolicyFromDb(rawControl);
   }
 
   const policy = state.policy;

@@ -23,9 +23,13 @@
     "test:watch": "vitest",
     "verify:migrations": "node scripts/migrate/validate.mjs",
     "deploy": "npm run build && wrangler deploy --config wrangler.jsonc",
-    "deploy:cluster": "node scripts/deploy/deploy-cluster.mjs"
+    "deploy:cluster": "node scripts/deploy/deploy-cluster.mjs",
+    "android:sync": "npm run build && npx cap sync android",
+    "android:apk": "npm run android:sync && cd android && gradlew assembleRelease"
   },
   "dependencies": {
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/core": "^9.0.0",
     "hono": "^4.7.10",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",
@@ -33,6 +37,8 @@
     "zod": "^3.25.28"
   },
   "devDependencies": {
+    "@capacitor/android": "^9.0.0",
+    "@capacitor/cli": "^9.0.0",
     "@cloudflare/workers-types": "^5.20261129.1",
     "@types/qrcode": "^1.5.5",
     "@types/react": "^19.1.2",

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { StatusBadge, getSessionToken, vkRawFetch } from '@vkshop/ui';
+import { StatusBadge, getSessionToken, resolveApiUrl, vkRawFetch } from '@vkshop/ui';
 
 export interface VkshopAdminSummary {
   stores: Array<Record<string, unknown>>;
@@ -203,7 +203,7 @@ export function VkshopAdminTabs({
                         {['aadhaar_front_key', 'aadhaar_back_key', 'photo_key', 'signature_key'].map((k) => {
                           const val = String(s[k] || '');
                           return val.startsWith('obj_') || val.startsWith('bkt') ? (
-                            <a key={k} href={`/api/v1/storage/objects/${val}`} target="_blank" rel="noreferrer" style={{ color: 'var(--primary)' }}>
+                            <a key={k} href={resolveApiUrl(`/api/v1/storage/objects/${val}`)} target="_blank" rel="noreferrer" style={{ color: 'var(--primary)' }}>
                               View {k.replace('_key', '')} ↗
                             </a>
                           ) : null;

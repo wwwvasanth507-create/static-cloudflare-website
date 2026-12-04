@@ -72,6 +72,28 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     }
   }, [theme]);
 
+  useEffect(() => {
+    if (!isNativeAndroidApp()) return;
+    let cleanup: (() => void) | null = null;
+    void import('@capacitor/app')
+      .then(({ App }) =>
+        App.addListener('backButton', ({ canGoBack }) => {
+          if (canGoBack && window.history.length > 1) {
+            window.history.back();
+          } else {
+            void App.exitApp();
+          }
+        })
+      )
+      .then((handle) => {
+        cleanup = () => void handle.remove();
+      })
+      .catch(() => {});
+    return () => {
+      cleanup?.();
+    };
+  }, []);
+
   const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
 
   return <ThemeContext.Provider value={{ theme, toggleTheme }}>{children}</ThemeContext.Provider>;
@@ -149,27 +171,48 @@ function getIstDayKeyClient(): string {
   return nowIst.toISOString().slice(0, 10);
 }
 
+const BUILTIN_CLUSTER_SEEDS = [
+  'https://static-cloudflare-website.www-vasanth507.workers.dev',
+  'https://vkshop-edge-2.vkshop.workers.dev',
+];
+
+export function isNativeAndroidApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  const cap = (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+  if (cap?.isNativePlatform?.()) return true;
+  if (window.location.origin === 'capacitor://localhost') return true;
+  if (window.location.protocol === 'https:' && window.location.hostname === 'localhost' && !window.location.port) return true;
+  return false;
+}
+
 function hydrateClusterFromStorage(): void {
   if (typeof window === 'undefined' || knownClusterWorkers.length > 0) return;
   try {
     const raw = window.localStorage.getItem(CLUSTER_STORAGE_KEY);
-    if (!raw) return;
-    const saved = JSON.parse(raw) as {
-      dayKey?: string;
-      activeBase?: string;
-      pool?: string[];
-      savedAt?: number;
-    };
-    const today = getIstDayKeyClient();
-    if (Array.isArray(saved.pool) && saved.pool.length > 0) {
-      knownClusterWorkers = saved.pool.filter((u) => typeof u === 'string' && u.startsWith('https://'));
-    }
-    if (saved.dayKey === today && saved.activeBase && saved.activeBase.startsWith('https://')) {
-      activeClusterWorkerBase = saved.activeBase.replace(/\/+$/, '');
-      clusterPoolLoadedAt = saved.savedAt ?? Date.now();
+    if (raw) {
+      const saved = JSON.parse(raw) as {
+        dayKey?: string;
+        activeBase?: string;
+        pool?: string[];
+        savedAt?: number;
+      };
+      const today = getIstDayKeyClient();
+      if (Array.isArray(saved.pool) && saved.pool.length > 0) {
+        knownClusterWorkers = saved.pool.filter((u) => typeof u === 'string' && u.startsWith('https://'));
+      }
+      if (saved.dayKey === today && saved.activeBase && saved.activeBase.startsWith('https://')) {
+        activeClusterWorkerBase = saved.activeBase.replace(/\/+$/, '');
+        clusterPoolLoadedAt = saved.savedAt ?? Date.now();
+      }
     }
   } catch {
     // ignore storage errors (incognito restrictions)
+  }
+
+  // Inside standalone Android APK (https://localhost), always default API/media/WS traffic to live Cloudflare Cluster
+  if (isNativeAndroidApp()) {
+    if (knownClusterWorkers.length === 0) knownClusterWorkers = [...BUILTIN_CLUSTER_SEEDS];
+    if (!activeClusterWorkerBase) activeClusterWorkerBase = BUILTIN_CLUSTER_SEEDS[0]!;
   }
 }
 

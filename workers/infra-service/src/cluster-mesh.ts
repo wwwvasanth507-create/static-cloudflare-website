@@ -42,6 +42,7 @@ const DEFAULT_CLUSTER_CONFIG: ClusterConfig = {
 };
 
 const ROUTE_CACHE = new WeakMap<D1Database, { expiresAt: number; payload: unknown }>();
+const CLUSTER_CFG_CACHE = new WeakMap<D1Database, { cfg: ClusterConfig; loadedAt: number }>();
 const SELF_ANNOUNCED = new WeakSet<D1Database>();
 const LAST_HEARTBEAT_REQ_COUNT = new WeakMap<D1Database, number>();
 const IN_FLIGHT_DOMAIN_SYNC = new WeakMap<D1Database, Set<string>>();
@@ -81,17 +82,23 @@ export async function listDomainTableNames(db: D1Database): Promise<string[]> {
 }
 
 export async function getClusterConfig(env: VkshopEnv): Promise<ClusterConfig> {
+  const rawControl = unwrapD1(env.DB_CONTROL);
+  const cached = CLUSTER_CFG_CACHE.get(rawControl);
+  if (cached && Date.now() - cached.loadedAt < 60_000) {
+    return cached.cfg;
+  }
   try {
     const row = await env.DB_CONTROL.prepare(
       "SELECT setting_value_json FROM system_settings WHERE setting_key = 'cluster_config'"
     ).first<{ setting_value_json: string }>();
-    if (row?.setting_value_json) {
-      return { ...DEFAULT_CLUSTER_CONFIG, ...(JSON.parse(row.setting_value_json) as Partial<ClusterConfig>) };
-    }
+    const cfg = row?.setting_value_json
+      ? { ...DEFAULT_CLUSTER_CONFIG, ...(JSON.parse(row.setting_value_json) as Partial<ClusterConfig>) }
+      : { ...DEFAULT_CLUSTER_CONFIG };
+    CLUSTER_CFG_CACHE.set(rawControl, { cfg, loadedAt: Date.now() });
+    return cfg;
   } catch {
-    // ignore before table init
+    return { ...DEFAULT_CLUSTER_CONFIG };
   }
-  return { ...DEFAULT_CLUSTER_CONFIG };
 }
 
 export async function resolveClusterSecret(env: VkshopEnv): Promise<string> {
@@ -747,6 +754,8 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
       mergeNewerOnly: true,
     });
     if (body.domain === 'control') {
+      CLUSTER_CFG_CACHE.delete(unwrapD1(c.env.DB_CONTROL));
+      ROUTE_CACHE.delete(unwrapD1(c.env.DB_CONTROL));
       invalidateFirewallPolicyCache(unwrapD1(c.env.DB_CONTROL));
       // Replay any pending delete tombstones carried in cluster_delete_log
       const delRow = await c.env.DB_CONTROL.prepare(
@@ -894,6 +903,7 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
       .bind(JSON.stringify(next), session.sub)
       .run();
     ROUTE_CACHE.delete(unwrapD1(c.env.DB_CONTROL));
+    CLUSTER_CFG_CACHE.delete(unwrapD1(c.env.DB_CONTROL));
     return c.json(okEnvelope({ saved: true, clusterConfig: next }, c.get('requestId')));
   });
 

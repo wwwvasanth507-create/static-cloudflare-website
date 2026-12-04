@@ -30,6 +30,7 @@ import {
   getFreeTierCountersSnapshot,
   getFreeTierRules,
   recordMetric,
+  unwrapD1,
   updateFreeTierRules,
   wrapD1WithGuard,
 } from './free-tier-guard.ts';
@@ -42,11 +43,6 @@ const INITIALIZED_CONTROLS = new WeakSet<D1Database>();
 const INIT_IN_FLIGHT = new WeakMap<D1Database, Promise<void>>();
 
 async function isShardUpToDate(db: D1Database, latestVersion: string): Promise<boolean> {
-  const hasTable = await db
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'migration_versions'")
-    .first()
-    .catch(() => null);
-  if (!hasTable) return false;
   const row = await db
     .prepare('SELECT version FROM migration_versions WHERE version = ?')
     .bind(latestVersion)
@@ -122,6 +118,30 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
 
 const IN_MEMORY_RATE_LIMIT = new Map<string, { count: number; resetAt: number }>();
 
+// Ultra-fast per-isolate public GET micro-cache (0 D1/R2 reads, auto-purged on every mutation/sync)
+const PUBLIC_GET_CACHE = new WeakMap<
+  D1Database,
+  Map<string, { body: string; contentType: string; cacheControl: string; cachedAt: number }>
+>();
+
+const PUBLIC_CACHEABLE_PREFIXES = [
+  '/api/v1/storefront/bootstrap',
+  '/api/v1/products',
+  '/api/v1/categories',
+  '/api/v1/stores',
+  '/api/v1/site-features',
+  '/api/v1/cluster/route',
+];
+
+function isPublicCacheableGet(method: string, path: string, hasAuth: boolean): boolean {
+  if (method !== 'GET' || hasAuth) return false;
+  return PUBLIC_CACHEABLE_PREFIXES.some((p) => path === p || path.startsWith(`${p}?`) || path.startsWith(`${p}/`));
+}
+
+export function invalidatePublicResponseCache(rawControl: D1Database): void {
+  PUBLIC_GET_CACHE.delete(rawControl);
+}
+
 function extractBearerOrCookie(request: Request): string | null {
   const auth = request.headers.get('Authorization');
   if (auth?.startsWith('Bearer ')) return auth.slice(7).trim();
@@ -162,6 +182,7 @@ export function createGatewayApp() {
       origin &&
         (origin === allowedOrigin ||
           origin === reqOrigin ||
+          origin === 'capacitor://localhost' ||
           /^https:\/\/[a-z0-9.-]+\.(workers\.dev|pages\.dev)$/i.test(origin) ||
           /^https?:\/\/localhost(:\d+)?$/i.test(origin))
     );
@@ -192,6 +213,39 @@ export function createGatewayApp() {
       return blockedRes;
     }
 
+    // Ultra-fast Public GET Micro-Cache (serves warm catalog/bootstrap/stores/features in <1ms without hitting D1 or R2)
+    const rawCtrlForCache = unwrapD1(c.env.DB_CONTROL);
+    const hasAuthHeader = Boolean(c.req.header('Authorization') || extractBearerOrCookie(c.req.raw));
+    if (isPublicCacheableGet(c.req.method, c.req.path, hasAuthHeader)) {
+      const bucket = PUBLIC_GET_CACHE.get(rawCtrlForCache);
+      const cacheKey = `${c.req.path}${new URL(c.req.url).search}`;
+      const hit = bucket?.get(cacheKey);
+      if (hit && Date.now() - hit.cachedAt < 25_000) {
+        if (
+          c.req.path.startsWith('/api/v1/products') ||
+          c.req.path.startsWith('/api/v1/storefront/bootstrap') ||
+          c.req.path.startsWith('/api/v1/categories')
+        ) {
+          recordMetric(c.env, 'r2CatalogHit', 1);
+        }
+        const resHeaders = new Headers({
+          'Content-Type': hit.contentType,
+          'Cache-Control': hit.cacheControl,
+          'X-Request-Id': requestId,
+          'X-VKSHOP-Edge-Cache': 'HIT',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'strict-origin-when-cross-origin',
+        });
+        if (origin && isTrustedClusterOrigin) {
+          resHeaders.set('Access-Control-Allow-Origin', origin);
+          resHeaders.set('Access-Control-Allow-Credentials', 'true');
+          resHeaders.set('Vary', 'Origin');
+        }
+        return new Response(hit.body, { status: 200, headers: resHeaders });
+      }
+    }
+
     await next();
 
     c.header('X-Request-Id', requestId);
@@ -210,9 +264,8 @@ export function createGatewayApp() {
     }
   });
 
-  // Auto-initialize freshly provisioned D1 shards, enforce $0 free-tier guardrails & transparent Peer Worker failover
+  // Auto-initialize freshly provisioned D1 shards (in parallel!), enforce $0 free-tier guardrails & transparent Peer Worker failover
   app.use('/api/v1/*', async (c, next) => {
-    await ensureShardsInitialized(c.env);
     const reqOrigin = new URL(c.req.url).origin;
     const isHop = c.req.header('X-VKSHOP-Cluster-Hop') === '1';
     const isClusterOrAdminCtl =
@@ -220,8 +273,13 @@ export function createGatewayApp() {
       c.req.path.startsWith('/api/v1/admin/free-tier') ||
       c.req.path.startsWith('/api/v1/admin/infra/');
 
+    const rawControl = unwrapD1(c.env.DB_CONTROL);
+
     try {
-      await assertAndRecordWorkerRequest(c.env, c.req.path);
+      await Promise.all([
+        ensureShardsInitialized(c.env),
+        assertAndRecordWorkerRequest(c.env, c.req.path),
+      ]);
     } catch (err) {
       if (err instanceof AppError && err.code === 'FREE_TIER_WORKERS_LIMIT' && !isHop && !isClusterOrAdminCtl) {
         const routeInfo = await getActiveClusterRouteInfo(c.env, [reqOrigin, 'http://local-primary.internal']).catch(() => null);
@@ -243,8 +301,10 @@ export function createGatewayApp() {
     }
 
     const countersNow = getFreeTierCountersSnapshot(c.env);
-    const rulesNow = await getFreeTierRules(c.env);
-    const clusterCfg = !isHop && !isClusterOrAdminCtl ? await getClusterConfig(c.env).catch(() => null) : null;
+    const [rulesNow, clusterCfg] = await Promise.all([
+      getFreeTierRules(c.env),
+      !isHop && !isClusterOrAdminCtl ? getClusterConfig(c.env).catch(() => null) : Promise.resolve(null),
+    ]);
     const switchThresholdReqs = Math.floor(
       (rulesNow.workersDailyRequestsCap * Math.min(99, Math.max(50, clusterCfg?.autoSwitchThresholdPct ?? 85))) / 100
     );
@@ -263,7 +323,6 @@ export function createGatewayApp() {
     }
 
     // Wrap D1 shards for real-time free-tier read/write metering & hard cap enforcement
-    const rawControl = c.env.DB_CONTROL;
     const bypassWriteCap = c.req.path.startsWith('/api/v1/admin/free-tier');
     c.env = {
       ...c.env,
@@ -281,11 +340,41 @@ export function createGatewayApp() {
     }
     c.header('X-VKSHOP-Node-Requests', String(countersNow.workersRequestsToday));
 
+    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(c.req.method);
+    const hasAuthHdr = Boolean(c.req.header('Authorization') || extractBearerOrCookie(c.req.raw));
+
+    // Populate or invalidate ultra-fast Public GET Micro-Cache cleanly
+    if (isMutation && c.res.status < 400) {
+      invalidatePublicResponseCache(rawControl);
+    } else if (
+      c.res.status === 200 &&
+      isPublicCacheableGet(c.req.method, c.req.path, hasAuthHdr) &&
+      (c.res.headers.get('content-type') || '').includes('application/json')
+    ) {
+      try {
+        const cloned = c.res.clone();
+        const bodyText = await cloned.text();
+        let bucket = PUBLIC_GET_CACHE.get(rawControl);
+        if (!bucket) {
+          bucket = new Map();
+          PUBLIC_GET_CACHE.set(rawControl, bucket);
+        }
+        if (bucket.size > 80) bucket.clear();
+        bucket.set(`${c.req.path}${new URL(c.req.url).search}`, {
+          body: bodyText,
+          contentType: c.res.headers.get('content-type') || 'application/json; charset=utf-8',
+          cacheControl: c.res.headers.get('cache-control') || 'public, max-age=15',
+          cachedAt: Date.now(),
+        });
+      } catch {
+        // non-fatal cache store skip
+      }
+    }
+
     const bgList: Promise<unknown>[] = [
       flushCountersToR2({ ...c.env, DB_CONTROL: rawControl }),
       maybeSelfAnnounceAndHeartbeat({ ...c.env, DB_CONTROL: rawControl }, reqOrigin),
     ];
-    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(c.req.method);
     if (isMutation && !c.req.path.startsWith('/api/v1/cluster/') && c.res.status < 400) {
       bgList.push(
         replicateDomainMutationsInBackground({ ...c.env, DB_CONTROL: rawControl }, c.req.method, c.req.path).catch(() => {})

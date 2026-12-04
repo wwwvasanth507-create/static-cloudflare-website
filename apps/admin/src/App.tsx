@@ -103,7 +103,24 @@ export function App() {
     if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role)) return;
     setDashboardBusy(false);
     try {
-      const [ov, cat, prd, inv, ord, vks, wa, notif, payCfg] = await Promise.all([
+      const isSuper = user.role === 'super_admin';
+      const [
+        ov,
+        cat,
+        prd,
+        inv,
+        ord,
+        vks,
+        wa,
+        notif,
+        payCfg,
+        reg,
+        inf,
+        stf,
+        aud,
+        bkp,
+        ft,
+      ] = await Promise.all([
         api<Record<string, unknown>>('/api/v1/analytics/overview').catch(() => null),
         api<{ categories: Array<Record<string, unknown>> }>('/api/v1/categories'),
         api<{ items: Array<Record<string, unknown>> }>('/api/v1/products'),
@@ -113,6 +130,12 @@ export function App() {
         api<{ messages: Array<Record<string, unknown>> }>(`/api/v1/admin/whatsapp/messages?status=${whatsappFilter}`).catch(() => ({ messages: [] })),
         api<{ notifications: Array<Record<string, unknown>> }>('/api/v1/admin/notifications').catch(() => ({ notifications: [] })),
         api<NonNullable<typeof paymentConfigs>>('/api/v1/admin/payment-configs').catch(() => null),
+        isSuper ? api<NonNullable<typeof registry>>('/api/v1/admin/storage/registry').catch(() => null) : Promise.resolve(null),
+        isSuper ? api<InfraOverview>('/api/v1/admin/infra/overview').catch(() => null) : Promise.resolve(null),
+        isSuper ? api<{ staff: Array<Record<string, unknown>> }>('/api/v1/admin/staff').catch(() => ({ staff: [] })) : Promise.resolve({ staff: [] }),
+        isSuper ? api<{ logs: Array<Record<string, unknown>> }>('/api/v1/admin/audit-logs').catch(() => ({ logs: [] })) : Promise.resolve({ logs: [] }),
+        isSuper ? api<{ backups: Array<Record<string, unknown>> }>('/api/v1/admin/backups').catch(() => ({ backups: [] })) : Promise.resolve({ backups: [] }),
+        isSuper ? api<NonNullable<typeof freeTier>>('/api/v1/admin/free-tier-status').catch(() => null) : Promise.resolve(null),
       ]);
       setOverview(ov);
       setCategories(cat.categories);
@@ -135,21 +158,13 @@ export function App() {
         });
       }
 
-      if (user.role === 'super_admin') {
-        const [reg, inf, stf, aud, bkp, ft] = await Promise.all([
-          api<NonNullable<typeof registry>>('/api/v1/admin/storage/registry'),
-          api<InfraOverview>('/api/v1/admin/infra/overview').catch(() => null),
-          api<{ staff: Array<Record<string, unknown>> }>('/api/v1/admin/staff'),
-          api<{ logs: Array<Record<string, unknown>> }>('/api/v1/admin/audit-logs'),
-          api<{ backups: Array<Record<string, unknown>> }>('/api/v1/admin/backups'),
-          api<NonNullable<typeof freeTier>>('/api/v1/admin/free-tier-status'),
-        ]);
-        setRegistry(reg);
+      if (isSuper) {
+        if (reg) setRegistry(reg);
         if (inf) setInfra(inf);
         setStaff(stf.staff);
         setLogs(aud.logs);
         setBackups(bkp.backups);
-        setFreeTier(ft);
+        if (ft) setFreeTier(ft);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed loading admin data');
@@ -170,7 +185,7 @@ export function App() {
     if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role)) return;
     const poll = setInterval(() => {
       if (!document.hidden) void loadDashboardData(true);
-    }, 15000);
+    }, 30000);
     const token = getSessionToken();
     const wsUrl = resolveWsUrl(`/ws/realtime${token ? `?token=${encodeURIComponent(token)}` : ''}`);
     let ws: WebSocket | null = null;
