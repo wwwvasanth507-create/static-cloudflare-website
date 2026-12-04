@@ -244,8 +244,13 @@ for (const node of nodes) {
 
   try {
     const out = runWrangler(['deploy', '--config', tmpCfgFile], cfEnv);
-    const match = out.match(/https:\/\/[a-z0-9.-]+\.workers\.dev/i);
-    const deployedUrl = (match ? match[0] : `https://${node.workerName}.workers.dev`).replace(/\/+$/, '');
+    const escapedWorker = node.workerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const explicitEndpoint =
+      typeof node.workerEndpoint === 'string' && node.workerEndpoint.trim()
+        ? node.workerEndpoint.trim().replace(/\/+$/, '')
+        : '';
+    const match = out.match(new RegExp(`https://${escapedWorker}\\.[a-z0-9-]+\\.workers\\.dev`, 'i'));
+    const deployedUrl = (explicitEndpoint || (match ? match[0] : `https://${node.workerName}.workers.dev`)).replace(/\/+$/, '');
     if (!hubUrl && node.role === 'hub') hubUrl = deployedUrl;
 
     // Push secret for peer HMAC auth AFTER Worker exists
