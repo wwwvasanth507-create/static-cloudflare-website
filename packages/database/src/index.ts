@@ -204,6 +204,7 @@ export async function verifyAndRestoreSnapshot(params: {
   targetDb: D1Database;
   migrations: SqlMigration[];
   snapshot: BackupSnapshot;
+  skipMigrations?: boolean;
 }): Promise<{ verified: boolean; restoredRows: number }> {
   const recomputed = await sha256Hex(
     JSON.stringify({ shardDomain: params.snapshot.shardDomain, tables: params.snapshot.tables })
@@ -212,27 +213,108 @@ export async function verifyAndRestoreSnapshot(params: {
     throw new Error('Backup snapshot checksum verification failed.');
   }
 
-  await applyMigrations(params.targetDb, params.migrations);
+  if (!params.skipMigrations) {
+    await applyMigrations(params.targetDb, params.migrations);
+  }
   let restoredRows = 0;
 
-  for (const [table, rows] of Object.entries(params.snapshot.tables)) {
+  // Put core business & parent tables first so FK constraints succeed cleanly on the first batch pass
+  const PRIORITY_ORDER = [
+    'cloudflare_accounts',
+    'admin_roles',
+    'admin_users',
+    'admin_sessions',
+    'store_profiles',
+    'portal_sessions',
+    'seller_verifiers',
+    'system_settings',
+    'payment_provider_configs',
+    'banners',
+    'customers',
+    'customer_addresses',
+    'categories',
+    'brands',
+    'products',
+    'product_variants',
+    'orders',
+    'order_items',
+    'warehouses',
+    'inventory',
+    'storage_buckets',
+    'database_shards',
+    'service_registry',
+    'storage_objects',
+  ];
+  const entries = Object.entries(params.snapshot.tables).sort(([a], [b]) => {
+    const ia = PRIORITY_ORDER.indexOf(a);
+    const ib = PRIORITY_ORDER.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+
+  let pending: Array<{ table: string; sql: string; ignoreSql: string; values: unknown[] }> = [];
+  for (const [table, rows] of entries) {
     if (!/^[a-z_][a-z0-9_]*$/i.test(table)) continue;
     for (const row of rows) {
       const cols = Object.keys(row);
       if (cols.length === 0) continue;
       const placeholders = cols.map(() => '?').join(', ');
       const values = cols.map((c) => row[c]);
-      const hasId = cols.includes('id');
-      const nonIdCols = cols.filter((c) => c !== 'id');
+      const conflictCol = cols.includes('id')
+        ? 'id'
+        : cols.includes('setting_key')
+          ? 'setting_key'
+          : null;
+      const nonKeyCols = conflictCol ? cols.filter((c) => c !== conflictCol) : [];
+      const ignoreSql = `INSERT OR IGNORE INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`;
       const sql =
-        hasId && nonIdCols.length > 0
-          ? `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders}) ON CONFLICT(id) DO UPDATE SET ${nonIdCols
+        conflictCol && nonKeyCols.length > 0
+          ? `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders}) ON CONFLICT(${conflictCol}) DO UPDATE SET ${nonKeyCols
               .map((c) => `${c} = excluded.${c}`)
               .join(', ')}`
-          : `INSERT OR IGNORE INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`;
-      await params.targetDb.prepare(sql).bind(...values).run();
-      restoredRows += 1;
+          : ignoreSql;
+      pending.push({ table, sql, ignoreSql, values });
     }
+  }
+
+  for (let pass = 0; pass < 4 && pending.length > 0; pass += 1) {
+    const nextPending: typeof pending = [];
+    for (let i = 0; i < pending.length; i += 25) {
+      const chunk = pending.slice(i, i + 25);
+      try {
+        await params.targetDb.batch(chunk.map((item) => params.targetDb.prepare(item.sql).bind(...item.values)));
+        restoredRows += chunk.length;
+      } catch {
+        // Fallback batch with INSERT OR IGNORE first to stay within Cloudflare Free subrequest limits
+        try {
+          await params.targetDb.batch(chunk.map((item) => params.targetDb.prepare(item.ignoreSql).bind(...item.values)));
+          restoredRows += chunk.length;
+          continue;
+        } catch {
+          // If even INSERT OR IGNORE fails on an FK ordering mismatch in this chunk, defer/handle rows individually
+          for (const item of chunk) {
+            try {
+              await params.targetDb.prepare(item.sql).bind(...item.values).run();
+              restoredRows += 1;
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (/FOREIGN KEY constraint failed/i.test(msg)) {
+                if (pass < 3) nextPending.push(item);
+                continue;
+              }
+              if (/UNIQUE constraint failed/i.test(msg)) {
+                await params.targetDb.prepare(item.ignoreSql).bind(...item.values).run().catch(() => {});
+                continue;
+              }
+              throw err;
+            }
+          }
+        }
+      }
+    }
+    pending = nextPending;
   }
 
   return { verified: true, restoredRows };

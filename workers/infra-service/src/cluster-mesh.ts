@@ -56,7 +56,13 @@ export function getLocalDomainDb(env: VkshopEnv, domain: string): D1Database | n
 export async function listDomainTableNames(db: D1Database): Promise<string[]> {
   const res = await db
     .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'migration_versions' ORDER BY name ASC"
+      `SELECT name FROM sqlite_master
+       WHERE type = 'table'
+         AND name NOT LIKE 'sqlite_%'
+         AND name NOT LIKE '_cf_%'
+         AND name NOT LIKE '_d1_%'
+         AND name NOT IN ('migration_versions', 'd1_migrations')
+       ORDER BY name ASC`
     )
     .all<{ name: string }>();
   return (res.results ?? []).map((r) => r.name).filter((n) => /^[a-z_][a-z0-9_]*$/i.test(n));
@@ -656,8 +662,7 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
     const migs = BUNDLED_MIGRATIONS[body.domain];
     if (!db || !migs) throw new AppError(`Unsupported domain: ${body.domain}`, 400, 'INVALID_DOMAIN');
 
-    await applyMigrations(db, migs);
-    const res = await verifyAndRestoreSnapshot({ targetDb: db, migrations: migs, snapshot: body.snapshot });
+    const res = await verifyAndRestoreSnapshot({ targetDb: db, migrations: migs, snapshot: body.snapshot, skipMigrations: true });
     if (body.domain === 'catalog' || body.domain === 'control') {
       await syncCatalogToR2Snapshot(c.env).catch(() => {});
     }

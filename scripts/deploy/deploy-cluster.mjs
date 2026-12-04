@@ -36,7 +36,7 @@ if (!fs.existsSync(configPath)) {
   process.exit(1);
 }
 
-const clusterCfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+const clusterCfg = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
 const nodes = clusterCfg.nodes || [];
 if (!Array.isArray(nodes) || nodes.length === 0) {
   console.error('No nodes defined in deploy config.');
@@ -47,8 +47,9 @@ const baseWrangler = JSON.parse(fs.readFileSync(path.join(ROOT, 'wrangler.jsonc'
 const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
 const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
+const winShell = process.platform === 'win32';
 console.log('1) Building VKSHOP assets & bundled migrations...');
-execFileSync(npmCmd, ['run', 'build'], { cwd: ROOT, stdio: 'inherit' });
+execFileSync(npmCmd, ['run', 'build'], { cwd: ROOT, stdio: 'inherit', shell: winShell });
 
 async function signClusterReq(secret, method, urlPath, bodyText = '') {
   const ts = String(Date.now());
@@ -69,6 +70,7 @@ function runWrangler(args, envVars) {
     cwd: ROOT,
     env: { ...process.env, ...envVars },
     encoding: 'utf8',
+    shell: winShell,
   });
   if (res.status !== 0) {
     throw new Error(`wrangler ${args.join(' ')} failed:\n${res.stderr || res.stdout}`);
@@ -109,18 +111,29 @@ for (const node of nodes) {
 
   // Ensure D1 DBs
   const existingD1s = await cfApi(token, `https://api.cloudflare.com/client/v4/accounts/${accId}/d1/database?per_page=50`);
+  const d1Prefix = node.d1Prefix || node.workerName;
+  const explicitIds = node.d1DatabaseIds || {};
   const d1Configs = [];
   for (const d of DOMAINS) {
-    const dbName = `${node.workerName}-${d.suffix}`;
-    let found = existingD1s.find((x) => x.name === dbName);
-    if (!found) {
-      found = await cfApi(token, `https://api.cloudflare.com/client/v4/accounts/${accId}/d1/database`, {
-        method: 'POST',
-        body: JSON.stringify({ name: dbName }),
-      });
-      console.log(`  + Created D1 ${dbName} (${found.uuid})`);
+    const dbName = `${d1Prefix}-${d.suffix}`;
+    let foundId = explicitIds[d.domain];
+    let resolvedName = dbName;
+    if (!foundId) {
+      let found = existingD1s.find((x) => x.name === dbName);
+      if (!found) {
+        found = await cfApi(token, `https://api.cloudflare.com/client/v4/accounts/${accId}/d1/database`, {
+          method: 'POST',
+          body: JSON.stringify({ name: dbName }),
+        });
+        console.log(`  + Created D1 ${dbName} (${found.uuid})`);
+      }
+      foundId = found.uuid;
+      resolvedName = found.name;
+    } else {
+      const matched = existingD1s.find((x) => x.uuid === foundId);
+      if (matched) resolvedName = matched.name;
     }
-    d1Configs.push({ binding: d.binding, database_name: dbName, database_id: found.uuid, migrations_dir: d.dir, domain: d.domain });
+    d1Configs.push({ binding: d.binding, database_name: resolvedName, database_id: foundId, migrations_dir: d.dir, domain: d.domain });
   }
 
   // Ensure strictly 1 R2 bucket
@@ -135,18 +148,23 @@ for (const node of nodes) {
   }
 
   // Ensure KV namespace
-  const kvs = await cfApi(token, `https://api.cloudflare.com/client/v4/accounts/${accId}/storage/kv/namespaces?per_page=50`);
-  let kv = kvs.find((k) => k.title === node.kvNamespaceTitle);
-  if (!kv) {
-    kv = await cfApi(token, `https://api.cloudflare.com/client/v4/accounts/${accId}/storage/kv/namespaces`, {
-      method: 'POST',
-      body: JSON.stringify({ title: node.kvNamespaceTitle }),
-    });
-    console.log(`  + Created KV namespace ${node.kvNamespaceTitle} (${kv.id})`);
+  let kvId = node.kvNamespaceId;
+  if (!kvId) {
+    const kvs = await cfApi(token, `https://api.cloudflare.com/client/v4/accounts/${accId}/storage/kv/namespaces?per_page=50`);
+    let kv = kvs.find((k) => k.title === node.kvNamespaceTitle);
+    if (!kv) {
+      kv = await cfApi(token, `https://api.cloudflare.com/client/v4/accounts/${accId}/storage/kv/namespaces`, {
+        method: 'POST',
+        body: JSON.stringify({ title: node.kvNamespaceTitle }),
+      });
+      console.log(`  + Created KV namespace ${node.kvNamespaceTitle} (${kv.id})`);
+    }
+    kvId = kv.id;
   }
 
+  const { build: _skipBuild, ...wranglerWithoutBuild } = baseWrangler;
   const nodeConfig = {
-    ...baseWrangler,
+    ...wranglerWithoutBuild,
     name: node.workerName,
     d1_databases: d1Configs.map(({ binding, database_name, database_id, migrations_dir }) => ({
       binding,
@@ -155,33 +173,37 @@ for (const node of nodes) {
       migrations_dir,
     })),
     r2_buckets: [{ binding: 'R2_PRIMARY', bucket_name: node.r2BucketName }],
-    kv_namespaces: [{ binding: 'KV_CACHE', id: kv.id }],
+    kv_namespaces: [{ binding: 'KV_CACHE', id: kvId }],
     vars: {
       ...baseWrangler.vars,
       CF_ACCOUNT_ID: accId,
       NODE_SERVICE_NAME: node.workerName,
       R2_BUCKET_NAME: node.r2BucketName,
-      APP_BASE_URL: hubUrl || undefined,
-      CLUSTER_HUB_URL: hubUrl || undefined,
+      ...(hubUrl ? { APP_BASE_URL: hubUrl, CLUSTER_HUB_URL: hubUrl } : {}),
     },
   };
 
-  const tmpCfgPath = path.join(ROOT, `.wrangler.${node.workerName}.json`);
+  const tmpCfgFile = `.wrangler.${node.workerName}.json`;
+  const tmpCfgPath = path.join(ROOT, tmpCfgFile);
   fs.writeFileSync(tmpCfgPath, JSON.stringify(nodeConfig, null, 2));
 
   try {
-    // Push secret for peer HMAC auth
-    spawnSync(npxCmd, ['wrangler', 'secret', 'put', 'INTERNAL_SERVICE_SIGNING_SECRET', '--config', tmpCfgPath], {
+    const out = runWrangler(['deploy', '--config', tmpCfgFile], cfEnv);
+    const match = out.match(/https:\/\/[a-z0-9.-]+\.workers\.dev/i);
+    const deployedUrl = (match ? match[0] : `https://${node.workerName}.workers.dev`).replace(/\/+$/, '');
+    if (!hubUrl && node.role === 'hub') hubUrl = deployedUrl;
+
+    // Push secret for peer HMAC auth AFTER Worker exists
+    const secRes = spawnSync(npxCmd, ['wrangler', 'secret', 'put', 'INTERNAL_SERVICE_SIGNING_SECRET', '--config', tmpCfgFile], {
       cwd: ROOT,
       env: { ...process.env, ...cfEnv },
       input: `${sharedSecret}\n`,
       encoding: 'utf8',
+      shell: winShell,
     });
-
-    const out = runWrangler(['deploy', '--config', tmpCfgPath], cfEnv);
-    const match = out.match(/https:\/\/[a-z0-9.-]+\.workers\.dev/i);
-    const deployedUrl = (match ? match[0] : `https://${node.workerName}.workers.dev`).replace(/\/+$/, '');
-    if (!hubUrl && node.role === 'hub') hubUrl = deployedUrl;
+    if (secRes.status !== 0) {
+      console.warn(`  ! Secret warning for ${node.workerName}:`, secRes.stderr || secRes.stdout);
+    }
 
     console.log(`  ✓ Deployed ${node.workerName} -> ${deployedUrl}`);
     deployedNodes.push({ node, accId, deployedUrl, d1Configs });
@@ -194,6 +216,7 @@ for (const node of nodes) {
 if (hubUrl) {
   console.log(`\n3) Auto-connecting all ${deployedNodes.length} Workers into Hub: ${hubUrl}...`);
   for (const item of deployedNodes) {
+    await fetch(`${item.deployedUrl}/api/v1/health`).catch(() => {});
     const payload = JSON.stringify({
       accountName: item.node.name,
       cloudflareAccountId: item.accId,
@@ -221,6 +244,30 @@ if (hubUrl) {
       console.warn(`  ! Announce warning for ${item.node.workerName}: HTTP ${res.status}`);
     } else {
       console.log(`  ✓ Connected ${item.node.workerName} (D1 + R2 pooled automatically)`);
+    }
+  }
+
+  // Replicate initial datasets from Hub -> Peer Workers cleanly
+  const peers = deployedNodes.filter((d) => d.deployedUrl !== hubUrl);
+  if (peers.length > 0) {
+    console.log(`\n4) Syncing Hub data snapshots to ${peers.length} Peer Worker(s)...`);
+    for (const domain of ['control', 'catalog', 'customers', 'orders', 'inventory']) {
+      const snapPath = `/api/v1/cluster/snapshot/${domain}`;
+      const snapHdr = await signClusterReq(sharedSecret, 'GET', snapPath);
+      const snapRes = await fetch(`${hubUrl}${snapPath}`, { headers: snapHdr });
+      if (!snapRes.ok) continue;
+      const snapJson = await snapRes.json();
+      if (!snapJson?.data?.snapshot) continue;
+      const repBody = JSON.stringify({ domain, snapshot: snapJson.data.snapshot });
+      for (const peer of peers) {
+        const repHdr = await signClusterReq(sharedSecret, 'POST', '/api/v1/cluster/replicate', repBody);
+        const repRes = await fetch(`${peer.deployedUrl}/api/v1/cluster/replicate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...repHdr },
+          body: repBody,
+        });
+        console.log(`  ${repRes.ok ? '✓' : '!'} [${domain}] -> ${peer.node.workerName}: HTTP ${repRes.status}`);
+      }
     }
   }
 }
