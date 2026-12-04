@@ -251,7 +251,7 @@ export async function upsertClusterNode(
       .bind(cleanEndpoint, payload.priority ?? null, accountUuid)
       .run();
   } else {
-    accountUuid = `acc_${crypto.randomUUID().slice(0, 12)}`;
+    accountUuid = `cf_${payload.cloudflareAccountId.trim().slice(0, 16)}`;
     await env.DB_CONTROL.prepare(
       `INSERT INTO cloudflare_accounts
        (id, account_name, cloudflare_account_id, credential_ref, worker_url, health_status, priority, last_checked_at)

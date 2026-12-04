@@ -315,8 +315,8 @@ export async function verifyAndRestoreSnapshot(params: {
 
   for (let pass = 0; pass < 4 && pending.length > 0; pass += 1) {
     const nextPending: typeof pending = [];
-    for (let i = 0; i < pending.length; i += 25) {
-      const chunk = pending.slice(i, i + 25);
+    for (let i = 0; i < pending.length; i += 50) {
+      const chunk = pending.slice(i, i + 50);
       try {
         const batchResults = await params.targetDb.batch(
           chunk.map((item) => params.targetDb.prepare(item.sql).bind(...item.values))
