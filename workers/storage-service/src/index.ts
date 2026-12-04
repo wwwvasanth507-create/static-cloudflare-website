@@ -1,10 +1,11 @@
-import { hasPermission } from '@vkshop/auth';
+import { hasPermission, signInternalHeaders } from '@vkshop/auth';
 import { AppError, STRICT_R2_BUCKET_CAP_BYTES, okEnvelope } from '@vkshop/shared';
 import { R2StorageRouter, type StorageCategory, type S3Credentials } from '@vkshop/storage';
 import { accountRegisterSchema, bucketRegisterSchema, storageReserveSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { assertR2UploadAllowed, recordMetric } from '../../gateway/src/free-tier-guard.ts';
+import { resolveClusterSecret } from '../../infra-service/src/cluster-mesh.ts';
 
 export function buildCredentialResolver(env: VkshopEnv): (ref: string) => S3Credentials | null {
   let accessMap: Record<string, string> = {};
@@ -198,7 +199,7 @@ export function createStorageRoutes() {
     }
 
     const obj = await c.env.DB_CONTROL.prepare(
-      `SELECT o.*, b.bucket_name, b.endpoint_url, b.credential_ref, b.is_private, b.priority
+      `SELECT o.*, b.bucket_name, b.account_uuid, b.endpoint_url, b.credential_ref, b.is_private, b.priority
        FROM storage_objects o JOIN storage_buckets b ON b.id = o.bucket_id
        WHERE o.id = ? AND o.status = 'ACTIVE'`
     )
@@ -206,6 +207,7 @@ export function createStorageRoutes() {
       .first<{
         id: string;
         bucket_id: string;
+        account_uuid: string;
         object_key: string;
         mime_type: string;
         category: string;
@@ -247,6 +249,43 @@ export function createStorageRoutes() {
           }
         }
         return resp;
+      }
+    }
+
+    // Cross-Worker R2 Media Bridge: if another Worker node holds this R2 bucket, stream directly via signed Peer call!
+    const peerNode = await c.env.DB_CONTROL.prepare(
+      `SELECT worker_endpoint FROM service_registry
+       WHERE resource_type = 'worker' AND is_enabled = 1 AND health_status != 'offline'
+         AND worker_endpoint IS NOT NULL AND (r2_bucket_id = ? OR account_uuid = ?)
+       ORDER BY priority ASC LIMIT 1`
+    )
+      .bind(obj.bucket_id, obj.account_uuid)
+      .first<{ worker_endpoint: string | null }>()
+      .catch(() => null);
+    if (peerNode?.worker_endpoint && !peerNode.worker_endpoint.startsWith('http://local-')) {
+      const secret = await resolveClusterSecret(c.env);
+      if (secret) {
+        const peerPath = `/api/v1/cluster/media/${encodeURIComponent(obj.id)}`;
+        const headers = await signInternalHeaders({ secret, method: 'GET', path: peerPath });
+        const peerRes = await fetch(`${peerNode.worker_endpoint.replace(/\/+$/, '')}${peerPath}`, { headers }).catch(() => null);
+        if (peerRes && peerRes.ok) {
+          const out = new Response(peerRes.body, {
+            status: 200,
+            headers: {
+              'Content-Type': obj.mime_type,
+              'Cache-Control': isPrivateMedia ? 'private, no-store' : 'public, max-age=86400',
+              'X-Content-Type-Options': 'nosniff',
+            },
+          });
+          if (!isPrivateMedia && edgeCache) {
+            try {
+              c.executionCtx.waitUntil(edgeCache.put(cacheReq, out.clone()).catch(() => {}));
+            } catch {
+              // ignore
+            }
+          }
+          return out;
+        }
       }
     }
 

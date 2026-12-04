@@ -138,6 +138,43 @@ export function GlobalLoadingIndicator({ forceShow: _forceShow = false, label: _
   return null;
 }
 
+let activeClusterWorkerBase = '';
+let knownClusterWorkers: string[] = [];
+let clusterPoolLoadedAt = 0;
+
+export function getActiveApiBaseUrl(): string {
+  return activeClusterWorkerBase;
+}
+
+async function discoverClusterFailoverPool(): Promise<string[]> {
+  if (typeof window === 'undefined') return [];
+  if (Date.now() - clusterPoolLoadedAt < 30_000 && knownClusterWorkers.length > 0) {
+    return knownClusterWorkers;
+  }
+  try {
+    const res = await fetch('/api/v1/cluster/route', { credentials: 'include' });
+    if (!res.ok) return knownClusterWorkers;
+    const json = (await res.json()) as {
+      ok?: boolean;
+      data?: {
+        activeWorkerUrl?: string | null;
+        nodes?: Array<{ workerEndpoint?: string | null; healthStatus?: string }>;
+      };
+    };
+    const urls = (json.data?.nodes ?? [])
+      .filter((n) => n.workerEndpoint && n.workerEndpoint.startsWith('https://') && n.healthStatus !== 'offline')
+      .map((n) => String(n.workerEndpoint).replace(/\/+$/, ''));
+    clusterPoolLoadedAt = Date.now();
+    knownClusterWorkers = urls;
+    if (json.data?.activeWorkerUrl && json.data.activeWorkerUrl.startsWith('https://')) {
+      activeClusterWorkerBase = json.data.activeWorkerUrl.replace(/\/+$/, '');
+    }
+  } catch {
+    // ignore cluster discovery failure cleanly
+  }
+  return knownClusterWorkers;
+}
+
 export async function vkApiFetch<T>(url: string, opts?: RequestInit): Promise<T> {
   const endLoading = beginGlobalLoading();
   try {
@@ -146,7 +183,50 @@ export async function vkApiFetch<T>(url: string, opts?: RequestInit): Promise<T>
     if (token && !headers.has('Authorization')) {
       headers.set('Authorization', `Bearer ${token}`);
     }
-    const res = await fetch(url, { credentials: 'include', ...opts, headers });
+
+    const canRouteCluster =
+      typeof window !== 'undefined' && url.startsWith('/api/v1/') && !url.startsWith('/api/v1/cluster/');
+    const primaryTarget = canRouteCluster && activeClusterWorkerBase ? `${activeClusterWorkerBase}${url}` : url;
+
+    const executeFetch = async (targetUrl: string): Promise<Response> =>
+      fetch(targetUrl, { credentials: 'include', ...opts, headers });
+
+    let res: Response | null = null;
+    let firstErr: unknown = null;
+    try {
+      res = await executeFetch(primaryTarget);
+    } catch (e) {
+      firstErr = e;
+    }
+
+    // Transparently switch to a healthy Peer Worker on network drop, 429 limit, or 502/503 without changing user URL
+    if (canRouteCluster && (!res || res.status === 429 || res.status === 502 || res.status === 503)) {
+      const pool = await discoverClusterFailoverPool();
+      const failedBase = activeClusterWorkerBase || window.location.origin;
+      const alt = pool.find((u) => u !== failedBase);
+      if (alt) {
+        try {
+          const retryRes = await executeFetch(`${alt}${url}`);
+          if (retryRes.ok || retryRes.status < 500) {
+            activeClusterWorkerBase = alt;
+            res = retryRes;
+            firstErr = null;
+          }
+        } catch {
+          // keep original response/error
+        }
+      }
+    }
+
+    if (!res) {
+      throw firstErr instanceof Error ? firstErr : new Error(`Network failure for ${url}`);
+    }
+
+    const hintedNext = res.headers.get('X-VKSHOP-Active-Worker');
+    if (canRouteCluster && hintedNext && hintedNext.startsWith('https://')) {
+      activeClusterWorkerBase = hintedNext.replace(/\/+$/, '');
+    }
+
     const rawText = await res.text();
     if (!rawText) {
       throw new Error(`Empty response from ${url} (HTTP ${res.status})`);

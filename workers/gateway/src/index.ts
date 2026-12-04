@@ -15,12 +15,14 @@ import { createPaymentRoutes } from '../../payment-service/src/index.ts';
 import { createSellerRoutes } from '../../seller-service/src/index.ts';
 import { createStorageRoutes } from '../../storage-service/src/index.ts';
 import { createInfraRoutes } from '../../infra-service/src/index.ts';
+import { getActiveClusterRouteInfo, getClusterConfig, maybeSelfAnnounceAndHeartbeat } from '../../infra-service/src/cluster-mesh.ts';
 import type { GatewayVariables, VkshopEnv } from './env.ts';
 import {
   assertAndRecordWorkerRequest,
   flushCountersToR2,
   getFreeTierCountersSnapshot,
   getFreeTierRules,
+  recordMetric,
   updateFreeTierRules,
   wrapD1WithGuard,
 } from './free-tier-guard.ts';
@@ -54,7 +56,7 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
   const task = (async () => {
     try {
       const [ctrlOk, custOk, catOk, ordOk] = await Promise.all([
-        isShardUpToDate(env.DB_CONTROL, '0007_complaints_wallet_rewards_agreement'),
+        isShardUpToDate(env.DB_CONTROL, '0008_multi_worker_cluster_mesh'),
         isShardUpToDate(env.DB_CUSTOMERS, '0002_vkshop_features'),
         isShardUpToDate(env.DB_CATALOG, '0003_vkshop_features'),
         isShardUpToDate(env.DB_ORDERS, '0004_order_workflow'),
@@ -133,23 +135,34 @@ async function checkRateLimit(key: string, maxRequests = 60, windowSec = 60): Pr
 export function createGatewayApp() {
   const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
 
-  // Global Request ID, Security Headers & Strict CORS
+  // Global Request ID, Security Headers & Multi-Worker Single-Domain CORS
   app.use('*', async (c, next) => {
     const requestId = crypto.randomUUID();
     c.set('requestId', requestId);
     c.set('session', null);
 
     const origin = c.req.header('Origin');
-    const allowedOrigin = c.env.APP_BASE_URL || new URL(c.req.url).origin;
+    const reqOrigin = new URL(c.req.url).origin;
+    const allowedOrigin = c.env.APP_BASE_URL || reqOrigin;
+    const isTrustedClusterOrigin = Boolean(
+      origin &&
+        (origin === allowedOrigin ||
+          origin === reqOrigin ||
+          /^https:\/\/[a-z0-9.-]+\.(workers\.dev|pages\.dev)$/i.test(origin) ||
+          /^https?:\/\/localhost(:\d+)?$/i.test(origin))
+    );
+    const corsOrigin = isTrustedClusterOrigin && origin ? origin : allowedOrigin;
 
     if (c.req.method === 'OPTIONS') {
       return new Response(null, {
         status: 204,
         headers: {
-          'Access-Control-Allow-Origin': origin === allowedOrigin ? origin : allowedOrigin,
+          'Access-Control-Allow-Origin': corsOrigin,
           'Access-Control-Allow-Credentials': 'true',
           'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-CSRF-Token, Idempotency-Key',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-CSRF-Token, Idempotency-Key, X-VKShop-Timestamp, X-VKShop-Signature, X-VKSHOP-Cluster-Key',
+          'Access-Control-Expose-Headers': 'X-VKSHOP-Active-Worker, X-VKSHOP-Node-Requests',
+          Vary: 'Origin',
         },
       });
     }
@@ -164,16 +177,65 @@ export function createGatewayApp() {
       'Content-Security-Policy',
       "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com; script-src 'self' https://checkout.razorpay.com https://sdk.cashfree.com; connect-src 'self' ws: wss: https:;"
     );
-    if (origin && origin === allowedOrigin) {
+    if (origin && isTrustedClusterOrigin) {
       c.header('Access-Control-Allow-Origin', origin);
       c.header('Access-Control-Allow-Credentials', 'true');
+      c.header('Access-Control-Expose-Headers', 'X-VKSHOP-Active-Worker, X-VKSHOP-Node-Requests');
+      c.header('Vary', 'Origin');
     }
   });
 
-  // Auto-initialize freshly provisioned D1 shards & enforce $0 free-tier guardrails
+  // Auto-initialize freshly provisioned D1 shards, enforce $0 free-tier guardrails & transparent Peer Worker failover
   app.use('/api/v1/*', async (c, next) => {
     await ensureShardsInitialized(c.env);
-    await assertAndRecordWorkerRequest(c.env, c.req.path);
+    const reqOrigin = new URL(c.req.url).origin;
+    const isHop = c.req.header('X-VKSHOP-Cluster-Hop') === '1';
+    const isClusterOrAdminCtl =
+      c.req.path.startsWith('/api/v1/cluster/') ||
+      c.req.path.startsWith('/api/v1/admin/free-tier') ||
+      c.req.path.startsWith('/api/v1/admin/infra/');
+
+    try {
+      await assertAndRecordWorkerRequest(c.env, c.req.path);
+    } catch (err) {
+      if (err instanceof AppError && err.code === 'FREE_TIER_WORKERS_LIMIT' && !isHop && !isClusterOrAdminCtl) {
+        const routeInfo = await getActiveClusterRouteInfo(c.env, [reqOrigin, 'http://local-primary.internal']).catch(() => null);
+        if (routeInfo?.activeWorkerUrl && routeInfo.activeWorkerUrl.startsWith('https://')) {
+          const targetUrl = `${routeInfo.activeWorkerUrl.replace(/\/+$/, '')}${c.req.path}${new URL(c.req.url).search}`;
+          const fwdHeaders = new Headers(c.req.raw.headers);
+          fwdHeaders.set('X-VKSHOP-Cluster-Hop', '1');
+          const proxied = await fetch(targetUrl, {
+            method: c.req.method,
+            headers: fwdHeaders,
+            body: !['GET', 'HEAD'].includes(c.req.method) ? await c.req.raw.arrayBuffer() : undefined,
+          });
+          const resHeaders = new Headers(proxied.headers);
+          resHeaders.set('X-VKSHOP-Active-Worker', routeInfo.activeWorkerUrl);
+          return new Response(proxied.body, { status: proxied.status, headers: resHeaders });
+        }
+      }
+      throw err;
+    }
+
+    const countersNow = getFreeTierCountersSnapshot(c.env);
+    const rulesNow = await getFreeTierRules(c.env);
+    const clusterCfg = !isHop && !isClusterOrAdminCtl ? await getClusterConfig(c.env).catch(() => null) : null;
+    const switchThresholdReqs = Math.floor(
+      (rulesNow.workersDailyRequestsCap * Math.min(99, Math.max(50, clusterCfg?.autoSwitchThresholdPct ?? 85))) / 100
+    );
+
+    let suggestedWorkerHeader: string | null = null;
+    if (
+      clusterCfg?.autoFailoverEnabled &&
+      !isHop &&
+      !isClusterOrAdminCtl &&
+      countersNow.workersRequestsToday >= switchThresholdReqs
+    ) {
+      const routeInfo = await getActiveClusterRouteInfo(c.env, [reqOrigin, 'http://local-primary.internal']).catch(() => null);
+      if (routeInfo?.activeWorkerUrl && routeInfo.activeWorkerUrl.startsWith('https://')) {
+        suggestedWorkerHeader = routeInfo.activeWorkerUrl;
+      }
+    }
 
     // Wrap D1 shards for real-time free-tier read/write metering & hard cap enforcement
     const rawControl = c.env.DB_CONTROL;
@@ -189,11 +251,19 @@ export function createGatewayApp() {
     };
 
     await next();
-    const flushPromise = flushCountersToR2({ ...c.env, DB_CONTROL: rawControl });
+    if (suggestedWorkerHeader) {
+      c.header('X-VKSHOP-Active-Worker', suggestedWorkerHeader);
+    }
+    c.header('X-VKSHOP-Node-Requests', String(countersNow.workersRequestsToday));
+
+    const bgTasks = Promise.all([
+      flushCountersToR2({ ...c.env, DB_CONTROL: rawControl }),
+      maybeSelfAnnounceAndHeartbeat({ ...c.env, DB_CONTROL: rawControl }, reqOrigin),
+    ]);
     try {
-      c.executionCtx.waitUntil(flushPromise);
+      c.executionCtx.waitUntil(bgTasks);
     } catch {
-      await flushPromise;
+      await bgTasks;
     }
   });
 
@@ -501,6 +571,7 @@ export function createGatewayApp() {
       );
     }
     const msg = err instanceof Error ? err.message : 'Unexpected server error.';
+    recordMetric(c.env, 'observabilityEvent', 1);
     console.error('[VKSHOP_GATEWAY_ERROR]', msg, err);
     if (/UNIQUE constraint failed/i.test(msg)) {
       return c.json(errEnvelope('CONFLICT', 'Duplicate resource conflict.', undefined, c.get('requestId')), 409);
@@ -533,6 +604,7 @@ export default {
     ctx.waitUntil(
       (async () => {
         await ensureShardsInitialized(env);
+        await maybeSelfAnnounceAndHeartbeat(env, typeof env.NODE_PUBLIC_URL === 'string' ? env.NODE_PUBLIC_URL : '');
         await dispatchWeeklySellerSalesWhatsApp(env);
       })()
     );

@@ -709,6 +709,7 @@ export function App() {
                 ['D1 Rows Read (Today)', `${freeTier.counters.d1RowsReadToday} / ${freeTier.rules.d1DailyRowsReadCap}`, `Official Free: ${freeTier.officialFreeLimits.d1DailyRowsRead.toLocaleString()}/day`],
                 ['D1 Rows Written (Today)', `${freeTier.counters.d1RowsWrittenToday} / ${freeTier.rules.d1DailyRowsWrittenCap}`, `Official Free: ${freeTier.officialFreeLimits.d1DailyRowsWritten.toLocaleString()}/day`],
                 ['Workers Requests (Today)', `${freeTier.counters.workersRequestsToday} / ${freeTier.rules.workersDailyRequestsCap}`, `Official Free: ${freeTier.officialFreeLimits.workersDailyRequests.toLocaleString()}/day`],
+                ['Observability Events (Today)', `${freeTier.counters.observabilityEventsToday ?? 0} / ${freeTier.rules.workersDailyObservabilityCap ?? 180000}`, 'Official Free: 200,000/day (Zero-Log Mode Active)'],
                 ['R2 Storage Used', `${(freeTier.r2Storage.used_bytes / 1048576).toFixed(2)} MB / ${(Number(freeTier.rules.r2StorageBytesCap) / 1073741824).toFixed(1)} GB`, 'Official Free: 10 GB/mo'],
                 ['R2 Class A Ops (Month)', `${freeTier.counters.r2ClassAOpsMonth} / ${freeTier.rules.r2MonthlyClassAOpsCap}`, 'Official Free: 1,000,000/mo'],
                 ['R2 Class B Ops (Month)', `${freeTier.counters.r2ClassBOpsMonth} / ${freeTier.rules.r2MonthlyClassBOpsCap}`, 'Official Free: 10,000,000/mo'],

@@ -47,6 +47,9 @@
     "APP_TIMEZONE": "Asia/Kolkata",
     "CASHFREE_ENV": "sandbox"
   },
+  "observability": {
+    "enabled": false
+  },
   "triggers": {
     "crons": ["0 3 * * 1"]
   }

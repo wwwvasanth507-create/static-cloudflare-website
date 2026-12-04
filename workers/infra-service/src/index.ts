@@ -16,6 +16,7 @@ import { d1ShardRegisterSchema, workerNodeRegisterSchema } from '@vkshop/validat
 import { Hono } from 'hono';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { BUNDLED_MIGRATIONS } from '../../gateway/src/generated-migrations.ts';
+import { createClusterMeshRoutes, getClusterConfig } from './cluster-mesh.ts';
 
 function resolveCfApiToken(env: VkshopEnv, credentialRef: string): string | null {
   if (!env.CF_API_TOKENS) return null;
@@ -51,7 +52,7 @@ export function createInfraRoutes(deps?: { fetchFn?: typeof fetch }) {
   // Unified Multi-Account Infrastructure Overview (Accounts + Shared R2 Buckets + D1 Databases + Workers)
   app.get('/admin/infra/overview', async (c) => {
     requireSuperAdmin(c.get('session'));
-    const [accountsRes, bucketsRes, shardsRes, workersRes] = await Promise.all([
+    const [accountsRes, bucketsRes, shardsRes, workersRes, clusterConfig, syncLogsRes] = await Promise.all([
       c.env.DB_CONTROL.prepare('SELECT * FROM cloudflare_accounts ORDER BY priority ASC, created_at ASC').all(),
       c.env.DB_CONTROL.prepare(
         `SELECT b.*, a.account_name, a.cloudflare_account_id
@@ -64,11 +65,15 @@ export function createInfraRoutes(deps?: { fetchFn?: typeof fetch }) {
          ORDER BY s.domain_name ASC, s.priority ASC`
       ).all(),
       c.env.DB_CONTROL.prepare(
-        `SELECT sr.*, a.account_name
+        `SELECT sr.*, a.account_name, a.cloudflare_account_id
          FROM service_registry sr JOIN cloudflare_accounts a ON a.id = sr.account_uuid
          WHERE sr.resource_type = 'worker'
          ORDER BY sr.priority ASC`
       ).all(),
+      getClusterConfig(c.env),
+      c.env.DB_CONTROL.prepare('SELECT * FROM cluster_sync_log ORDER BY synced_at DESC LIMIT 25')
+        .all()
+        .catch(() => ({ results: [] })),
     ]);
 
     const accounts = accountsRes.results ?? [];
@@ -89,6 +94,22 @@ export function createInfraRoutes(deps?: { fetchFn?: typeof fetch }) {
       (s, d) => s + (d.is_enabled ? Number(d.max_rows_written_daily ?? 85_000) : 0),
       0
     );
+    const pooledWorkersDailyRequestsCap = workers.reduce(
+      (s, w) => s + (w.is_enabled !== 0 && w.health_status !== 'offline' ? Number(w.max_requests_daily ?? 95_000) : 0),
+      0
+    );
+    const pooledWorkersRequestsToday = workers.reduce(
+      (s, w) => s + Number(w.requests_today ?? 0),
+      0
+    );
+    const pooledWorkersObsCap = workers.reduce(
+      (s, w) => s + (w.is_enabled !== 0 && w.health_status !== 'offline' ? Number(w.max_observability_daily ?? 180_000) : 0),
+      0
+    );
+    const pooledWorkersObsToday = workers.reduce(
+      (s, w) => s + Number(w.observability_events_today ?? 0),
+      0
+    );
 
     return c.json(
       okEnvelope(
@@ -97,6 +118,8 @@ export function createInfraRoutes(deps?: { fetchFn?: typeof fetch }) {
           buckets,
           d1Shards,
           workers,
+          clusterConfig,
+          recentSyncLogs: syncLogsRes.results ?? [],
           strictRules: {
             maxR2BytesPerBucket: STRICT_R2_BUCKET_CAP_BYTES,
             maxR2BucketsPerAccount: 1,
@@ -112,6 +135,10 @@ export function createInfraRoutes(deps?: { fetchFn?: typeof fetch }) {
             totalD1ReadCapacityDaily,
             totalD1WriteCapacityDaily,
             totalWorkers: workers.length,
+            pooledWorkersDailyRequestsCap,
+            pooledWorkersRequestsToday,
+            pooledWorkersObsCap,
+            pooledWorkersObsToday,
           },
         },
         c.get('requestId')
@@ -453,6 +480,8 @@ export function createInfraRoutes(deps?: { fetchFn?: typeof fetch }) {
     await c.env.DB_CONTROL.prepare('DELETE FROM service_registry WHERE id = ?').bind(c.req.param('id')).run();
     return c.json(okEnvelope({ deleted: true }, c.get('requestId')));
   });
+
+  app.route('/', createClusterMeshRoutes(deps));
 
   return app;
 }

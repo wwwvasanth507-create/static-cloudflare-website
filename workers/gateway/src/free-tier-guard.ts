@@ -33,6 +33,7 @@ function createEmptyCounters(): FreeTierUsageCounters {
     dayKey,
     monthKey,
     workersRequestsToday: 0,
+    observabilityEventsToday: 0,
     d1RowsReadToday: 0,
     d1RowsWrittenToday: 0,
     kvReadsToday: 0,
@@ -62,6 +63,7 @@ function getBucketState(env: VkshopEnv) {
   if (state.counters.dayKey !== dayKey) {
     state.counters.dayKey = dayKey;
     state.counters.workersRequestsToday = 0;
+    state.counters.observabilityEventsToday = 0;
     state.counters.d1RowsReadToday = 0;
     state.counters.d1RowsWrittenToday = 0;
     state.counters.kvReadsToday = 0;
@@ -238,7 +240,7 @@ export async function assertKvWriteAllowed(env: VkshopEnv): Promise<boolean> {
 
 export function recordMetric(
   env: VkshopEnv,
-  metric: 'd1Read' | 'd1Write' | 'r2ClassA' | 'r2ClassB' | 'r2CatalogHit' | 'kvRead',
+  metric: 'd1Read' | 'd1Write' | 'r2ClassA' | 'r2ClassB' | 'r2CatalogHit' | 'kvRead' | 'observabilityEvent',
   delta = 1
 ): void {
   const state = getBucketState(env);
@@ -248,6 +250,7 @@ export function recordMetric(
   if (metric === 'r2ClassB') state.counters.r2ClassBOpsMonth += delta;
   if (metric === 'r2CatalogHit') state.counters.r2CatalogHitsToday += delta;
   if (metric === 'kvRead') state.counters.kvReadsToday += delta;
+  if (metric === 'observabilityEvent') state.counters.observabilityEventsToday = (state.counters.observabilityEventsToday ?? 0) + delta;
   state.dirtyOps += 1;
 }
 

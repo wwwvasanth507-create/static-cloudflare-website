@@ -16,6 +16,7 @@ export interface CloudflareFreeTierRules {
   r2MonthlyClassAOpsCap: number;    // Official: 1,000,000/mo  -> Safe Cap: 900,000
   r2MonthlyClassBOpsCap: number;    // Official: 10,000,000/mo -> Safe Cap: 9,000,000
   workersDailyRequestsCap: number;  // Official: 100,000/day   -> Safe Cap: 90,000
+  workersDailyObservabilityCap?: number; // Official: 200,000/day -> Safe Cap: 180,000
   kvDailyReadsCap: number;          // Official: 100,000/day   -> Safe Cap: 90,000
   kvDailyWritesCap: number;         // Official: 1,000/day     -> Safe Cap: 850
 }
@@ -41,6 +42,7 @@ export const OFFICIAL_CLOUDFLARE_FREE_LIMITS = {
   r2MonthlyClassAOps: 1_000_000,
   r2MonthlyClassBOps: 10_000_000,
   workersDailyRequests: 100_000,
+  workersDailyObservabilityEvents: 200_000,
   kvDailyReads: 100_000,
   kvDailyWrites: 1_000,
 } as const;
@@ -57,6 +59,7 @@ export const DEFAULT_ZERO_COST_RULES: CloudflareFreeTierRules = {
   r2MonthlyClassAOpsCap: 900_000,
   r2MonthlyClassBOpsCap: 9_000_000,
   workersDailyRequestsCap: 90_000,
+  workersDailyObservabilityCap: 180_000,
   kvDailyReadsCap: 90_000,
   kvDailyWritesCap: 850,
 };
@@ -65,6 +68,7 @@ export interface FreeTierUsageCounters {
   dayKey: string;   // IST YYYY-MM-DD
   monthKey: string; // IST YYYY-MM
   workersRequestsToday: number;
+  observabilityEventsToday?: number;
   d1RowsReadToday: number;
   d1RowsWrittenToday: number;
   kvReadsToday: number;

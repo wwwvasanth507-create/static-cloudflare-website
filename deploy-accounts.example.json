@@ -1,0 +1,26 @@
+{
+  "primaryDomain": "https://vkshop.example.workers.dev",
+  "clusterJoinSecret": "REPLACE_WITH_SHARED_CLUSTER_SECRET",
+  "nodes": [
+    {
+      "name": "vkshop-node-1",
+      "role": "hub",
+      "priority": 1,
+      "cloudflareAccountId": "YOUR_ACCOUNT_1_ID",
+      "apiTokenEnv": "CF_API_TOKEN_1",
+      "workerName": "vkshop-hub",
+      "r2BucketName": "vkshop-media-acc1",
+      "kvNamespaceTitle": "vkshop-kv-acc1"
+    },
+    {
+      "name": "vkshop-node-2",
+      "role": "peer",
+      "priority": 10,
+      "cloudflareAccountId": "YOUR_ACCOUNT_2_ID",
+      "apiTokenEnv": "CF_API_TOKEN_2",
+      "workerName": "vkshop-peer-2",
+      "r2BucketName": "vkshop-media-acc2",
+      "kvNamespaceTitle": "vkshop-kv-acc2"
+    }
+  ]
+}

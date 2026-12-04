@@ -22,7 +22,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "verify:migrations": "node scripts/migrate/validate.mjs",
-    "deploy": "npm run build && wrangler deploy --config wrangler.jsonc"
+    "deploy": "npm run build && wrangler deploy --config wrangler.jsonc",
+    "deploy:cluster": "node scripts/deploy/deploy-cluster.mjs"
   },
   "dependencies": {
     "hono": "^4.7.10",

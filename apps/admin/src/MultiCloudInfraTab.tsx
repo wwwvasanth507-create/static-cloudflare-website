@@ -7,6 +7,14 @@ export interface InfraOverview {
   buckets: Array<Record<string, unknown>>;
   d1Shards: Array<Record<string, unknown>>;
   workers: Array<Record<string, unknown>>;
+  clusterConfig?: {
+    primaryDomain?: string;
+    autoFailoverEnabled?: boolean;
+    autoSwitchThresholdPct?: number;
+    loadBalanceStrategy?: 'least_used' | 'priority';
+    autoReplicateOnWrite?: boolean;
+  };
+  recentSyncLogs?: Array<Record<string, unknown>>;
   pooledTotals: {
     totalAccounts: number;
     totalBuckets: number;
@@ -16,6 +24,10 @@ export interface InfraOverview {
     totalD1ReadCapacityDaily: number;
     totalD1WriteCapacityDaily: number;
     totalWorkers: number;
+    pooledWorkersDailyRequestsCap?: number;
+    pooledWorkersRequestsToday?: number;
+    pooledWorkersObsCap?: number;
+    pooledWorkersObsToday?: number;
   };
 }
 
@@ -47,7 +59,7 @@ export function MultiCloudInfraTab({
 
   if (!infra) return null;
 
-  const { accounts, buckets, d1Shards, workers, pooledTotals } = infra;
+  const { accounts, buckets, d1Shards, workers, pooledTotals, clusterConfig, recentSyncLogs } = infra;
 
   return (
     <div>
@@ -73,9 +85,13 @@ export function MultiCloudInfraTab({
           </small>
         </div>
         <div style={{ ...cardStyle, marginBottom: 0, background: 'linear-gradient(135deg, #d97706, #ea580c)', color: '#fff', border: 'none' }}>
-          <small style={{ opacity: 0.85 }}>Connected Edge Workers</small>
-          <h2 style={{ margin: '6px 0 2px', color: '#fff' }}>{pooledTotals.totalWorkers} Worker Nodes</h2>
-          <small style={{ opacity: 0.85 }}>Managed centrally by Super Admin</small>
+          <small style={{ opacity: 0.85 }}>Pooled Edge Workers ({pooledTotals.totalWorkers})</small>
+          <h2 style={{ margin: '6px 0 2px', color: '#fff' }}>
+            {(pooledTotals.pooledWorkersRequestsToday ?? 0).toLocaleString()} / {(pooledTotals.pooledWorkersDailyRequestsCap ?? 100000).toLocaleString()}
+          </h2>
+          <small style={{ opacity: 0.85 }}>
+            Obs: {(pooledTotals.pooledWorkersObsToday ?? 0).toLocaleString()} / {(pooledTotals.pooledWorkersObsCap ?? 200000).toLocaleString()} • Single Domain Auto-Switch
+          </small>
         </div>
       </div>
 
@@ -385,9 +401,86 @@ export function MultiCloudInfraTab({
         ))}
       </div>
 
-      {/* 4. Connected Cloudflare Workers Registry */}
+      {/* 4. Connected Cloudflare Workers Cluster & Automatic Single-Domain Free-Limit Failover */}
       <div style={cardStyle}>
-        <h3 style={{ marginTop: 0 }}>4. Connected Edge Workers Cluster ({workers.length})</h3>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
+          <div>
+            <h3 style={{ margin: 0 }}>4. Multi-Account Workers Pool &amp; Auto-Switch ({workers.length})</h3>
+            <small style={{ color: 'var(--text-secondary)' }}>
+              All users visit ONE domain. Each Worker maintains its own D1 &amp; R2 (≤ 9.5 GB), syncs data cleanly, and auto-switches before hitting 100k req/day or 200k observability/day!
+            </small>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="vk-btn-grad"
+              disabled={Boolean(actionBusy)}
+              onClick={() =>
+                void runAdminTask('Syncing D1 & R2 across Workers...', async () => {
+                  const res = await api<{ peersSynced: number; domainsSynced: number }>('/api/v1/admin/infra/cluster/sync-all', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}',
+                  });
+                  setNotice(`Synced ${res.domainsSynced} domains across ${res.peersSynced} connected Worker(s)!`);
+                  await onRefresh();
+                })
+              }
+            >
+              ⚡ Sync All Worker Data Now
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(actionBusy)}
+              onClick={() =>
+                void runAdminTask('Checking all Worker nodes...', async () => {
+                  const res = await api<{ checked: number }>('/api/v1/admin/infra/workers/health-all', { method: 'POST' });
+                  setNotice(`Checked ${res.checked} Worker node(s) health & latency.`);
+                  await onRefresh();
+                })
+              }
+            >
+              🩺 Check All Workers
+            </button>
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const fd = new FormData(e.currentTarget);
+            void runAdminTask('Saving Cluster Auto-Switch Rules...', async () => {
+              await api('/api/v1/admin/infra/cluster/config', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  primaryDomain: String(fd.get('primaryDomain') || ''),
+                  autoFailoverEnabled: fd.get('autoFailoverEnabled') === 'on',
+                  autoSwitchThresholdPct: Number(fd.get('autoSwitchThresholdPct') || 85),
+                  loadBalanceStrategy: String(fd.get('loadBalanceStrategy') || 'least_used'),
+                }),
+              });
+              setNotice('Single-domain auto-failover settings saved!');
+              await onRefresh();
+            });
+          }}
+          style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', padding: 12, borderRadius: 12, background: 'var(--bg-tertiary)', marginBottom: 14 }}
+        >
+          <input name="primaryDomain" defaultValue={clusterConfig?.primaryDomain || ''} placeholder="Single Entry Domain (e.g. https://vkshop.in)" style={{ minWidth: 230 }} />
+          <label style={{ fontSize: 12.5 }}>
+            Auto-Switch %:
+            <input name="autoSwitchThresholdPct" type="number" min={50} max={99} defaultValue={Number(clusterConfig?.autoSwitchThresholdPct ?? 85)} style={{ width: 65, marginLeft: 4 }} />
+          </label>
+          <select name="loadBalanceStrategy" defaultValue={clusterConfig?.loadBalanceStrategy || 'least_used'}>
+            <option value="least_used">Least Used / Lowest Latency</option>
+            <option value="priority">Strict Priority Order</option>
+          </select>
+          <label style={{ fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 4 }}>
+            <input type="checkbox" name="autoFailoverEnabled" defaultChecked={clusterConfig?.autoFailoverEnabled !== false} /> Auto-Switch Enabled
+          </label>
+          <button type="submit" className="vk-btn-grad">Save Cluster Policy</button>
+        </form>
+
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -422,44 +515,64 @@ export function MultiCloudInfraTab({
           <button type="submit" className="vk-btn-grad" disabled={Boolean(actionBusy)}>Connect Worker</button>
         </form>
 
-        {workers.map((w) => (
-          <div key={String(w.id)} style={{ padding: '8px 0', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-            <div>
-              <strong>{String(w.service_name)}</strong> ({String(w.account_name)}) • <code>{String(w.worker_endpoint)}</code>
+        {workers.map((w) => {
+          const reqs = Number(w.requests_today ?? 0);
+          const maxReqs = Number(w.max_requests_daily ?? 95000);
+          const obs = Number(w.observability_events_today ?? 0);
+          const maxObs = Number(w.max_observability_daily ?? 180000);
+          return (
+            <div key={String(w.id)} style={{ padding: '10px 0', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <div>
+                <strong>{String(w.service_name)}</strong> <StatusBadge status={String(w.cluster_role || 'peer').toUpperCase()} /> ({String(w.account_name)}) • <code>{String(w.worker_endpoint)}</code>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 3 }}>
+                  Requests Today: <strong>{reqs.toLocaleString()}</strong> / {maxReqs.toLocaleString()} (100k limit) • Obs Events: <strong>{obs.toLocaleString()}</strong> / {maxObs.toLocaleString()} (200k limit) • Latency: {Number(w.last_latency_ms || 0)}ms • Priority {Number(w.priority)}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <StatusBadge status={String(w.health_status)} />
+                <button
+                  type="button"
+                  disabled={Boolean(actionBusy)}
+                  onClick={() =>
+                    void runAdminTask(`Pinging ${String(w.service_name)}...`, async () => {
+                      const p = await api<{ status: string; latencyMs: number }>(`/api/v1/admin/infra/workers/${String(w.id)}/ping`, {
+                        method: 'POST',
+                      });
+                      setNotice(`Worker ${String(w.service_name)}: ${p.status} (${p.latencyMs}ms)`);
+                      await onRefresh();
+                    })
+                  }
+                >
+                  Ping /health
+                </button>
+                <button
+                  type="button"
+                  style={{ color: 'var(--danger)' }}
+                  disabled={Boolean(actionBusy)}
+                  onClick={() =>
+                    void runAdminTask('Removing Worker node...', async () => {
+                      await api(`/api/v1/admin/infra/workers/${String(w.id)}`, { method: 'DELETE' });
+                      await onRefresh();
+                    })
+                  }
+                >
+                  Remove
+                </button>
+              </div>
             </div>
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              <StatusBadge status={String(w.health_status)} />
-              <button
-                type="button"
-                disabled={Boolean(actionBusy)}
-                onClick={() =>
-                  void runAdminTask(`Pinging ${String(w.service_name)}...`, async () => {
-                    const p = await api<{ status: string; latencyMs: number }>(`/api/v1/admin/infra/workers/${String(w.id)}/ping`, {
-                      method: 'POST',
-                    });
-                    setNotice(`Worker ${String(w.service_name)}: ${p.status} (${p.latencyMs}ms)`);
-                    await onRefresh();
-                  })
-                }
-              >
-                Ping /health
-              </button>
-              <button
-                type="button"
-                style={{ color: 'var(--danger)' }}
-                disabled={Boolean(actionBusy)}
-                onClick={() =>
-                  void runAdminTask('Removing Worker node...', async () => {
-                    await api(`/api/v1/admin/infra/workers/${String(w.id)}`, { method: 'DELETE' });
-                    await onRefresh();
-                  })
-                }
-              >
-                Remove
-              </button>
-            </div>
+          );
+        })}
+
+        {recentSyncLogs && recentSyncLogs.length > 0 && (
+          <div style={{ marginTop: 14, paddingTop: 10, borderTop: '1px solid var(--border-color)' }}>
+            <strong style={{ fontSize: 12.5 }}>Recent Cross-Worker Replication Logs ({recentSyncLogs.length})</strong>
+            {recentSyncLogs.slice(0, 6).map((l) => (
+              <div key={String(l.id)} style={{ fontSize: 12, color: 'var(--text-secondary)', padding: '3px 0' }}>
+                [{String(l.domain_name).toUpperCase()}] {String(l.direction)} • {String(l.rows_synced)} rows • <StatusBadge status={String(l.status)} />
+              </div>
+            ))}
           </div>
-        ))}
+        )}
       </div>
     </div>
   );
