@@ -614,7 +614,7 @@ export function SellerPortal({
         {tab === 'products' && (
           <div style={{ display: 'grid', gap: 18 }}>
             <div className="vk-panel">
-              <h3 style={{ marginTop: 0 }}>Add New Product (Auto-Synced to Cloudflare R2 &amp; JSON Snapshot)</h3>
+              <h3 style={{ marginTop: 0 }}>Add New Product</h3>
               <form onSubmit={handleAddProduct}>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
                   <div className="vk-input-group">

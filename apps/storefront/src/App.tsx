@@ -79,7 +79,7 @@ interface CartLine {
 const POLICY_COPY: Record<string, { title: string; body: string }> = {
   about: {
     title: 'About VKSHOP',
-    body: 'VKSHOP is India’s full-featured multi-seller e-commerce marketplace running 100% serverless on Cloudflare Workers, D1 distributed databases, R2 object storage, and Durable Objects.',
+    body: 'VKSHOP is India’s trusted multi-seller online marketplace connecting verified local businesses directly with shoppers across India.',
   },
   contact: {
     title: 'Help & Customer Care',
@@ -87,7 +87,7 @@ const POLICY_COPY: Record<string, { title: string; body: string }> = {
   },
   privacy: {
     title: 'Privacy Policy',
-    body: 'VKSHOP protects customer & Seller KYC PII in encrypted D1 & private R2 storage with HttpOnly SameSite cookies and zero CDN caching of private order data.',
+    body: 'VKSHOP protects customer and seller personal details securely with encrypted sessions and strict access controls.',
   },
   terms: {
     title: 'Terms & Conditions',
@@ -1235,7 +1235,7 @@ export function App() {
             <button type="button" className="vk-nav-btn" onClick={() => setLang(lang === 'en' ? 'ta' : 'en')}>
               {lang === 'en' ? 'தமிழ்' : 'EN'}
             </button>
-            <button type="button" className="vk-nav-btn" onClick={() => setPage('stores')}>
+            <button type="button" className="vk-nav-btn vk-desktop-only" onClick={() => setPage('stores')}>
               🏪 Sellers
             </button>
             {!isNativeAndroidApp() && (
@@ -1243,7 +1243,7 @@ export function App() {
                 📱 App
               </a>
             )}
-            <button type="button" className="vk-nav-btn" onClick={() => setPage('cart')}>
+            <button type="button" className="vk-nav-btn vk-desktop-only" onClick={() => setPage('cart')}>
               🛒 {t('cart')}
               {cart.length > 0 && (
                 <span className="vk-red-badge">{cart.reduce((s, c) => s + c.quantity, 0)}</span>
@@ -1254,17 +1254,17 @@ export function App() {
               <>
                 {user.role === 'seller' && (
                   <button type="button" className="vk-btn-primary" onClick={() => setPage('seller')}>
-                    Seller Portal
+                    Seller
                   </button>
                 )}
                 {['admin', 'sub_admin', 'super_admin'].includes(user.role) && (
-                  <a href="/admin/" className="vk-btn-primary">Admin Panel</a>
+                  <a href="/admin/" className="vk-btn-primary">Admin</a>
                 )}
                 {['verifier', 'payment_verifier'].includes(user.role) && (
-                  <a href="/verifier/" className="vk-btn-primary">Verifier Queue</a>
+                  <a href="/verifier/" className="vk-btn-primary">Verifier</a>
                 )}
                 {user.role === 'customer' && (
-                  <button type="button" className="vk-nav-btn" onClick={() => setPage('profile')}>
+                  <button type="button" className="vk-nav-btn vk-desktop-only" onClick={() => setPage('profile')}>
                     👤 {user.name.split(' ')[0]}
                   </button>
                 )}
@@ -1280,7 +1280,7 @@ export function App() {
               </>
             ) : (
               <button type="button" className="vk-btn-primary" onClick={() => setPage('auth')}>
-                {t('login')} / Join
+                {t('login')}
               </button>
             )}
           </div>
@@ -1296,16 +1296,9 @@ export function App() {
         {error && <div style={{ marginBottom: 16 }}><ErrorPanel message={error} /></div>}
         {loading && <LoadingPanel label="Loading VKSHOP..." />}
 
-        {/* HOME PAGE (matches templates/main/index.html) */}
+        {/* HOME PAGE */}
         {!loading && page === 'home' && (
           <>
-            <section style={{ marginBottom: '1.5rem' }}>
-              <h1 style={{ fontSize: '2.1rem', margin: '0 0 0.35rem', letterSpacing: '-0.02em' }}>VKShop</h1>
-              <p style={{ color: 'var(--text-secondary)', fontSize: '1.02rem', margin: 0, maxWidth: 820 }}>
-                VKShop is an online shopping marketplace built serverless on Cloudflare Workers, R2 JSON Edge Caching &amp; D1 — featuring verified sellers, Indian UPI/COD checkout, wallet &amp; reward points.
-              </p>
-            </section>
-
             {/* Sliding Hero Banner Carousel */}
             {banners.length > 0 ? (
               <section className="vk-hero-slider">
@@ -2956,13 +2949,13 @@ export function App() {
         )}
       </main>
 
-      {/* VKSHOP Footer (matching base.html) */}
+      {/* VKSHOP Footer */}
       <footer className="vk-footer">
         <div className="vk-footer-grid">
           <div>
-            <VkLogo size={38} subtitle="Smart E-Commerce Marketplace" />
+            <VkLogo size={38} subtitle="Smart Indian Marketplace" />
             <p style={{ fontSize: 13.5, color: 'var(--text-muted)', marginTop: 10 }}>
-              100% Serverless on Cloudflare Workers • D1 Distributed Storage • R2 JSON Catalog Caching • INR (₹)
+              Verified Indian Sellers • Instant UPI &amp; COD • Live Order Tracking • INR (₹)
             </p>
           </div>
           <div>
@@ -2978,16 +2971,52 @@ export function App() {
             <button type="button" className="vk-footer-link" onClick={() => { setPolicyKey('contact'); setPage('policy'); }}>Contact Support</button>
           </div>
           <div>
-            <h4 style={{ marginTop: 0 }}>Portals</h4>
-            <button type="button" className="vk-footer-link" onClick={() => setPage('auth')}>Customer &amp; Seller Sign In</button>
-            <a href="/admin/" className="vk-footer-link">Admin Control Center →</a>
-            <a href="/verifier/" className="vk-footer-link">Payment Verifier Workbench →</a>
+            <h4 style={{ marginTop: 0 }}>Account &amp; Selling</h4>
+            <button type="button" className="vk-footer-link" onClick={() => setPage('auth')}>Sign In / Register</button>
+            <button type="button" className="vk-footer-link" onClick={() => setPage('stores')}>Browse Verified Stores</button>
+            <button type="button" className="vk-footer-link" onClick={() => setPage('cart')}>My Shopping Cart</button>
           </div>
         </div>
         <div style={{ textAlign: 'center', fontSize: 12.5, color: 'var(--text-muted)', borderTop: '1px solid var(--border-color)', paddingTop: 16 }}>
-          © {new Date().getFullYear()} VKSHOP India. All rights reserved. Powered by Cloudflare Edge.
+          © {new Date().getFullYear()} VKSHOP India. All rights reserved.
         </div>
       </footer>
+
+      {/* Mobile & Android App Bottom Navigation Bar */}
+      <nav className="vk-mobile-bottom-nav" aria-label="Mobile Navigation">
+        <button type="button" className={`vk-mobile-tab ${page === 'home' ? 'active' : ''}`} onClick={() => { setSelectedCat('all'); setPage('home'); }}>
+          <span style={{ fontSize: 18 }}>🏠</span>
+          <span>Home</span>
+        </button>
+        <button type="button" className={`vk-mobile-tab ${page === 'shop' ? 'active' : ''}`} onClick={() => setPage('shop')}>
+          <span style={{ fontSize: 18 }}>🛍️</span>
+          <span>Shop</span>
+        </button>
+        <button type="button" className={`vk-mobile-tab ${page === 'stores' || page === 'store' ? 'active' : ''}`} onClick={() => setPage('stores')}>
+          <span style={{ fontSize: 18 }}>🏪</span>
+          <span>Stores</span>
+        </button>
+        <button type="button" className={`vk-mobile-tab ${page === 'cart' || page === 'checkout' ? 'active' : ''}`} onClick={() => setPage('cart')}>
+          <span style={{ fontSize: 18 }}>🛒</span>
+          <span>Cart</span>
+          {cart.length > 0 && (
+            <span className="vk-mobile-tab-badge">{cart.reduce((s, c) => s + c.quantity, 0)}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          className={`vk-mobile-tab ${page === 'profile' || page === 'seller' ? 'active' : ''}`}
+          onClick={() => {
+            if (!user) setPage('auth');
+            else if (user.role === 'seller') setPage('seller');
+            else if (user.role === 'customer') setPage('profile');
+            else window.location.href = user.role === 'payment_verifier' || user.role === 'verifier' ? '/verifier/' : '/admin/';
+          }}
+        >
+          <span style={{ fontSize: 18 }}>👤</span>
+          <span>{user ? (user.role === 'seller' ? 'Store' : 'Account') : 'Sign In'}</span>
+        </button>
+      </nav>
 
       {/* Floating VKShop Gemini AI Shopping Assistant */}
       <AiAssistantWidget onOpenProduct={(slug) => openProduct(slug)} />

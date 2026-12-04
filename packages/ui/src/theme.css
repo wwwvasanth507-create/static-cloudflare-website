@@ -260,34 +260,65 @@ h1, h2, h3, h4, h5, h6 {
   line-height: 1.6;
 }
 
-.vk-role-cards {
+.vk-auth-highlights {
   display: grid;
-  gap: 8px;
+  gap: 10px;
 }
 
-.vk-role-chip {
+.vk-auth-highlight-item {
   background: var(--bg-primary);
   border: 1px solid var(--border-color);
   border-radius: 14px;
-  padding: 10px 14px;
+  padding: 11px 14px;
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  font-size: 12.5px;
-  transition: border-color 0.15s ease, transform 0.15s ease;
+  gap: 12px;
+  font-size: 13px;
 }
 
-.vk-role-chip:hover {
-  border-color: #1a73e8;
-  transform: translateX(2px);
+.vk-auth-highlight-item span {
+  font-size: 20px;
+  flex-shrink: 0;
 }
 
-.vk-role-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  display: inline-block;
-  margin-right: 8px;
+.vk-auth-highlight-item strong {
+  display: block;
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.vk-auth-highlight-item small {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.vk-auth-mobile-hero {
+  display: none;
+}
+
+.vk-auth-tabs-row {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+}
+
+.vk-auth-submit {
+  width: 100%;
+  min-height: 46px;
+  font-size: 15px;
+  border-radius: 14px;
+}
+
+.vk-auth-switch-hint {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-color);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
 }
 
 .vk-auth-card {
@@ -623,26 +654,83 @@ h1, h2, h3, h4, h5, h6 {
 
 @media (max-width: 860px) {
   .vk-auth-shell {
-    padding: 12px 10px;
+    padding: max(18px, env(safe-area-inset-top)) 14px max(24px, env(safe-area-inset-bottom));
+    justify-content: flex-start;
+    background: var(--bg-primary);
+  }
+  .vk-auth-mobile-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    width: 100%;
+    max-width: 460px;
+    padding: 8px 0 18px;
+    position: relative;
+  }
+  .vk-auth-mobile-back {
+    position: absolute;
+    left: 0;
+    top: 8px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    border-radius: 999px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .vk-auth-mobile-logo-ring {
+    width: 68px;
+    height: 68px;
+    border-radius: 20px;
+    padding: 4px;
+    background: var(--vk-grad-brand);
+    box-shadow: 0 12px 30px rgba(37, 99, 235, 0.28);
+  }
+  .vk-auth-mobile-logo-ring img {
+    width: 100%;
+    height: 100%;
+    border-radius: 16px;
+    object-fit: cover;
+    background: #ffffff;
+  }
+  .vk-auth-mobile-sub {
+    margin: 4px 0 0;
+    font-size: 13.5px;
+    color: var(--text-secondary);
+    font-weight: 500;
   }
   .vk-auth-grid {
     grid-template-columns: 1fr;
-    border-radius: 16px;
+    max-width: 460px;
+    border-radius: 22px;
+    box-shadow: 0 10px 32px rgba(15, 23, 42, 0.08);
   }
   .vk-auth-showcase {
-    padding: 20px 16px;
-  }
-  .vk-auth-showcase h1 {
-    font-size: 22px;
+    display: none;
   }
   .vk-auth-card {
-    padding: 20px 16px;
+    padding: 20px 18px 24px;
     max-height: none;
     overflow-y: visible;
   }
-  .vk-role-chip {
-    flex-wrap: wrap;
-    gap: 4px;
+  .vk-auth-tabs {
+    width: 100%;
+  }
+  .vk-input-group input,
+  .vk-input-group select,
+  .vk-input-group textarea {
+    min-height: 44px;
+    font-size: 16px;
+    padding: 10px 12px;
+    border-radius: 12px;
+  }
+  .vk-auth-footer {
+    max-width: 460px;
+    justify-content: center;
+    text-align: center;
   }
 }
 
