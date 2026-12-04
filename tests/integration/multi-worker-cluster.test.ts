@@ -235,5 +235,76 @@ describe('Multi-Worker Multi-Account Cluster — Auto-Announce, Free-Limit Failo
     expect(overviewJson.data.pooledTotals.totalWorkers).toBe(2);
     expect(overviewJson.data.accounts.some((a) => a.cloudflare_account_id === 'primary-worker-account')).toBe(false);
     expect(overviewJson.data.accounts.some((a) => a.cloudflare_account_id === '11112222333344445555666677778888')).toBe(true);
+
+    // 7. Bidirectional Peer <-> Hub Timestamp Merge: Peer writes are merged into Hub AND older snapshots never clobber newer updated_at!
+    const peerCustReg = await h2.request('/api/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fullName: 'Peer Failover Shopper', email: 'peeruser@vkshop.test', password: 'Password1234' }),
+    });
+    expect(peerCustReg.status).toBe(201);
+    const { data: peerCustAuth } = (await peerCustReg.json()) as { data: { user: { id: string } } };
+
+    // Export customers snapshot from Peer h2 and merge into Hub h1
+    const h2CustSnapHdr = await signInternalHeaders({
+      secret: h2Secret,
+      method: 'GET',
+      path: '/api/v1/cluster/snapshot/customers',
+    });
+    const h2CustSnapRes = await h2.request('/api/v1/cluster/snapshot/customers', { headers: h2CustSnapHdr });
+    expect(h2CustSnapRes.status).toBe(200);
+    const { data: h2CustSnap } = (await h2CustSnapRes.json()) as { data: { snapshot: unknown } };
+
+    const h1RepBody = JSON.stringify({ domain: 'customers', snapshot: h2CustSnap.snapshot });
+    const h1RepHdr = await signInternalHeaders({
+      secret: clusterSecret,
+      method: 'POST',
+      path: '/api/v1/cluster/replicate',
+      bodyText: h1RepBody,
+    });
+    const h1MergeRes = await h1.request('/api/v1/cluster/replicate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...h1RepHdr },
+      body: h1RepBody,
+    });
+    expect(h1MergeRes.status).toBe(200);
+
+    // Hub h1 now has Peer's customer!
+    const h1Customer = await h1.env.DB_CUSTOMERS.prepare('SELECT email FROM customers WHERE id = ?')
+      .bind(peerCustAuth.user.id)
+      .first<{ email: string }>();
+    expect(h1Customer?.email).toBe('peeruser@vkshop.test');
+
+    // Update customer name + newer updated_at on h2, then verify an older snapshot from h1 NEVER overwrites h2's newer row!
+    const staleH1SnapRes = await h1.request('/api/v1/cluster/snapshot/customers', {
+      headers: await signInternalHeaders({ secret: clusterSecret, method: 'GET', path: '/api/v1/cluster/snapshot/customers' }),
+    });
+    const { data: staleH1Snap } = (await staleH1SnapRes.json()) as { data: { snapshot: unknown } };
+
+    const futureIso = new Date(Date.now() + 60_000).toISOString();
+    await h2.env.DB_CUSTOMERS.prepare('UPDATE customers SET full_name = ?, updated_at = ? WHERE id = ?')
+      .bind('Newer Peer Name', futureIso, peerCustAuth.user.id)
+      .run();
+
+    const h2ProtectBody = JSON.stringify({ domain: 'customers', snapshot: staleH1Snap.snapshot });
+    const h2ProtectRes = await h2.request('/api/v1/cluster/replicate', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(await signInternalHeaders({
+          secret: h2Secret,
+          method: 'POST',
+          path: '/api/v1/cluster/replicate',
+          bodyText: h2ProtectBody,
+        })),
+      },
+      body: h2ProtectBody,
+    });
+    expect(h2ProtectRes.status).toBe(200);
+
+    const h2After = await h2.env.DB_CUSTOMERS.prepare('SELECT full_name FROM customers WHERE id = ?')
+      .bind(peerCustAuth.user.id)
+      .first<{ full_name: string }>();
+    expect(h2After?.full_name).toBe('Newer Peer Name');
   });
 });

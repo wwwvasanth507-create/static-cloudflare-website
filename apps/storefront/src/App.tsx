@@ -14,6 +14,7 @@ import {
   useI18n,
   useTheme,
   vkApiFetch,
+  vkRawFetch,
 } from '@vkshop/ui';
 import { SellerPortal } from './SellerPortal.tsx';
 
@@ -2004,11 +2005,7 @@ export function App() {
                             onClick={async () => {
                               const endLoad = beginGlobalLoading();
                               try {
-                                const token = getSessionToken();
-                                const res = await fetch(`/api/v1/orders/${String(o.id)}/invoice?format=pdf`, {
-                                  credentials: 'include',
-                                  headers: token ? { Authorization: `Bearer ${token}` } : {},
-                                });
+                                const res = await vkRawFetch(`/api/v1/orders/${String(o.id)}/invoice?format=pdf`);
                                 if (!res.ok) throw new Error(`Invoice download failed (HTTP ${res.status})`);
                                 const blob = await res.blob();
                                 const url = URL.createObjectURL(blob);
@@ -2099,11 +2096,7 @@ export function App() {
                               type="button"
                               className="vk-btn-primary"
                               onClick={async () => {
-                                const token = getSessionToken();
-                                const res = await fetch(`/api/v1/orders/${String(selectedOrderDetail.order.id)}/invoice?format=html`, {
-                                  credentials: 'include',
-                                  headers: token ? { Authorization: `Bearer ${token}` } : {},
-                                });
+                                const res = await vkRawFetch(`/api/v1/orders/${String(selectedOrderDetail.order.id)}/invoice?format=html`);
                                 if (!res.ok) return;
                                 const html = await res.text();
                                 const blob = new Blob([html], { type: 'text/html' });
@@ -2493,11 +2486,7 @@ export function App() {
                     type="button"
                     className="vk-btn-secondary"
                     onClick={async () => {
-                      const token = getSessionToken();
-                      const res = await fetch(`/api/v1/orders/${String(selectedOrderDetail.order.id)}/invoice?format=pdf`, {
-                        credentials: 'include',
-                        headers: token ? { Authorization: `Bearer ${token}` } : {},
-                      });
+                      const res = await vkRawFetch(`/api/v1/orders/${String(selectedOrderDetail.order.id)}/invoice?format=pdf`);
                       if (!res.ok) return;
                       const blob = await res.blob();
                       const url = URL.createObjectURL(blob);
@@ -2514,11 +2503,7 @@ export function App() {
                     type="button"
                     className="vk-btn-primary"
                     onClick={async () => {
-                      const token = getSessionToken();
-                      const res = await fetch(`/api/v1/orders/${String(selectedOrderDetail.order.id)}/invoice?format=html`, {
-                        credentials: 'include',
-                        headers: token ? { Authorization: `Bearer ${token}` } : {},
-                      });
+                      const res = await vkRawFetch(`/api/v1/orders/${String(selectedOrderDetail.order.id)}/invoice?format=html`);
                       if (!res.ok) return;
                       const html = await res.text();
                       const blob = new Blob([html], { type: 'text/html' });

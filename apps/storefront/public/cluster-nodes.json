@@ -1,0 +1,18 @@
+{
+  "generatedAt": "2026-12-04T00:00:00.000Z",
+  "primaryDomain": "https://static-cloudflare-website.www-vasanth507.workers.dev",
+  "workers": [
+    {
+      "serviceName": "static-cloudflare-website",
+      "role": "hub",
+      "priority": 1,
+      "url": "https://static-cloudflare-website.www-vasanth507.workers.dev"
+    },
+    {
+      "serviceName": "vkshop-edge-2",
+      "role": "peer",
+      "priority": 10,
+      "url": "https://vkshop-edge-2.vkshop.workers.dev"
+    }
+  ]
+}

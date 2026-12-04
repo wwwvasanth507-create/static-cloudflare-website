@@ -113,6 +113,46 @@ if (!sharedSecret || sharedSecret.includes('REPLACE_WITH')) {
 let hubUrl = (clusterCfg.primaryDomain || '').replace(/\/+$/, '');
 const deployedNodes = [];
 
+async function fetchWithRetry(url, opts = {}, retries = 3) {
+  let lastErr;
+  for (let i = 0; i < retries; i += 1) {
+    try {
+      return await fetch(url, opts);
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 1000 * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+// Pre-write zero-Worker-cost static /cluster-nodes.json manifest into dist/client before wrapping static ASSETS
+const manifestWorkers = nodes.map((n) => {
+  const explicit = typeof n.workerEndpoint === 'string' && n.workerEndpoint.trim() ? n.workerEndpoint.trim().replace(/\/+$/, '') : '';
+  const url = explicit || (n.role === 'hub' && hubUrl ? hubUrl : `https://${n.workerName}.workers.dev`);
+  return {
+    serviceName: n.workerName,
+    role: n.role === 'hub' ? 'hub' : 'peer',
+    priority: n.priority ?? 100,
+    url,
+  };
+});
+const staticManifestPath = path.join(ROOT, 'dist', 'client', 'cluster-nodes.json');
+fs.mkdirSync(path.dirname(staticManifestPath), { recursive: true });
+fs.writeFileSync(
+  staticManifestPath,
+  JSON.stringify(
+    {
+      generatedAt: new Date().toISOString(),
+      primaryDomain: hubUrl || manifestWorkers[0]?.url || '',
+      workers: manifestWorkers,
+    },
+    null,
+    2
+  )
+);
+console.log(`✓ Wrote static zero-cost failover manifest -> ${staticManifestPath}`);
+
 for (const node of nodes) {
   const token = process.env[node.apiTokenEnv] || node.apiToken;
   if (!token) {
@@ -261,26 +301,45 @@ if (hubUrl) {
     }
   }
 
-  // Replicate initial datasets from Hub -> Peer Workers cleanly
+  // Bidirectional Sync (Phase 4a: Pull Peer -> Hub first so Peer writes are preserved; Phase 4b: Push merged Hub -> Peers)
   const peers = deployedNodes.filter((d) => d.deployedUrl !== hubUrl);
   if (peers.length > 0) {
-    console.log(`\n4) Syncing Hub data snapshots to ${peers.length} Peer Worker(s)...`);
-    for (const domain of ['control', 'catalog', 'customers', 'orders', 'inventory']) {
+    console.log(`\n4) Running bidirectional D1 merge sync across Hub <-> ${peers.length} Peer Worker(s)...`);
+    const domains = ['control', 'catalog', 'customers', 'orders', 'inventory'];
+    for (const peer of peers) {
+      for (const domain of domains) {
+        const snapPath = `/api/v1/cluster/snapshot/${domain}`;
+        const snapHdr = await signClusterReq(sharedSecret, 'GET', snapPath);
+        const snapRes = await fetchWithRetry(`${peer.deployedUrl}${snapPath}`, { headers: snapHdr }).catch(() => null);
+        if (!snapRes || !snapRes.ok) continue;
+        const snapJson = await snapRes.json().catch(() => null);
+        if (!snapJson?.data?.snapshot) continue;
+        const repBody = JSON.stringify({ domain, snapshot: snapJson.data.snapshot });
+        const repHdr = await signClusterReq(sharedSecret, 'POST', '/api/v1/cluster/replicate', repBody);
+        const mergeRes = await fetchWithRetry(`${hubUrl}/api/v1/cluster/replicate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...repHdr },
+          body: repBody,
+        }).catch(() => null);
+        console.log(`  ${mergeRes?.ok ? '✓' : '!'} [${domain}] ${peer.node.workerName} -> Hub merge: HTTP ${mergeRes?.status ?? 'ERR'}`);
+      }
+    }
+    for (const domain of domains) {
       const snapPath = `/api/v1/cluster/snapshot/${domain}`;
       const snapHdr = await signClusterReq(sharedSecret, 'GET', snapPath);
-      const snapRes = await fetch(`${hubUrl}${snapPath}`, { headers: snapHdr });
-      if (!snapRes.ok) continue;
-      const snapJson = await snapRes.json();
+      const snapRes = await fetchWithRetry(`${hubUrl}${snapPath}`, { headers: snapHdr }).catch(() => null);
+      if (!snapRes || !snapRes.ok) continue;
+      const snapJson = await snapRes.json().catch(() => null);
       if (!snapJson?.data?.snapshot) continue;
       const repBody = JSON.stringify({ domain, snapshot: snapJson.data.snapshot });
       for (const peer of peers) {
         const repHdr = await signClusterReq(sharedSecret, 'POST', '/api/v1/cluster/replicate', repBody);
-        const repRes = await fetch(`${peer.deployedUrl}/api/v1/cluster/replicate`, {
+        const repRes = await fetchWithRetry(`${peer.deployedUrl}/api/v1/cluster/replicate`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...repHdr },
           body: repBody,
-        });
-        console.log(`  ${repRes.ok ? '✓' : '!'} [${domain}] -> ${peer.node.workerName}: HTTP ${repRes.status}`);
+        }).catch(() => null);
+        console.log(`  ${repRes?.ok ? '✓' : '!'} [${domain}] Hub -> ${peer.node.workerName}: HTTP ${repRes?.status ?? 'ERR'}`);
       }
     }
   }

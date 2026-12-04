@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { StatusBadge, getSessionToken } from '@vkshop/ui';
+import { StatusBadge, getSessionToken, vkRawFetch } from '@vkshop/ui';
 
 export interface VkshopAdminSummary {
   stores: Array<Record<string, unknown>>;
@@ -96,11 +96,7 @@ export function VkshopAdminTabs({
   const downloadSellerAgreementPdf = async (storeId: string, storeName: string) => {
     setBusyAction(true);
     try {
-      const token = getSessionToken();
-      const resp = await fetch(`/api/v1/admin/sellers/${encodeURIComponent(storeId)}/agreement-pdf`, {
-        credentials: 'include',
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
+      const resp = await vkRawFetch(`/api/v1/admin/sellers/${encodeURIComponent(storeId)}/agreement-pdf`);
       if (!resp.ok) throw new Error('Failed to generate Seller Agreement PDF');
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);

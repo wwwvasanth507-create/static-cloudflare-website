@@ -15,7 +15,13 @@ import { createPaymentRoutes } from '../../payment-service/src/index.ts';
 import { createSellerRoutes } from '../../seller-service/src/index.ts';
 import { createStorageRoutes } from '../../storage-service/src/index.ts';
 import { createInfraRoutes } from '../../infra-service/src/index.ts';
-import { getActiveClusterRouteInfo, getClusterConfig, maybeSelfAnnounceAndHeartbeat } from '../../infra-service/src/cluster-mesh.ts';
+import {
+  getActiveClusterRouteInfo,
+  getClusterConfig,
+  maybeSelfAnnounceAndHeartbeat,
+  replicateDomainMutationsInBackground,
+  runBidirectionalClusterSync,
+} from '../../infra-service/src/cluster-mesh.ts';
 import { evaluateEdgeFirewall } from '../../infra-service/src/firewall-shield.ts';
 import type { GatewayVariables, VkshopEnv } from './env.ts';
 import {
@@ -275,10 +281,15 @@ export function createGatewayApp() {
     }
     c.header('X-VKSHOP-Node-Requests', String(countersNow.workersRequestsToday));
 
-    const bgTasks = Promise.all([
+    const bgList: Promise<unknown>[] = [
       flushCountersToR2({ ...c.env, DB_CONTROL: rawControl }),
       maybeSelfAnnounceAndHeartbeat({ ...c.env, DB_CONTROL: rawControl }, reqOrigin),
-    ]);
+    ];
+    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(c.req.method);
+    if (isMutation && !c.req.path.startsWith('/api/v1/cluster/') && c.res.status < 400) {
+      bgList.push(replicateDomainMutationsInBackground({ ...c.env, DB_CONTROL: rawControl }, c.req.path).catch(() => {}));
+    }
+    const bgTasks = Promise.all(bgList);
     try {
       c.executionCtx.waitUntil(bgTasks);
     } catch {
@@ -619,12 +630,16 @@ export { exportShardSnapshot, verifyAndRestoreSnapshot };
 
 export default {
   fetch: gatewayApp.fetch,
-  async scheduled(_controller: ScheduledController, env: VkshopEnv, ctx: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, env: VkshopEnv, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       (async () => {
         await ensureShardsInitialized(env);
-        await maybeSelfAnnounceAndHeartbeat(env, typeof env.NODE_PUBLIC_URL === 'string' ? env.NODE_PUBLIC_URL : '');
-        await dispatchWeeklySellerSalesWhatsApp(env);
+        const pubUrl = typeof env.NODE_PUBLIC_URL === 'string' ? env.NODE_PUBLIC_URL : '';
+        await maybeSelfAnnounceAndHeartbeat(env, pubUrl);
+        await runBidirectionalClusterSync(env).catch(() => {});
+        if (!controller?.cron || controller.cron === '0 3 * * 1') {
+          await dispatchWeeklySellerSalesWhatsApp(env);
+        }
       })()
     );
   },

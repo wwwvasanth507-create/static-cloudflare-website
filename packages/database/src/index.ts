@@ -205,6 +205,7 @@ export async function verifyAndRestoreSnapshot(params: {
   migrations: SqlMigration[];
   snapshot: BackupSnapshot;
   skipMigrations?: boolean;
+  mergeNewerOnly?: boolean;
 }): Promise<{ verified: boolean; restoredRows: number }> {
   const recomputed = await sha256Hex(
     JSON.stringify({ shardDomain: params.snapshot.shardDomain, tables: params.snapshot.tables })
@@ -269,11 +270,15 @@ export async function verifyAndRestoreSnapshot(params: {
           : null;
       const nonKeyCols = conflictCol ? cols.filter((c) => c !== conflictCol) : [];
       const ignoreSql = `INSERT OR IGNORE INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`;
+      const whereClause =
+        params.mergeNewerOnly && cols.includes('updated_at')
+          ? ` WHERE excluded.updated_at >= ${table}.updated_at OR ${table}.updated_at IS NULL`
+          : '';
       const sql =
         conflictCol && nonKeyCols.length > 0
           ? `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders}) ON CONFLICT(${conflictCol}) DO UPDATE SET ${nonKeyCols
               .map((c) => `${c} = excluded.${c}`)
-              .join(', ')}`
+              .join(', ')}${whereClause}`
           : ignoreSql;
       pending.push({ table, sql, ignoreSql, values });
     }

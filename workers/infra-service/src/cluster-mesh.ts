@@ -43,6 +43,7 @@ const DEFAULT_CLUSTER_CONFIG: ClusterConfig = {
 const ROUTE_CACHE = new WeakMap<D1Database, { expiresAt: number; payload: unknown }>();
 const SELF_ANNOUNCED = new WeakSet<D1Database>();
 const LAST_HEARTBEAT_REQ_COUNT = new WeakMap<D1Database, number>();
+const LAST_DOMAIN_SYNC_AT = new WeakMap<D1Database, Map<string, number>>();
 
 export function getLocalDomainDb(env: VkshopEnv, domain: string): D1Database | null {
   if (domain === 'control') return env.DB_CONTROL;
@@ -728,7 +729,13 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
     const migs = BUNDLED_MIGRATIONS[body.domain];
     if (!db || !migs) throw new AppError(`Unsupported domain: ${body.domain}`, 400, 'INVALID_DOMAIN');
 
-    const res = await verifyAndRestoreSnapshot({ targetDb: db, migrations: migs, snapshot: body.snapshot, skipMigrations: true });
+    const res = await verifyAndRestoreSnapshot({
+      targetDb: db,
+      migrations: migs,
+      snapshot: body.snapshot,
+      skipMigrations: true,
+      mergeNewerOnly: true,
+    });
     if (body.domain === 'control') {
       invalidateFirewallPolicyCache(unwrapD1(c.env.DB_CONTROL));
     }
@@ -863,79 +870,222 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
     return c.json(okEnvelope({ checked: results.length, results }, c.get('requestId')));
   });
 
-  // Super Admin: Live Data Sync Across All Separate Worker D1 Databases + R2 Buckets
+  // Super Admin: Bidirectional Live Data Sync Across All Separate Worker D1 Databases (Peer <-> Hub Merge)
   app.post('/admin/infra/cluster/sync-all', async (c) => {
     const session = c.get('session');
     if (!session || session.role !== 'super_admin') {
       throw new AppError('Super Admin required.', 403, 'FORBIDDEN');
     }
     const body = (await c.req.json().catch(() => ({}))) as { domains?: ShardDomain[] };
-    const domains: ShardDomain[] = body.domains?.length
-      ? body.domains
-      : ['control', 'catalog', 'customers', 'orders', 'inventory'];
-
-    const secret = await resolveClusterSecret(c.env);
-    const peers = await c.env.DB_CONTROL.prepare(
-      "SELECT id, service_name, worker_endpoint FROM service_registry WHERE resource_type = 'worker' AND is_enabled = 1 AND health_status != 'offline' AND worker_endpoint IS NOT NULL"
-    ).all<{ id: string; service_name: string; worker_endpoint: string }>();
-
-    const externalPeers = (peers.results ?? []).filter(
-      (p) => !p.worker_endpoint.startsWith('http://local-') && p.worker_endpoint.trim().length > 0
-    );
-
-    const syncReport: Array<{ peerId: string; serviceName: string; domain: string; status: string; rowsSynced?: number }> = [];
-    for (const domain of domains) {
-      const db = getLocalDomainDb(c.env, domain);
-      if (!db) continue;
-      const tables = await listDomainTableNames(db);
-      const snapshot = await exportShardSnapshot(db, domain, tables);
-      const payloadStr = JSON.stringify({ domain, snapshot });
-
-      for (const peer of externalPeers) {
-        const endpoint = peer.worker_endpoint.replace(/\/+$/, '');
-        try {
-          const headers = await signInternalHeaders({
-            secret,
-            method: 'POST',
-            path: '/api/v1/cluster/replicate',
-            bodyText: payloadStr,
-          });
-          const res = await fetcher(`${endpoint}/api/v1/cluster/replicate`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...headers },
-            body: payloadStr,
-          });
-          const json = (await res.json().catch(() => ({}))) as { data?: { restoredRows?: number } };
-          const rowsSynced = Number(json.data?.restoredRows ?? 0);
-          syncReport.push({
-            peerId: peer.id,
-            serviceName: peer.service_name,
-            domain,
-            status: res.ok ? 'SUCCESS' : 'FAILED',
-            rowsSynced,
-          });
-          await c.env.DB_CONTROL.prepare(
-            `UPDATE service_registry SET last_synced_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
-          )
-            .bind(peer.id)
-            .run();
-        } catch {
-          syncReport.push({ peerId: peer.id, serviceName: peer.service_name, domain, status: 'FAILED' });
-        }
-      }
-    }
-
-    return c.json(
-      okEnvelope(
-        {
-          peersSynced: externalPeers.length,
-          domainsSynced: domains.length,
-          syncReport,
-        },
-        c.get('requestId')
-      )
-    );
+    const result = await runBidirectionalClusterSync(c.env, { domains: body.domains, fetcher });
+    return c.json(okEnvelope(result, c.get('requestId')));
   });
 
   return app;
+}
+
+/**
+ * Bidirectional Cluster D1 Merge Sync (Peer -> Hub first, then merged Hub -> Peer).
+ * Preserves newer updated_at rows everywhere so orders/registrations written on Peer 2
+ * during Hub outage/100k limit are never lost when syncing.
+ */
+export async function runBidirectionalClusterSync(
+  env: VkshopEnv,
+  options?: { domains?: ShardDomain[]; fetcher?: typeof fetch }
+): Promise<{
+  peersSynced: number;
+  domainsSynced: number;
+  pullReport: Array<{ peerId: string; serviceName: string; domain: string; status: string; rowsSynced?: number }>;
+  syncReport: Array<{ peerId: string; serviceName: string; domain: string; status: string; rowsSynced?: number }>;
+}> {
+  const fetcher = options?.fetcher ?? fetch;
+  const domains: ShardDomain[] = options?.domains?.length
+    ? options.domains
+    : ['control', 'catalog', 'customers', 'orders', 'inventory'];
+
+  const secret = await resolveClusterSecret(env);
+  const selfName = typeof env.NODE_SERVICE_NAME === 'string' ? env.NODE_SERVICE_NAME.trim() : '';
+  const peers = await env.DB_CONTROL.prepare(
+    "SELECT id, service_name, worker_endpoint FROM service_registry WHERE resource_type = 'worker' AND is_enabled = 1 AND health_status != 'offline' AND worker_endpoint IS NOT NULL"
+  )
+    .all<{ id: string; service_name: string; worker_endpoint: string }>()
+    .catch(() => ({ results: [] }));
+
+  const externalPeers = (peers.results ?? []).filter(
+    (p) =>
+      p.worker_endpoint.startsWith('https://') &&
+      !p.worker_endpoint.startsWith('http://local-') &&
+      (!selfName || p.service_name !== selfName)
+  );
+
+  const pullReport: Array<{ peerId: string; serviceName: string; domain: string; status: string; rowsSynced?: number }> = [];
+  const syncReport: Array<{ peerId: string; serviceName: string; domain: string; status: string; rowsSynced?: number }> = [];
+  if (!secret || externalPeers.length === 0) {
+    return { peersSynced: 0, domainsSynced: domains.length, pullReport, syncReport };
+  }
+
+  // Phase 1: Pull newer rows FROM Peers -> Local (Hub)
+  for (const peer of externalPeers) {
+    const endpoint = peer.worker_endpoint.replace(/\/+$/, '');
+    for (const domain of domains) {
+      const db = getLocalDomainDb(env, domain);
+      const migs = BUNDLED_MIGRATIONS[domain];
+      if (!db || !migs) continue;
+      try {
+        const snapPath = `/api/v1/cluster/snapshot/${domain}`;
+        const hdrs = await signInternalHeaders({ secret, method: 'GET', path: snapPath });
+        const snapRes = await fetcher(`${endpoint}${snapPath}`, { headers: hdrs });
+        if (!snapRes.ok) {
+          pullReport.push({ peerId: peer.id, serviceName: peer.service_name, domain, status: 'FAILED' });
+          continue;
+        }
+        const snapJson = (await snapRes.json()) as { data?: { snapshot?: BackupSnapshot } };
+        if (!snapJson.data?.snapshot) continue;
+        const merged = await verifyAndRestoreSnapshot({
+          targetDb: db,
+          migrations: migs,
+          snapshot: snapJson.data.snapshot,
+          skipMigrations: true,
+          mergeNewerOnly: true,
+        });
+        pullReport.push({
+          peerId: peer.id,
+          serviceName: peer.service_name,
+          domain,
+          status: 'SUCCESS',
+          rowsSynced: merged.restoredRows,
+        });
+      } catch {
+        pullReport.push({ peerId: peer.id, serviceName: peer.service_name, domain, status: 'FAILED' });
+      }
+    }
+  }
+
+  // Phase 2: Push unified merged Local -> all Peers
+  for (const domain of domains) {
+    const db = getLocalDomainDb(env, domain);
+    if (!db) continue;
+    const tables = await listDomainTableNames(db);
+    const snapshot = await exportShardSnapshot(db, domain, tables);
+    const payloadStr = JSON.stringify({ domain, snapshot });
+
+    for (const peer of externalPeers) {
+      const endpoint = peer.worker_endpoint.replace(/\/+$/, '');
+      try {
+        const headers = await signInternalHeaders({
+          secret,
+          method: 'POST',
+          path: '/api/v1/cluster/replicate',
+          bodyText: payloadStr,
+        });
+        const res = await fetcher(`${endpoint}/api/v1/cluster/replicate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: payloadStr,
+        });
+        const json = (await res.json().catch(() => ({}))) as { data?: { restoredRows?: number } };
+        const rowsSynced = Number(json.data?.restoredRows ?? 0);
+        syncReport.push({
+          peerId: peer.id,
+          serviceName: peer.service_name,
+          domain,
+          status: res.ok ? 'SUCCESS' : 'FAILED',
+          rowsSynced,
+        });
+        await env.DB_CONTROL.prepare(
+          `UPDATE service_registry SET last_synced_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
+        )
+          .bind(peer.id)
+          .run()
+          .catch(() => {});
+      } catch {
+        syncReport.push({ peerId: peer.id, serviceName: peer.service_name, domain, status: 'FAILED' });
+      }
+    }
+  }
+
+  return {
+    peersSynced: externalPeers.length,
+    domainsSynced: domains.length,
+    pullReport,
+    syncReport,
+  };
+}
+
+/**
+ * Replicates newly written domain tables asynchronously in waitUntil() so data stays live
+ * between Hub and Peers in both directions without blocking user response latency.
+ */
+export async function replicateDomainMutationsInBackground(
+  env: VkshopEnv,
+  reqPath: string,
+  fetcher: typeof fetch = fetch
+): Promise<void> {
+  const cfg = await getClusterConfig(env);
+  if (!cfg.autoReplicateOnWrite) return;
+  const secret = await resolveClusterSecret(env);
+  if (!secret) return;
+
+  const targetDomains = new Set<ShardDomain>();
+  if (reqPath.startsWith('/api/v1/orders') || reqPath.startsWith('/api/v1/cart') || reqPath.startsWith('/api/v1/payments') || reqPath.startsWith('/api/v1/returns')) {
+    targetDomains.add('orders');
+    targetDomains.add('inventory');
+    targetDomains.add('customers');
+  } else if (reqPath.startsWith('/api/v1/auth') || reqPath.startsWith('/api/v1/customers')) {
+    targetDomains.add('customers');
+    targetDomains.add('control');
+  } else if (reqPath.startsWith('/api/v1/products') || reqPath.startsWith('/api/v1/categories') || reqPath.startsWith('/api/v1/stores')) {
+    targetDomains.add('catalog');
+  } else if (reqPath.startsWith('/api/v1/sellers') || reqPath.startsWith('/api/v1/admin') || reqPath.startsWith('/api/v1/verifier')) {
+    targetDomains.add('control');
+    targetDomains.add('orders');
+  } else {
+    return;
+  }
+
+  const rawControl = unwrapD1(env.DB_CONTROL);
+  let domainTimers = LAST_DOMAIN_SYNC_AT.get(rawControl);
+  if (!domainTimers) {
+    domainTimers = new Map();
+    LAST_DOMAIN_SYNC_AT.set(rawControl, domainTimers);
+  }
+
+  const now = Date.now();
+  const domainsToPush = [...targetDomains].filter((d) => now - (domainTimers!.get(d) ?? 0) > 2500);
+  if (domainsToPush.length === 0) return;
+  for (const d of domainsToPush) domainTimers.set(d, now);
+
+  const selfName = typeof env.NODE_SERVICE_NAME === 'string' ? env.NODE_SERVICE_NAME.trim() : '';
+  const peers = await env.DB_CONTROL.prepare(
+    "SELECT service_name, worker_endpoint FROM service_registry WHERE resource_type = 'worker' AND is_enabled = 1 AND health_status != 'offline' AND worker_endpoint IS NOT NULL"
+  )
+    .all<{ service_name: string; worker_endpoint: string }>()
+    .catch(() => ({ results: [] }));
+
+  const externalPeers = (peers.results ?? []).filter(
+    (p) =>
+      p.worker_endpoint.startsWith('https://') &&
+      !p.worker_endpoint.startsWith('http://local-') &&
+      (!selfName || p.service_name !== selfName)
+  );
+  if (externalPeers.length === 0) return;
+
+  for (const domain of domainsToPush) {
+    const db = getLocalDomainDb(env, domain);
+    if (!db) continue;
+    const tables = await listDomainTableNames(db);
+    const snapshot = await exportShardSnapshot(db, domain, tables);
+    const bodyText = JSON.stringify({ domain, snapshot });
+    await Promise.all(
+      externalPeers.map(async (peer) => {
+        const ep = peer.worker_endpoint.replace(/\/+$/, '');
+        const hdrs = await signInternalHeaders({ secret, method: 'POST', path: '/api/v1/cluster/replicate', bodyText });
+        await fetcher(`${ep}/api/v1/cluster/replicate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...hdrs },
+          body: bodyText,
+        }).catch(() => {});
+      })
+    );
+  }
 }

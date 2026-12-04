@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { ErrorPanel, LoadingPanel, StatusBadge, beginGlobalLoading, getSessionToken, vkApiFetch } from '@vkshop/ui';
+import { ErrorPanel, LoadingPanel, StatusBadge, beginGlobalLoading, getSessionToken, vkApiFetch, vkRawFetch } from '@vkshop/ui';
 
 type SellerTab =
   | 'overview'
@@ -367,11 +367,7 @@ export function SellerPortal({
     const endLoad = beginGlobalLoading();
     setActionBusy(`Generating ${format.toUpperCase()} invoice...`);
     try {
-      const token = getSessionToken();
-      const res = await fetch(`/api/v1/seller/orders/${orderId}/invoice?format=${format}`, {
-        credentials: 'include',
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
+      const res = await vkRawFetch(`/api/v1/seller/orders/${orderId}/invoice?format=${format}`);
       if (!res.ok) throw new Error(`Invoice download failed (HTTP ${res.status})`);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);

@@ -142,42 +142,160 @@ let activeClusterWorkerBase = '';
 let knownClusterWorkers: string[] = [];
 let clusterPoolLoadedAt = 0;
 
+const CLUSTER_STORAGE_KEY = 'vkshop_cluster_failover_v1';
+
+function getIstDayKeyClient(): string {
+  const nowIst = new Date(Date.now() + 5.5 * 3600_000);
+  return nowIst.toISOString().slice(0, 10);
+}
+
+function hydrateClusterFromStorage(): void {
+  if (typeof window === 'undefined' || knownClusterWorkers.length > 0) return;
+  try {
+    const raw = window.localStorage.getItem(CLUSTER_STORAGE_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw) as {
+      dayKey?: string;
+      activeBase?: string;
+      pool?: string[];
+      savedAt?: number;
+    };
+    const today = getIstDayKeyClient();
+    if (Array.isArray(saved.pool) && saved.pool.length > 0) {
+      knownClusterWorkers = saved.pool.filter((u) => typeof u === 'string' && u.startsWith('https://'));
+    }
+    if (saved.dayKey === today && saved.activeBase && saved.activeBase.startsWith('https://')) {
+      activeClusterWorkerBase = saved.activeBase.replace(/\/+$/, '');
+      clusterPoolLoadedAt = saved.savedAt ?? Date.now();
+    }
+  } catch {
+    // ignore storage errors (incognito restrictions)
+  }
+}
+
+function persistClusterToStorage(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      CLUSTER_STORAGE_KEY,
+      JSON.stringify({
+        dayKey: getIstDayKeyClient(),
+        activeBase: activeClusterWorkerBase,
+        pool: knownClusterWorkers,
+        savedAt: Date.now(),
+      })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function getActiveApiBaseUrl(): string {
+  hydrateClusterFromStorage();
   return activeClusterWorkerBase;
 }
 
-async function discoverClusterFailoverPool(): Promise<string[]> {
+export function resolveApiUrl(urlPath: string): string {
+  const base = getActiveApiBaseUrl();
+  if (!base || !urlPath.startsWith('/api/')) return urlPath;
+  return `${base}${urlPath}`;
+}
+
+async function fetchStaticClusterManifest(): Promise<string[]> {
   if (typeof window === 'undefined') return [];
-  if (Date.now() - clusterPoolLoadedAt < 30_000 && knownClusterWorkers.length > 0) {
+  try {
+    const res = await fetch('/cluster-nodes.json', { cache: 'no-cache' });
+    if (!res.ok) return [];
+    const manifest = (await res.json()) as {
+      primaryDomain?: string;
+      workers?: Array<{ url?: string }>;
+    };
+    const urls: string[] = [];
+    if (manifest.primaryDomain?.startsWith('https://')) {
+      urls.push(manifest.primaryDomain.replace(/\/+$/, ''));
+    }
+    for (const w of manifest.workers ?? []) {
+      if (w.url && w.url.startsWith('https://')) {
+        const clean = w.url.replace(/\/+$/, '');
+        if (!urls.includes(clean)) urls.push(clean);
+      }
+    }
+    return urls;
+  } catch {
+    return [];
+  }
+}
+
+async function discoverClusterFailoverPool(forceRefresh = false, excludeBase?: string): Promise<string[]> {
+  if (typeof window === 'undefined') return [];
+  hydrateClusterFromStorage();
+  if (!forceRefresh && Date.now() - clusterPoolLoadedAt < 30_000 && knownClusterWorkers.length > 0) {
     return knownClusterWorkers;
   }
-  try {
-    const res = await fetch('/api/v1/cluster/route', { credentials: 'include' });
-    if (!res.ok) return knownClusterWorkers;
-    const json = (await res.json()) as {
-      ok?: boolean;
-      data?: {
-        activeWorkerUrl?: string | null;
-        nodes?: Array<{ workerEndpoint?: string | null; healthStatus?: string }>;
+
+  // 1. Always merge zero-cost static CDN manifest (works even if Account 1 is at 100k/100k!)
+  const manifestUrls = await fetchStaticClusterManifest();
+  const seedPool = Array.from(
+    new Set([
+      ...knownClusterWorkers,
+      ...manifestUrls,
+      ...(window.location.origin.startsWith('https://') ? [window.location.origin.replace(/\/+$/, '')] : []),
+    ])
+  );
+  if (seedPool.length > 0) knownClusterWorkers = seedPool;
+
+  // 2. Query /api/v1/cluster/route across candidate bases (skipping failed base first)
+  const candidates = [
+    ...seedPool.filter((u) => u !== excludeBase),
+    ...(excludeBase ? [excludeBase] : []),
+  ];
+  for (const base of candidates) {
+    try {
+      const routeUrl = base === window.location.origin.replace(/\/+$/, '') ? '/api/v1/cluster/route' : `${base}/api/v1/cluster/route`;
+      const res = await fetch(routeUrl, { credentials: 'include' });
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) continue;
+      const json = (await res.json()) as {
+        ok?: boolean;
+        data?: {
+          activeWorkerUrl?: string | null;
+          nodes?: Array<{ workerEndpoint?: string | null; healthStatus?: string; remainingRequests?: number }>;
+        };
       };
-    };
-    const urls = (json.data?.nodes ?? [])
-      .filter((n) => n.workerEndpoint && n.workerEndpoint.startsWith('https://') && n.healthStatus !== 'offline')
-      .map((n) => String(n.workerEndpoint).replace(/\/+$/, ''));
-    clusterPoolLoadedAt = Date.now();
-    knownClusterWorkers = urls;
-    if (json.data?.activeWorkerUrl && json.data.activeWorkerUrl.startsWith('https://')) {
-      activeClusterWorkerBase = json.data.activeWorkerUrl.replace(/\/+$/, '');
+      if (!json?.ok || !json.data) continue;
+      const liveUrls = (json.data.nodes ?? [])
+        .filter((n) => n.workerEndpoint && n.workerEndpoint.startsWith('https://') && n.healthStatus !== 'offline' && (n.remainingRequests ?? 1) > 0)
+        .map((n) => String(n.workerEndpoint).replace(/\/+$/, ''));
+      const combined = Array.from(new Set([...liveUrls, ...seedPool]));
+      knownClusterWorkers = combined;
+      clusterPoolLoadedAt = Date.now();
+      const preferred =
+        json.data.activeWorkerUrl && json.data.activeWorkerUrl.startsWith('https://') && json.data.activeWorkerUrl.replace(/\/+$/, '') !== excludeBase
+          ? json.data.activeWorkerUrl.replace(/\/+$/, '')
+          : combined.find((u) => u !== excludeBase) ?? '';
+      if (preferred) activeClusterWorkerBase = preferred;
+      persistClusterToStorage();
+      return combined;
+    } catch {
+      // try next node in cluster
     }
-  } catch {
-    // ignore cluster discovery failure cleanly
   }
+
+  persistClusterToStorage();
   return knownClusterWorkers;
 }
 
-export async function vkApiFetch<T>(url: string, opts?: RequestInit): Promise<T> {
+function shouldFailoverResponse(res: Response | null, contentType: string, expectJson = false): boolean {
+  if (!res) return true;
+  if ([429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 530].includes(res.status)) return true;
+  if (!contentType.toLowerCase().includes('application/json') && (expectJson || res.status >= 400)) return true;
+  return false;
+}
+
+export async function vkRawFetch(url: string, opts?: RequestInit, expectJson = false): Promise<Response> {
   const endLoading = beginGlobalLoading();
   try {
+    hydrateClusterFromStorage();
     const token = getSessionToken();
     const headers = new Headers(opts?.headers);
     if (token && !headers.has('Authorization')) {
@@ -199,21 +317,24 @@ export async function vkApiFetch<T>(url: string, opts?: RequestInit): Promise<T>
       firstErr = e;
     }
 
-    // Transparently switch to a healthy Peer Worker on network drop, 429 limit, or 502/503 without changing user URL
-    if (canRouteCluster && (!res || res.status === 429 || res.status === 502 || res.status === 503)) {
-      const pool = await discoverClusterFailoverPool();
-      const failedBase = activeClusterWorkerBase || window.location.origin;
-      const alt = pool.find((u) => u !== failedBase);
-      if (alt) {
+    const firstCt = res?.headers.get('content-type') || '';
+    if (canRouteCluster && shouldFailoverResponse(res, firstCt, expectJson)) {
+      const failedBase = (activeClusterWorkerBase || window.location.origin).replace(/\/+$/, '');
+      const pool = await discoverClusterFailoverPool(true, failedBase);
+      const candidates = pool.filter((u) => u !== failedBase);
+      for (const alt of candidates) {
         try {
           const retryRes = await executeFetch(`${alt}${url}`);
-          if (retryRes.ok || retryRes.status < 500) {
+          const retryCt = retryRes.headers.get('content-type') || '';
+          if (!shouldFailoverResponse(retryRes, retryCt, expectJson)) {
             activeClusterWorkerBase = alt;
+            persistClusterToStorage();
             res = retryRes;
             firstErr = null;
+            break;
           }
         } catch {
-          // keep original response/error
+          // try next worker in pool
         }
       }
     }
@@ -225,23 +346,29 @@ export async function vkApiFetch<T>(url: string, opts?: RequestInit): Promise<T>
     const hintedNext = res.headers.get('X-VKSHOP-Active-Worker');
     if (canRouteCluster && hintedNext && hintedNext.startsWith('https://')) {
       activeClusterWorkerBase = hintedNext.replace(/\/+$/, '');
+      persistClusterToStorage();
     }
 
-    const rawText = await res.text();
-    if (!rawText) {
-      throw new Error(`Empty response from ${url} (HTTP ${res.status})`);
-    }
-    let json: { ok: boolean; data: T; error?: { message: string } };
-    try {
-      json = JSON.parse(rawText) as { ok: boolean; data: T; error?: { message: string } };
-    } catch {
-      throw new Error(`Invalid JSON response from ${url} (HTTP ${res.status})`);
-    }
-    if (!res.ok || !json.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
-    return json.data;
+    return res;
   } finally {
     endLoading();
   }
+}
+
+export async function vkApiFetch<T>(url: string, opts?: RequestInit): Promise<T> {
+  const res = await vkRawFetch(url, opts, true);
+  const rawText = await res.text();
+  if (!rawText) {
+    throw new Error(`Empty response from ${url} (HTTP ${res.status})`);
+  }
+  let json: { ok: boolean; data: T; error?: { message: string } };
+  try {
+    json = JSON.parse(rawText) as { ok: boolean; data: T; error?: { message: string } };
+  } catch {
+    throw new Error(`Invalid JSON response from ${url} (HTTP ${res.status})`);
+  }
+  if (!res.ok || !json.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
+  return json.data;
 }
 
 export function getLogoUrl(): string {
