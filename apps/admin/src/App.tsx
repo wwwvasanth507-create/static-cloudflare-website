@@ -99,9 +99,9 @@ export function App() {
     }
   };
 
-  const loadDashboardData = async () => {
+  const loadDashboardData = async (_silent = true) => {
     if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role)) return;
-    setDashboardBusy(true);
+    setDashboardBusy(false);
     try {
       const [ov, cat, prd, inv, ord, vks, wa, notif, payCfg] = await Promise.all([
         api<Record<string, unknown>>('/api/v1/analytics/overview').catch(() => null),
@@ -166,9 +166,11 @@ export function App() {
     if (user) void loadDashboardData();
   }, [user, whatsappFilter]);
 
-  // Live Admin WebSocket listener for new orders, WhatsApp activities, returns & store events
   useEffect(() => {
     if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role)) return;
+    const poll = setInterval(() => {
+      if (!document.hidden) void loadDashboardData(true);
+    }, 15000);
     const token = getSessionToken();
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws/realtime${token ? `?token=${encodeURIComponent(token)}` : ''}`;
@@ -180,8 +182,8 @@ export function App() {
         if (!alive) return;
         try {
           const msg = JSON.parse(String(ev.data)) as { event?: string };
-          if (msg.event && ['WHATSAPP_ACTIVITY', 'WHATSAPP_CLAIMED', 'WHATSAPP_UPDATED', 'NEW_ORDER', 'RETURN_REQUESTED', 'STORE_DELETED', 'SELLER_APPLIED', 'PLATFORM_FEATURES_UPDATED'].includes(msg.event)) {
-            void loadDashboardData();
+          if (msg.event && ['WHATSAPP_ACTIVITY', 'WHATSAPP_CLAIMED', 'WHATSAPP_UPDATED', 'NEW_ORDER', 'RETURN_REQUESTED', 'STORE_DELETED', 'SELLER_APPLIED', 'PLATFORM_FEATURES_UPDATED', 'COMPLAINT_RAISED', 'COMPLAINT_UPDATED'].includes(msg.event)) {
+            void loadDashboardData(true);
           }
         } catch {
           // ignore
@@ -192,11 +194,12 @@ export function App() {
     }
     return () => {
       alive = false;
+      clearInterval(poll);
       ws?.close();
     };
   }, [user]);
 
-  if (loading) return <LoadingPanel label="Loading VKSHOP Super Admin Console..." />;
+  if (loading) return <div style={{ minHeight: '100vh', background: 'var(--bg-primary)' }} />;
 
   // Unified Role-Based Login Page when unauthenticated or unauthorized
   if (!user || !['super_admin', 'admin', 'sub_admin'].includes(user.role)) {
@@ -335,11 +338,6 @@ export function App() {
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18, flexWrap: 'wrap', gap: 10 }}>
           <h1 style={{ margin: 0, fontSize: 20, textTransform: 'capitalize' }}>VKSHOP • {tab.replace('_', ' ')}</h1>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            {dashboardBusy && (
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 700, color: 'var(--primary)' }}>
-                <span className="vk-spinner vk-spinner-sm" /> Loading...
-              </span>
-            )}
             <button
               type="button"
               onClick={toggleTheme}
@@ -358,12 +356,6 @@ export function App() {
           </div>
         </div>
 
-        {actionBusy && (
-          <div style={{ ...cardStyle, background: 'var(--primary-light)', color: 'var(--primary)', display: 'flex', alignItems: 'center', gap: 10, fontWeight: 700 }}>
-            <span className="vk-spinner vk-spinner-sm" />
-            <span>{actionBusy}</span>
-          </div>
-        )}
         {notice && <div style={{ ...cardStyle, background: '#dcfce7', borderColor: '#86efac', color: '#065f46', fontWeight: 600 }}>{notice}</div>}
         {error && <ErrorPanel message={error} />}
 

@@ -185,11 +185,6 @@ export function VkshopAdminTabs({
             </div>
           </div>
         )}
-        {busyAction && (
-          <div style={{ ...panelStyle, background: 'var(--primary-light)', color: 'var(--primary)', display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
-            <span className="vk-spinner vk-spinner-sm" /> Loading &amp; updating...
-          </div>
-        )}
         <div style={panelStyle}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
             <h3 style={{ margin: 0 }}>Pending Seller KYC Approvals ({pending.length})</h3>

@@ -349,8 +349,8 @@ export function App() {
     }
   };
 
-  const loadCustomerDashboard = async () => {
-    setCustLoading(true);
+  const loadCustomerDashboard = async (silent = true) => {
+    if (!silent && !custDash) setCustLoading(true);
     try {
       const [cd, wl] = await Promise.all([
         apiFetch<NonNullable<typeof custDash> & { orders: Array<Record<string, unknown>> }>('/api/v1/customers/dashboard'),
@@ -642,7 +642,17 @@ export function App() {
     setError(null);
     setPincodeResult(null);
     setSuggestions([]);
-    setProductLoading(true);
+    const cachedProd =
+      products.find((p) => p.slug === slugOrId || p.id === slugOrId) ||
+      storeProducts.find((p) => p.slug === slugOrId || p.id === slugOrId) ||
+      null;
+    if (cachedProd) {
+      setSelectedProduct(cachedProd);
+      setSelectedVariantId(cachedProd.variants?.[0]?.id ?? null);
+    } else {
+      setSelectedProduct(null);
+    }
+    setProductLoading(!cachedProd);
     setPage('product');
     window.scrollTo({ top: 0, behavior: 'smooth' });
     try {
@@ -1386,10 +1396,10 @@ export function App() {
         )}
 
         {/* PRODUCT DETAIL (matches product_detail.html + pincode check + Q&A + Reviews) */}
-        {!loading && page === 'product' && productLoading && (
-          <LoadingPanel label="Loading product details..." />
+        {!loading && page === 'product' && !selectedProduct && productLoading && (
+          <LoadingPanel />
         )}
-        {!loading && !productLoading && page === 'product' && selectedProduct && (
+        {!loading && page === 'product' && selectedProduct && (
           <div style={{ display: 'grid', gap: '1.75rem' }}>
             <div className="vk-panel vk-grid-auto-lg">
               <div style={{ background: '#fff', borderRadius: 14, padding: 24, display: 'grid', placeItems: 'center', border: '1px solid var(--border-color)' }}>
@@ -1862,7 +1872,7 @@ export function App() {
                       <small style={{ color: 'var(--text-muted)' }}>Server recalculates GST, coupons, wallet &amp; points authoritatively.</small>
                     </div>
                     <button type="submit" className="vk-btn-primary" style={{ width: '100%' }} disabled={enabledMethods.length === 0 || checkoutBusy}>
-                      {checkoutBusy ? '⏳ Loading & Placing Order...' : 'Place Order Now'}
+                      {checkoutBusy ? 'Placing Order...' : 'Place Order Now'}
                     </button>
                   </>
                 );
@@ -1927,7 +1937,6 @@ export function App() {
             </aside>
 
             <div>
-              {custLoading && <div style={{ marginBottom: 12 }}><LoadingPanel label="Loading your account data..." /></div>}
               {custTab === 'orders' && (
                 <div className="vk-panel">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
@@ -2055,15 +2064,15 @@ export function App() {
                   );
                   })}
 
-                  {(orderDetailLoading || selectedOrderDetail) && (
+                  {selectedOrderDetail && (
                     <div style={{ marginTop: 18, padding: 16, borderRadius: 12, background: 'var(--bg-tertiary)', border: '1px solid var(--primary)' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
                         <h4 style={{ margin: 0 }}>
-                          {orderDetailLoading ? 'Loading Live Order Tracking...' : `Live Order #${String(selectedOrderDetail?.order.order_number)} — Invoice & Status`}
+                          {`Live Order #${String(selectedOrderDetail.order.order_number)} — Invoice & Status`}
                         </h4>
                         <button type="button" className="vk-btn-secondary" onClick={() => setSelectedOrderDetail(null)}>Close ✕</button>
                       </div>
-                      {selectedOrderDetail && !orderDetailLoading && (
+                      {selectedOrderDetail && (
                         <>
                           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 13, marginBottom: 10 }}>
                             <span>Order: <strong>{String(selectedOrderDetail.order.order_status)}</strong></span>
@@ -2522,8 +2531,8 @@ export function App() {
               )}
             </div>
 
-            {orderDetailLoading ? (
-              <LoadingPanel label="Loading complete order details..." />
+            {!selectedOrderDetail && orderDetailLoading ? (
+              <LoadingPanel />
             ) : !selectedOrderDetail ? (
               <div className="vk-panel"><p>Order details unavailable.</p></div>
             ) : (() => {
@@ -2808,8 +2817,8 @@ export function App() {
         {/* SELLER STORE SHOWCASE PAGE */}
         {!loading && page === 'store' && (
           <div>
-            {storeLoading ? (
-              <LoadingPanel label="Opening Seller Store..." />
+            {!selectedStore && storeLoading ? (
+              <LoadingPanel />
             ) : selectedStore ? (() => {
               const displayedStoreProducts = storeProducts
                 .filter((p) => {

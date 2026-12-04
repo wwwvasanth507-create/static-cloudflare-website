@@ -89,8 +89,8 @@ export function App() {
     }
   };
 
-  const loadQueue = async (silent = false) => {
-    if (!silent) setQueueLoading(true);
+  const loadQueue = async () => {
+    setQueueLoading(false);
     try {
       const qs = new URLSearchParams({ status: statusFilter, q: searchQ });
       const data = await api<{
@@ -108,7 +108,7 @@ export function App() {
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unable to load verification queue');
     } finally {
-      if (!silent) setQueueLoading(false);
+      setQueueLoading(false);
     }
   };
 
@@ -119,7 +119,7 @@ export function App() {
   useEffect(() => {
     if (!user || !['payment_verifier', 'verifier', 'super_admin', 'admin'].includes(user.role)) return;
     void loadQueue();
-    const timer = setInterval(() => void loadQueue(true), 8000);
+    const timer = setInterval(() => void loadQueue(), 8000);
 
     let ws: WebSocket | null = null;
     if (token) {
@@ -127,7 +127,7 @@ export function App() {
       ws = new WebSocket(`${proto}//${location.host}/ws/realtime?token=${encodeURIComponent(token)}`);
       ws.onopen = () => setWsLive(true);
       ws.onclose = () => setWsLive(false);
-      ws.onmessage = () => void loadQueue(true);
+      ws.onmessage = () => void loadQueue();
     }
 
     return () => {
@@ -136,7 +136,7 @@ export function App() {
     };
   }, [user, statusFilter, searchQ, token]);
 
-  if (loading) return <LoadingPanel label="Loading VKSHOP Payment Verifier Workbench..." />;
+  if (loading) return <div style={{ minHeight: '100vh', background: '#020617' }} />;
 
   if (!user || !['payment_verifier', 'verifier', 'super_admin', 'admin'].includes(user.role)) {
     return (
@@ -243,7 +243,7 @@ export function App() {
                 {user.name} • <StatusBadge status={user.role} />
               </div>
               <small style={{ color: '#94a3b8' }}>
-                WebSocket: {wsLive ? '🟢 LIVE' : '🟡 Auto-Syncing'} •{' '}
+                {wsLive ? '🟢 LIVE • ' : ''}
                 {isSellerVerifier
                   ? 'Receives Admin-verified orders live for Accept / Decline'
                   : 'Receives ALL customer orders immediately'}
@@ -326,11 +326,6 @@ export function App() {
 
         <div className={`vk-verifier-split ${selected ? '' : 'single'}`}>
           <div style={{ background: '#0f172a', border: '1px solid #1e293b', borderRadius: 14, padding: 14 }}>
-            {queueLoading && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 0 12px', color: '#38bdf8', fontWeight: 700, fontSize: 13 }}>
-                <span className="vk-spinner vk-spinner-sm" /> Loading orders queue...
-              </div>
-            )}
             {items.length === 0 ? (
               <p style={{ color: '#94a3b8' }}>No orders match this filter.</p>
             ) : (
@@ -449,16 +444,16 @@ export function App() {
                         {isSellerVerifier ? (
                           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                             <button disabled={decisionBusy} onClick={() => void handleSellerVerifierDecision('ACCEPT')} style={{ flex: 1, minWidth: 130, padding: 10, background: 'linear-gradient(135deg,#059669,#10b981)', color: '#fff', fontWeight: 800, border: 'none', borderRadius: 8, cursor: 'pointer', opacity: decisionBusy ? 0.6 : 1 }}>
-                              {decisionBusy ? '⏳ Loading...' : '✔ Accept Order'}
+                              ✔ Accept Order
                             </button>
                             <button disabled={decisionBusy} onClick={() => void handleSellerVerifierDecision('DECLINE')} style={{ flex: 1, minWidth: 130, padding: 10, background: 'linear-gradient(135deg,#be123c,#ef4444)', color: '#fff', fontWeight: 800, border: 'none', borderRadius: 8, cursor: 'pointer', opacity: decisionBusy ? 0.6 : 1 }}>
-                              {decisionBusy ? '⏳ Loading...' : '✖ Decline Order'}
+                              ✖ Decline Order
                             </button>
                           </div>
                         ) : (
                           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                             <button disabled={decisionBusy} onClick={() => void handleAdminDecision('APPROVE')} style={{ flex: 1, minWidth: 140, padding: 10, background: 'linear-gradient(135deg,#059669,#10b981)', color: '#fff', fontWeight: 800, border: 'none', borderRadius: 8, cursor: 'pointer', opacity: decisionBusy ? 0.6 : 1 }}>
-                              {decisionBusy ? '⏳ Loading...' : 'Approve & Forward to Seller'}
+                              Approve &amp; Forward to Seller
                             </button>
                             <button disabled={decisionBusy} onClick={() => void handleAdminDecision('REJECT')} style={{ flex: 1, minWidth: 100, padding: 10, background: 'linear-gradient(135deg,#be123c,#ef4444)', color: '#fff', fontWeight: 800, border: 'none', borderRadius: 8, cursor: 'pointer', opacity: decisionBusy ? 0.6 : 1 }}>Reject</button>
                             <button disabled={decisionBusy} onClick={() => void handleAdminDecision('ESCALATE')} style={{ padding: 10, background: '#f59e0b', color: '#111', fontWeight: 700, border: 'none', borderRadius: 8, cursor: 'pointer', opacity: decisionBusy ? 0.6 : 1 }}>Escalate</button>

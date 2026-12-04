@@ -134,18 +134,8 @@ export function useGlobalLoading(): boolean {
   return count > 0;
 }
 
-export function GlobalLoadingIndicator({ forceShow = false, label = 'Loading...' }: { forceShow?: boolean; label?: string }) {
-  const isNetworkLoading = useGlobalLoading();
-  if (!isNetworkLoading && !forceShow) return null;
-  return (
-    <>
-      <div className="vk-global-loading-bar" aria-hidden="true" />
-      <div className="vk-global-loading-pill" role="status" aria-live="polite">
-        <span className="vk-spinner vk-spinner-sm" />
-        <span>{label}</span>
-      </div>
-    </>
-  );
+export function GlobalLoadingIndicator({ forceShow: _forceShow = false, label: _label = '' }: { forceShow?: boolean; label?: string }) {
+  return null;
 }
 
 export async function vkApiFetch<T>(url: string, opts?: RequestInit): Promise<T> {
@@ -316,29 +306,22 @@ export function StatusBadge({ status }: { status: string }) {
   );
 }
 
-export function LoadingPanel({ label = 'Loading...' }: { label?: string }) {
+export function LoadingPanel({ label: _label = '' }: { label?: string }) {
   return (
     <div
-      role="status"
-      aria-live="polite"
+      aria-hidden="true"
       style={{
-        padding: 28,
-        textAlign: 'center',
-        color: 'var(--text-secondary)',
+        padding: 20,
         background: 'var(--bg-secondary)',
         borderRadius: 14,
         border: '1px solid var(--border-color)',
-        boxShadow: 'var(--shadow-sm)',
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
+        display: 'grid',
         gap: 10,
-        fontWeight: 600,
       }}
     >
-      <span className="vk-spinner" />
-      <span>{label}</span>
+      <div style={{ height: 18, width: '42%', borderRadius: 8, background: 'var(--bg-tertiary)', opacity: 0.7 }} />
+      <div style={{ height: 14, width: '78%', borderRadius: 8, background: 'var(--bg-tertiary)', opacity: 0.55 }} />
+      <div style={{ height: 14, width: '64%', borderRadius: 8, background: 'var(--bg-tertiary)', opacity: 0.45 }} />
     </div>
   );
 }

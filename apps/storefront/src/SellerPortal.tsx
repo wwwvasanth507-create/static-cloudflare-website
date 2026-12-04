@@ -141,7 +141,7 @@ export function SellerPortal({
   const [shippingTracking, setShippingTracking] = useState<Record<string, string>>({});
 
   const loadDashboard = async (silent = false) => {
-    if (!silent) setLoading(true);
+    if (!silent && !data) setLoading(true);
     setError(null);
     try {
       const res = await api<NonNullable<typeof data>>(`/api/v1/seller/dashboard?weekOffset=${weekOffset}`);
@@ -414,7 +414,7 @@ export function SellerPortal({
     });
   };
 
-  if (loading && !data) return <LoadingPanel label="Loading VKShop Seller Portal..." />;
+  if (loading && !data) return <LoadingPanel />;
   if (error && !data) return <ErrorPanel message={error} />;
   if (!data) return null;
 
@@ -531,12 +531,6 @@ export function SellerPortal({
       </aside>
 
       <div>
-        {actionBusy && (
-          <div className="no-print" style={{ marginBottom: 12, padding: '10px 14px', borderRadius: 10, background: 'var(--primary-light)', color: 'var(--primary)', display: 'flex', alignItems: 'center', gap: 10, fontWeight: 700 }}>
-            <span className="vk-spinner vk-spinner-sm" />
-            <span>{actionBusy}</span>
-          </div>
-        )}
         {error && <div className="no-print" style={{ marginBottom: 12 }}><ErrorPanel message={error} /></div>}
         {notice && (
           <div className="no-print" style={{ padding: 12, borderRadius: 10, background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', marginBottom: 14, fontWeight: 600 }}>
@@ -967,8 +961,7 @@ export function SellerPortal({
               )}
             </div>
 
-            {orderDetailLoading && <LoadingPanel label="Loading order details..." />}
-            {!orderDetailLoading && selectedOrderDetail && (
+            {selectedOrderDetail && (
               <div className="vk-panel" style={{ border: '2px solid var(--primary)' }}>
                 {(() => {
                   const ord = selectedOrderDetail.order;
@@ -1331,9 +1324,7 @@ export function SellerPortal({
               </div>
             </div>
 
-            {cidLoading ? (
-              <LoadingPanel label="Loading CID sheets..." />
-            ) : cidOrders.length === 0 ? (
+            {cidOrders.length === 0 ? (
               <p style={{ color: 'var(--text-muted)' }}>No orders found for the selected custom date range.</p>
             ) : (
               <div className="vk-cid-grid">
