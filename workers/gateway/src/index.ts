@@ -168,7 +168,10 @@ async function checkRateLimit(key: string, maxRequests = 60, windowSec = 60): Pr
 
 export function createGatewayApp() {
   const app = new Hono<{ Bindings: VkshopEnv; Variables: GatewayVariables }>();
-  const ISOLATE_BUNDLE_NONCE = crypto.randomUUID();
+  let isolateBundleNonce: string | null = null;
+  const getIsolateBundleNonce = () => (isolateBundleNonce ??= crypto.randomUUID());
+  const isInternalBundleRequest = (hdr: string | undefined) =>
+    Boolean(hdr && isolateBundleNonce && hdr === isolateBundleNonce);
   const getEdgeCache = (): Cache | null =>
     typeof caches !== 'undefined' && 'default' in caches
       ? (caches as unknown as { default: Cache }).default
@@ -208,7 +211,7 @@ export function createGatewayApp() {
     }
 
     // Internal in-process bundle subcalls skip firewall, rate limits, and duplicate Worker counters
-    const isInternalBundleSubcall = c.req.header('X-VKSHOP-Internal-Bundle') === ISOLATE_BUNDLE_NONCE;
+    const isInternalBundleSubcall = isInternalBundleRequest(c.req.header('X-VKSHOP-Internal-Bundle'));
     if (isInternalBundleSubcall) {
       await next();
       return;
@@ -311,6 +314,19 @@ export function createGatewayApp() {
       c.req.path.startsWith('/api/v1/admin/infra/');
 
     const rawControl = unwrapD1(c.env.DB_CONTROL);
+    if (isInternalBundleRequest(c.req.header('X-VKSHOP-Internal-Bundle'))) {
+      c.env = {
+        ...c.env,
+        DB_CONTROL: wrapD1WithGuard(rawControl, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap: false }),
+        DB_CUSTOMERS: wrapD1WithGuard(c.env.DB_CUSTOMERS, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap: false }),
+        DB_CATALOG: wrapD1WithGuard(c.env.DB_CATALOG, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap: false }),
+        DB_ORDERS: wrapD1WithGuard(c.env.DB_ORDERS, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap: false }),
+        DB_INVENTORY: wrapD1WithGuard(c.env.DB_INVENTORY, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap: false }),
+        DB_ANALYTICS: wrapD1WithGuard(c.env.DB_ANALYTICS, { ...c.env, DB_CONTROL: rawControl }, { bypassWriteCap: false }),
+      };
+      await next();
+      return;
+    }
 
     try {
       await Promise.all([
@@ -764,7 +780,7 @@ export function createGatewayApp() {
     const cookieHdr = c.req.header('Cookie');
     if (authHdr) subHeaders.set('Authorization', authHdr);
     if (cookieHdr) subHeaders.set('Cookie', cookieHdr);
-    subHeaders.set('X-VKSHOP-Internal-Bundle', ISOLATE_BUNDLE_NONCE);
+    subHeaders.set('X-VKSHOP-Internal-Bundle', getIsolateBundleNonce());
 
     let execCtx: typeof c.executionCtx | undefined;
     try {
