@@ -74,7 +74,7 @@ export async function listDomainTableNames(db: D1Database): Promise<string[]> {
          AND name NOT LIKE 'sqlite_%'
          AND name NOT LIKE '_cf_%'
          AND name NOT LIKE '_d1_%'
-         AND name NOT IN ('migration_versions', 'd1_migrations')
+         AND name NOT IN ('migration_versions', 'd1_migrations', 'cluster_sync_log', 'service_health')
        ORDER BY name ASC`
     )
     .all<{ name: string }>();
@@ -579,32 +579,46 @@ export async function maybeSelfAnnounceAndHeartbeat(env: VkshopEnv, reqOrigin: s
   const cfAccId = (typeof env.CF_ACCOUNT_ID === 'string' && env.CF_ACCOUNT_ID.trim()) || 'primary-worker-account';
   const isHub = !hubUrl || hubUrl === publicUrl.replace(/\/+$/, '');
 
-  // Ensure primary local node exists in local DB_CONTROL
+  // Ensure primary local node exists in local DB_CONTROL (single-row read check to avoid 6-query cold-start writes)
   if (!SELF_ANNOUNCED.has(rawControl)) {
     SELF_ANNOUNCED.add(rawControl);
     if (publicUrl || env.R2_PRIMARY) {
-      await upsertClusterNode(env, {
-        accountName: cfAccId === 'primary-worker-account' ? 'Primary Cloudflare Account' : `Cloudflare (${cfAccId.slice(0, 8)})`,
-        cloudflareAccountId: cfAccId,
-        serviceName,
-        workerEndpoint: publicUrl || 'http://local-primary.internal',
-        nodeKey: `self:${cfAccId}:${serviceName}`,
-        clusterRole: isHub ? 'hub' : 'peer',
-        isPrimaryHub: isHub,
-        priority: isHub ? 1 : 20,
-        requestsToday: counters.workersRequestsToday,
-        observabilityEventsToday: counters.observabilityEventsToday ?? 0,
-        r2Bucket: {
-          bucketName: (typeof env.R2_BUCKET_NAME === 'string' && env.R2_BUCKET_NAME.trim()) || 'vkshop-media-primary',
-          maxCapacityBytes: STRICT_R2_BUCKET_CAP_BYTES,
-        },
-      }).catch(() => {});
+      const targetEndpoint = publicUrl || 'http://local-primary.internal';
+      const targetKey = `self:${cfAccId}:${serviceName}`;
+      const existingSelf = await env.DB_CONTROL.prepare(
+        'SELECT id, worker_endpoint, is_primary_hub FROM service_registry WHERE node_key = ? LIMIT 1'
+      )
+        .bind(targetKey)
+        .first<{ id: string; worker_endpoint: string; is_primary_hub: number }>()
+        .catch(() => null);
+      if (
+        !existingSelf ||
+        existingSelf.worker_endpoint !== targetEndpoint ||
+        Boolean(existingSelf.is_primary_hub) !== isHub
+      ) {
+        await upsertClusterNode(env, {
+          accountName: cfAccId === 'primary-worker-account' ? 'Primary Cloudflare Account' : `Cloudflare (${cfAccId.slice(0, 8)})`,
+          cloudflareAccountId: cfAccId,
+          serviceName,
+          workerEndpoint: targetEndpoint,
+          nodeKey: targetKey,
+          clusterRole: isHub ? 'hub' : 'peer',
+          isPrimaryHub: isHub,
+          priority: isHub ? 1 : 20,
+          requestsToday: counters.workersRequestsToday,
+          observabilityEventsToday: counters.observabilityEventsToday ?? 0,
+          r2Bucket: {
+            bucketName: (typeof env.R2_BUCKET_NAME === 'string' && env.R2_BUCKET_NAME.trim()) || 'vkshop-media-primary',
+            maxCapacityBytes: STRICT_R2_BUCKET_CAP_BYTES,
+          },
+        }).catch(() => {});
+      }
     }
   }
 
   // Periodically update local request counter & announce/heartbeat to Hub if separate worker
   const lastReported = LAST_HEARTBEAT_REQ_COUNT.get(rawControl) ?? 0;
-  if (counters.workersRequestsToday - lastReported >= 50) {
+  if (counters.workersRequestsToday - lastReported >= 200) {
     LAST_HEARTBEAT_REQ_COUNT.set(rawControl, counters.workersRequestsToday);
     await env.DB_CONTROL.prepare(
       `UPDATE service_registry
@@ -665,7 +679,7 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
       return c.json(okEnvelope(cached.payload, c.get('requestId')));
     }
     const info = await getActiveClusterRouteInfo(c.env);
-    ROUTE_CACHE.set(rawControl, { expiresAt: Date.now() + 5000, payload: info });
+    ROUTE_CACHE.set(rawControl, { expiresAt: Date.now() + 30_000, payload: info });
     return c.json(okEnvelope(info, c.get('requestId')));
   });
 
@@ -725,15 +739,16 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
     return c.json(okEnvelope({ updated: true, nodeId: target.id }, c.get('requestId')));
   });
 
-  // Export Verifiable Domain D1 Snapshot for Cross-Worker Sharing
+  // Export Verifiable Domain D1 Snapshot for Cross-Worker Sharing (supports ?since= ISO delta)
   app.get('/cluster/snapshot/:domain', async (c) => {
     await authorizePeerOrSuperAdmin(c, '');
     const domain = c.req.param('domain') as ShardDomain;
     const db = getLocalDomainDb(c.env, domain);
     if (!db) throw new AppError(`Invalid domain: ${domain}`, 400, 'INVALID_DOMAIN');
 
+    const sinceIso = c.req.query('since');
     const tables = await listDomainTableNames(db);
-    const snapshot = await exportShardSnapshot(db, domain, tables);
+    const snapshot = await exportShardSnapshot(db, domain, tables, sinceIso ? { sinceIso } : undefined);
     return c.json(okEnvelope({ domain, snapshot }, c.get('requestId')));
   });
 
@@ -772,17 +787,26 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
         }
       }
     }
-    if (body.domain === 'catalog' || body.domain === 'control') {
+    const ctrlCatalogTables = ['banners', 'store_profiles', 'system_settings', 'payment_provider_configs'];
+    const hasCtrlCatalogChanges =
+      body.domain === 'control' &&
+      ctrlCatalogTables.some((tbl) => (body.snapshot.tables[tbl]?.length ?? 0) > 0);
+    if (res.restoredRows > 0 && (body.domain === 'catalog' || hasCtrlCatalogChanges)) {
       await syncCatalogToR2Snapshot(c.env).catch(() => {});
     }
-    await publishClusterSyncEvents(c.env, body.domain);
-    await c.env.DB_CONTROL.prepare(
-      `INSERT INTO cluster_sync_log (id, node_id, domain_name, direction, rows_synced, checksum_sha256, status)
-       VALUES (?, 'local', ?, 'pull', ?, ?, 'SUCCESS')`
-    )
-      .bind(`syn_${crypto.randomUUID()}`, body.domain, res.restoredRows, body.snapshot.checksumSha256)
-      .run()
-      .catch(() => {});
+    if (res.restoredRows > 0) {
+      await publishClusterSyncEvents(c.env, body.domain);
+      await c.env.DB_CONTROL.batch([
+        c.env.DB_CONTROL.prepare(
+          `INSERT INTO cluster_sync_log (id, node_id, domain_name, direction, rows_synced, checksum_sha256, status)
+           VALUES (?, 'local', ?, 'pull', ?, ?, 'SUCCESS')`
+        ).bind(`syn_${crypto.randomUUID()}`, body.domain, res.restoredRows, body.snapshot.checksumSha256),
+        c.env.DB_CONTROL.prepare(
+          `DELETE FROM cluster_sync_log
+           WHERE id NOT IN (SELECT id FROM cluster_sync_log ORDER BY synced_at DESC LIMIT 30)`
+        ),
+      ]).catch(() => {});
+    }
     return c.json(okEnvelope({ domain: body.domain, ...res }, c.get('requestId')));
   });
 
@@ -964,7 +988,7 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
  */
 export async function runBidirectionalClusterSync(
   env: VkshopEnv,
-  options?: { domains?: ShardDomain[]; fetcher?: typeof fetch }
+  options?: { domains?: ShardDomain[]; fetcher?: typeof fetch; sinceIso?: string }
 ): Promise<{
   peersSynced: number;
   domainsSynced: number;
@@ -998,6 +1022,9 @@ export async function runBidirectionalClusterSync(
     return { peersSynced: 0, domainsSynced: domains.length, r2ObjectsMirrored: 0, pullReport, syncReport };
   }
 
+  const sinceIso = options?.sinceIso?.trim();
+  const snapQuery = sinceIso ? `?since=${encodeURIComponent(sinceIso)}` : '';
+
   // Phase 1: Pull newer rows FROM Peers -> Local (Hub)
   for (const peer of externalPeers) {
     const endpoint = peer.worker_endpoint.replace(/\/+$/, '');
@@ -1008,13 +1035,18 @@ export async function runBidirectionalClusterSync(
       try {
         const snapPath = `/api/v1/cluster/snapshot/${domain}`;
         const hdrs = await signInternalHeaders({ secret, method: 'GET', path: snapPath });
-        const snapRes = await fetcher(`${endpoint}${snapPath}`, { headers: hdrs });
+        const snapRes = await fetcher(`${endpoint}${snapPath}${snapQuery}`, { headers: hdrs });
         if (!snapRes.ok) {
           pullReport.push({ peerId: peer.id, serviceName: peer.service_name, domain, status: 'FAILED' });
           continue;
         }
         const snapJson = (await snapRes.json()) as { data?: { snapshot?: BackupSnapshot } };
         if (!snapJson.data?.snapshot) continue;
+        const hasAnyRows = Object.values(snapJson.data.snapshot.tables).some((r) => r.length > 0);
+        if (!hasAnyRows) {
+          pullReport.push({ peerId: peer.id, serviceName: peer.service_name, domain, status: 'SUCCESS', rowsSynced: 0 });
+          continue;
+        }
         const merged = await verifyAndRestoreSnapshot({
           targetDb: db,
           migrations: migs,
@@ -1040,7 +1072,14 @@ export async function runBidirectionalClusterSync(
     const db = getLocalDomainDb(env, domain);
     if (!db) continue;
     const tables = await listDomainTableNames(db);
-    const snapshot = await exportShardSnapshot(db, domain, tables);
+    const snapshot = await exportShardSnapshot(db, domain, tables, sinceIso ? { sinceIso } : undefined);
+    const hasPushRows = Object.values(snapshot.tables).some((r) => r.length > 0);
+    if (!hasPushRows) {
+      for (const peer of externalPeers) {
+        syncReport.push({ peerId: peer.id, serviceName: peer.service_name, domain, status: 'SUCCESS', rowsSynced: 0 });
+      }
+      continue;
+    }
     const payloadStr = JSON.stringify({ domain, snapshot });
 
     for (const peer of externalPeers) {
@@ -1348,7 +1387,10 @@ export async function syncMissingR2ObjectsBetweenNodes(env: VkshopEnv, fetcher: 
 }
 
 function detectMutationDomains(reqPath: string): ShardDomain[] {
-  if (reqPath.startsWith('/api/v1/orders') || reqPath.startsWith('/api/v1/cart') || reqPath.startsWith('/api/v1/payments') || reqPath.startsWith('/api/v1/returns')) {
+  if (reqPath.startsWith('/api/v1/cart')) {
+    return ['orders'];
+  }
+  if (reqPath.startsWith('/api/v1/orders') || reqPath.startsWith('/api/v1/payments') || reqPath.startsWith('/api/v1/returns')) {
     return ['orders', 'inventory', 'customers', 'control'];
   }
   if (reqPath.startsWith('/api/v1/verifier')) {
@@ -1360,11 +1402,18 @@ function detectMutationDomains(reqPath: string): ShardDomain[] {
   if (reqPath.startsWith('/api/v1/seller') || reqPath.startsWith('/api/v1/sellers') || reqPath.startsWith('/api/v1/stores')) {
     return ['control', 'catalog', 'inventory', 'orders'];
   }
-  if (reqPath.startsWith('/api/v1/products') || reqPath.startsWith('/api/v1/categories') || reqPath.startsWith('/api/v1/ai')) {
+  if (reqPath.startsWith('/api/v1/products') || reqPath.startsWith('/api/v1/categories')) {
     return ['catalog', 'inventory'];
   }
-  if (reqPath.startsWith('/api/v1/storage')) {
+  if (reqPath.startsWith('/api/v1/storage/reserve') || reqPath.startsWith('/api/v1/storage/upload') || reqPath.startsWith('/api/v1/storage/commit')) {
     return ['control'];
+  }
+  if (
+    reqPath.startsWith('/api/v1/admin/infra/workers/health-all') ||
+    reqPath.startsWith('/api/v1/admin/infra/cluster/sync-all') ||
+    reqPath.startsWith('/api/v1/admin/backups')
+  ) {
+    return [];
   }
   if (reqPath.startsWith('/api/v1/admin')) {
     return ['control', 'catalog', 'customers', 'orders', 'inventory'];
@@ -1458,7 +1507,10 @@ export async function replicateDomainMutationsInBackground(
         const db = getLocalDomainDb(env, domain);
         if (!db) break;
         const tables = await listDomainTableNames(db);
-        const snapshot = await exportShardSnapshot(db, domain, tables);
+        const sinceIso = new Date(Date.now() - 5 * 60_000).toISOString();
+        const snapshot = await exportShardSnapshot(db, domain, tables, { sinceIso });
+        const hasAnyRows = Object.values(snapshot.tables).some((rows) => rows.length > 0);
+        if (!hasAnyRows) continue;
         const bodyText = JSON.stringify({ domain, snapshot });
         await Promise.all(
           externalPeers.map(async (peer) => {

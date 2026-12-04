@@ -348,5 +348,39 @@ describe('Multi-Worker Multi-Account Cluster — Auto-Announce, Free-Limit Failo
     const deletedBrand = await h2.env.DB_CATALOG.prepare("SELECT id FROM brands WHERE name = 'MultiCloud Audio'").first();
     expect(deletedBrand).toBeNull();
     expect((h2.env.R2_PRIMARY as unknown as MemoryR2Bucket).store.has(uploaded.objectKey)).toBe(false);
+
+    // 9. Incremental delta export (?since=) & zero-write no-op replication guard
+    const syncLogsBefore = await h1.env.DB_CONTROL.prepare('SELECT COUNT(*) AS cnt FROM cluster_sync_log').first<{ cnt: number }>();
+    const snapAgain = await h1.request('/api/v1/cluster/snapshot/customers', {
+      headers: await signInternalHeaders({ secret: clusterSecret, method: 'GET', path: '/api/v1/cluster/snapshot/customers' }),
+    });
+    const { data: againData } = (await snapAgain.json()) as { data: { snapshot: unknown } };
+    const noopBody = JSON.stringify({ domain: 'customers', snapshot: againData.snapshot });
+    const noopRes = await h1.request('/api/v1/cluster/replicate', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(await signInternalHeaders({ secret: clusterSecret, method: 'POST', path: '/api/v1/cluster/replicate', bodyText: noopBody })),
+      },
+      body: noopBody,
+    });
+    expect(noopRes.status).toBe(200);
+    const noopJson = (await noopRes.json()) as { data: { restoredRows: number } };
+    expect(noopJson.data.restoredRows).toBe(0);
+
+    const syncLogsAfter = await h1.env.DB_CONTROL.prepare('SELECT COUNT(*) AS cnt FROM cluster_sync_log').first<{ cnt: number }>();
+    expect(syncLogsAfter?.cnt).toBe(syncLogsBefore?.cnt);
+
+    // Delta ?since= on h2 only exports rows touched at/after futureIso (skipping untouched historical rows)
+    const deltaHdr = await signInternalHeaders({ secret: h2Secret, method: 'GET', path: '/api/v1/cluster/snapshot/customers' });
+    const deltaRes = await h2.request(`/api/v1/cluster/snapshot/customers?since=${encodeURIComponent(futureIso)}`, {
+      headers: deltaHdr,
+    });
+    expect(deltaRes.status).toBe(200);
+    const deltaJson = (await deltaRes.json()) as {
+      data: { snapshot: { tables: { customers: Array<{ full_name: string }> } } };
+    };
+    expect(deltaJson.data.snapshot.tables.customers.length).toBe(1);
+    expect(deltaJson.data.snapshot.tables.customers[0].full_name).toBe('Newer Peer Name');
   });
 });

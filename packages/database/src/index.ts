@@ -180,15 +180,40 @@ export async function enqueueOutboxEvent(
 export async function exportShardSnapshot(
   db: D1Database,
   shardDomain: string,
-  tableNames: string[]
+  tableNames: string[],
+  options?: { sinceIso?: string }
 ): Promise<BackupSnapshot> {
   const tables: Record<string, Record<string, unknown>[]> = {};
+  const sinceIso = options?.sinceIso?.trim();
   for (const table of tableNames) {
     if (!/^[a-z_][a-z0-9_]*$/i.test(table)) {
       throw new Error(`Invalid table name "${table}"`);
     }
-    const res = await db.prepare(`SELECT * FROM ${table}`).all<Record<string, unknown>>();
-    tables[table] = res.results ?? [];
+    if (!sinceIso) {
+      const res = await db.prepare(`SELECT * FROM ${table}`).all<Record<string, unknown>>();
+      tables[table] = res.results ?? [];
+      continue;
+    }
+
+    const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>().catch(() => ({ results: [] }));
+    const colSet = new Set((info.results ?? []).map((r) => r.name));
+    const tsPredicates: string[] = [];
+    const tsBindings: string[] = [];
+    for (const tsCol of ['updated_at', 'created_at', 'revoked_at', 'last_checked_at']) {
+      if (colSet.has(tsCol)) {
+        tsPredicates.push(`${tsCol} >= ?`);
+        tsBindings.push(sinceIso);
+      }
+    }
+    if (tsPredicates.length > 0) {
+      const res = await db
+        .prepare(`SELECT * FROM ${table} WHERE ${tsPredicates.join(' OR ')}`)
+        .bind(...tsBindings)
+        .all<Record<string, unknown>>();
+      tables[table] = res.results ?? [];
+    } else {
+      tables[table] = [];
+    }
   }
   const canonical = JSON.stringify({ shardDomain, tables });
   const checksumSha256 = await sha256Hex(canonical);
@@ -270,10 +295,14 @@ export async function verifyAndRestoreSnapshot(params: {
           : null;
       const nonKeyCols = conflictCol ? cols.filter((c) => c !== conflictCol) : [];
       const ignoreSql = `INSERT OR IGNORE INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`;
-      const whereClause =
-        params.mergeNewerOnly && cols.includes('updated_at')
-          ? ` WHERE excluded.updated_at >= ${table}.updated_at OR ${table}.updated_at IS NULL`
-          : '';
+      const whereClause = (() => {
+        if (!params.mergeNewerOnly || nonKeyCols.length === 0) return '';
+        const diffExpr = nonKeyCols.map((c) => `${table}.${c} IS NOT excluded.${c}`).join(' OR ');
+        if (cols.includes('updated_at')) {
+          return ` WHERE (${table}.updated_at IS NULL OR excluded.updated_at > ${table}.updated_at OR (excluded.updated_at = ${table}.updated_at AND (${diffExpr})))`;
+        }
+        return ` WHERE (${diffExpr})`;
+      })();
       const sql =
         conflictCol && nonKeyCols.length > 0
           ? `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders}) ON CONFLICT(${conflictCol}) DO UPDATE SET ${nonKeyCols
@@ -289,20 +318,38 @@ export async function verifyAndRestoreSnapshot(params: {
     for (let i = 0; i < pending.length; i += 25) {
       const chunk = pending.slice(i, i + 25);
       try {
-        await params.targetDb.batch(chunk.map((item) => params.targetDb.prepare(item.sql).bind(...item.values)));
-        restoredRows += chunk.length;
+        const batchResults = await params.targetDb.batch(
+          chunk.map((item) => params.targetDb.prepare(item.sql).bind(...item.values))
+        );
+        if (params.mergeNewerOnly) {
+          for (const br of batchResults) {
+            restoredRows += Number((br as { meta?: { changes?: number } }).meta?.changes ?? 0);
+          }
+        } else {
+          restoredRows += chunk.length;
+        }
       } catch {
         // Fallback batch with INSERT OR IGNORE first to stay within Cloudflare Free subrequest limits
         try {
-          await params.targetDb.batch(chunk.map((item) => params.targetDb.prepare(item.ignoreSql).bind(...item.values)));
-          restoredRows += chunk.length;
+          const ignResults = await params.targetDb.batch(
+            chunk.map((item) => params.targetDb.prepare(item.ignoreSql).bind(...item.values))
+          );
+          if (params.mergeNewerOnly) {
+            for (const ir of ignResults) {
+              restoredRows += Number((ir as { meta?: { changes?: number } }).meta?.changes ?? 0);
+            }
+          } else {
+            restoredRows += chunk.length;
+          }
           continue;
         } catch {
           // If even INSERT OR IGNORE fails on an FK ordering mismatch in this chunk, defer/handle rows individually
           for (const item of chunk) {
             try {
-              await params.targetDb.prepare(item.sql).bind(...item.values).run();
-              restoredRows += 1;
+              const singleRes = await params.targetDb.prepare(item.sql).bind(...item.values).run();
+              restoredRows += params.mergeNewerOnly
+                ? Number((singleRes as { meta?: { changes?: number } }).meta?.changes ?? 0)
+                : 1;
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               if (/FOREIGN KEY constraint failed/i.test(msg)) {

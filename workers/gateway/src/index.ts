@@ -933,11 +933,16 @@ export default {
     ctx.waitUntil(
       (async () => {
         await ensureShardsInitialized(env);
-        const pubUrl = typeof env.NODE_PUBLIC_URL === 'string' ? env.NODE_PUBLIC_URL : '';
+        const pubUrl = typeof env.NODE_PUBLIC_URL === 'string' ? env.NODE_PUBLIC_URL.trim().replace(/\/+$/, '') : '';
+        const hubUrl = typeof env.CLUSTER_HUB_URL === 'string' ? env.CLUSTER_HUB_URL.trim().replace(/\/+$/, '') : '';
+        const isPeer = Boolean(hubUrl && pubUrl && hubUrl !== pubUrl);
         await maybeSelfAnnounceAndHeartbeat(env, pubUrl);
-        await runBidirectionalClusterSync(env).catch(() => {});
-        if (!controller?.cron || controller.cron === '0 3 * * 1') {
-          await dispatchWeeklySellerSalesWhatsApp(env);
+        if (!isPeer) {
+          const sixHoursAgoIso = new Date(Date.now() - 6 * 3600_000).toISOString();
+          await runBidirectionalClusterSync(env, { sinceIso: sixHoursAgoIso }).catch(() => {});
+          if (!controller?.cron || controller.cron === '0 3 * * 1') {
+            await dispatchWeeklySellerSalesWhatsApp(env);
+          }
         }
       })()
     );
