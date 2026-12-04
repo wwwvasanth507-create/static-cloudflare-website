@@ -11,7 +11,17 @@
     "binding": "ASSETS",
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/ws/*"]
+    "run_worker_first": [
+      "/api/*",
+      "/ws/*",
+      "/robots.txt",
+      "/.well-known/security.txt",
+      "/.env*",
+      "/.git*",
+      "/wp-*",
+      "/xmlrpc.php",
+      "/phpmyadmin*"
+    ]
   },
   "durable_objects": {
     "bindings": [

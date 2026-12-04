@@ -1,6 +1,34 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { STRICT_R2_BUCKET_CAP_MB } from '@vkshop/shared';
 import { StatusBadge } from '@vkshop/ui';
+
+export interface EdgeFirewallPolicyView {
+  enabled: boolean;
+  blockExploitPaths: boolean;
+  blockScannerAgents: boolean;
+  blockEmptyUserAgent: boolean;
+  blockInvalidMethods: boolean;
+  perIpRpmLimit: number;
+  authRpmLimit: number;
+  maxJsonBodyBytes: number;
+  autoBanStrikes: number;
+  autoBanMinutes: number;
+  blockedIps: string[];
+  blockedCountries: string[];
+  blockedPaths: string[];
+  blockedUaPatterns: string[];
+  allowlistIps: string[];
+  updatedAt?: string;
+}
+
+export interface FirewallNodeStat {
+  serviceName: string;
+  role: string;
+  blockedToday: number;
+  byReason: Record<string, number>;
+  activeBans: Array<{ ip: string; reason: string; path: string; expiresAt: string }>;
+  recentEvents: Array<{ timestamp: string; ip: string; country: string; method: string; path: string; userAgent: string; reason: string; status: number }>;
+}
 
 export interface InfraOverview {
   accounts: Array<Record<string, unknown>>;
@@ -14,6 +42,8 @@ export interface InfraOverview {
     loadBalanceStrategy?: 'least_used' | 'priority';
     autoReplicateOnWrite?: boolean;
   };
+  edgeFirewallPolicy?: EdgeFirewallPolicyView;
+  localFirewallStats?: FirewallNodeStat;
   recentSyncLogs?: Array<Record<string, unknown>>;
   pooledTotals: {
     totalAccounts: number;
@@ -56,10 +86,29 @@ export function MultiCloudInfraTab({
   setNotice: (msg: string) => void;
 }) {
   const [capMbEdit, setCapMbEdit] = useState<Record<string, string>>({});
+  const [fwNodeStats, setFwNodeStats] = useState<FirewallNodeStat[]>([]);
+  const [fwTotalClusterBlocked, setFwTotalClusterBlocked] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!infra) return;
+    let active = true;
+    void api<{ nodeStats: FirewallNodeStat[]; totalBlockedTodayCluster: number }>('/api/v1/admin/infra/firewall')
+      .then((res) => {
+        if (!active) return;
+        setFwNodeStats(res.nodeStats ?? []);
+        setFwTotalClusterBlocked(res.totalBlockedTodayCluster ?? 0);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [infra, api]);
 
   if (!infra) return null;
 
-  const { accounts, buckets, d1Shards, workers, pooledTotals, clusterConfig, recentSyncLogs } = infra;
+  const { accounts, buckets, d1Shards, workers, pooledTotals, clusterConfig, recentSyncLogs, edgeFirewallPolicy, localFirewallStats } = infra;
+  const displayedNodeStats = fwNodeStats.length > 0 ? fwNodeStats : localFirewallStats ? [localFirewallStats] : [];
+  const totalBlockedToday = fwTotalClusterBlocked ?? localFirewallStats?.blockedToday ?? 0;
 
   return (
     <div>
@@ -573,6 +622,125 @@ export function MultiCloudInfraTab({
             ))}
           </div>
         )}
+      </div>
+
+      {/* 5. Multi-Account Edge Firewall & Unwanted Request Blocker */}
+      <div style={cardStyle}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+          <div>
+            <h3 style={{ margin: 0 }}>5. Edge Firewall & Unwanted Request Blocker (Primary + All Accounts)</h3>
+            <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: '4px 0 0' }}>
+              Drops exploit scanners (<code>.env</code>, <code>.git</code>, <code>wp-login.php</code>, <code>*.php</code>), aggressive scrapers, blocked IPs/countries & burst floods with <strong>0 D1 / KV / R2 usage</strong> across every connected Cloudflare account.
+            </p>
+          </div>
+          <div style={{ textAlign: 'right' }}>
+            <div style={{ fontSize: 20, fontWeight: 700, color: '#dc2626' }}>{totalBlockedToday.toLocaleString()} blocked today</div>
+            <small style={{ color: 'var(--text-secondary)' }}>Across {displayedNodeStats.length} active node(s)</small>
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const fd = new FormData(e.currentTarget);
+            const splitCsv = (name: string) =>
+              String(fd.get(name) || '')
+                .split(/[\n,]+/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+            void runAdminTask('Syncing Edge Firewall to Primary & All Peer Accounts...', async () => {
+              const res = await api<{ peerSync: Array<{ serviceName: string; synced: boolean; status: number }> }>('/api/v1/admin/infra/firewall', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  enabled: fd.get('enabled') === 'on',
+                  blockExploitPaths: fd.get('blockExploitPaths') === 'on',
+                  blockScannerAgents: fd.get('blockScannerAgents') === 'on',
+                  blockEmptyUserAgent: fd.get('blockEmptyUserAgent') === 'on',
+                  blockInvalidMethods: fd.get('blockInvalidMethods') === 'on',
+                  perIpRpmLimit: Number(fd.get('perIpRpmLimit') || 240),
+                  authRpmLimit: Number(fd.get('authRpmLimit') || 30),
+                  autoBanStrikes: Number(fd.get('autoBanStrikes') || 5),
+                  autoBanMinutes: Number(fd.get('autoBanMinutes') || 30),
+                  blockedIps: splitCsv('blockedIps'),
+                  blockedCountries: splitCsv('blockedCountries'),
+                  blockedPaths: splitCsv('blockedPaths'),
+                  blockedUaPatterns: splitCsv('blockedUaPatterns'),
+                  allowlistIps: splitCsv('allowlistIps'),
+                }),
+              });
+              const okCount = (res.peerSync ?? []).filter((p) => p.synced).length;
+              setNotice(`Firewall saved on Primary & synced to ${okCount}/${(res.peerSync ?? []).length} Peer account(s)!`);
+              await onRefresh();
+            });
+          }}
+        >
+          <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 10, fontSize: 12.5 }}>
+            <label><input type="checkbox" name="enabled" defaultChecked={edgeFirewallPolicy?.enabled !== false} /> Edge Shield Active</label>
+            <label><input type="checkbox" name="blockExploitPaths" defaultChecked={edgeFirewallPolicy?.blockExploitPaths !== false} /> Block Scanner Paths (<code>.env/.git/wp/*.php</code>)</label>
+            <label><input type="checkbox" name="blockScannerAgents" defaultChecked={edgeFirewallPolicy?.blockScannerAgents !== false} /> Block Exploit/Scraper Bots</label>
+            <label><input type="checkbox" name="blockEmptyUserAgent" defaultChecked={Boolean(edgeFirewallPolicy?.blockEmptyUserAgent)} /> Block Empty User-Agent API Calls</label>
+            <label><input type="checkbox" name="blockInvalidMethods" defaultChecked={edgeFirewallPolicy?.blockInvalidMethods !== false} /> Block Invalid Methods (TRACE/WebDAV)</label>
+          </div>
+
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 10, fontSize: 12.5 }}>
+            <label>API Req/Min/IP: <input name="perIpRpmLimit" type="number" min={10} max={2000} defaultValue={edgeFirewallPolicy?.perIpRpmLimit ?? 240} style={{ width: 70 }} /></label>
+            <label>Auth Req/Min/IP: <input name="authRpmLimit" type="number" min={5} max={500} defaultValue={edgeFirewallPolicy?.authRpmLimit ?? 30} style={{ width: 65 }} /></label>
+            <label>Auto-Ban Strikes: <input name="autoBanStrikes" type="number" min={0} max={50} defaultValue={edgeFirewallPolicy?.autoBanStrikes ?? 5} style={{ width: 60 }} /></label>
+            <label>Ban Minutes: <input name="autoBanMinutes" type="number" min={1} max={1440} defaultValue={edgeFirewallPolicy?.autoBanMinutes ?? 30} style={{ width: 65 }} /></label>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8, marginBottom: 10 }}>
+            <input name="blockedIps" placeholder="Blocked IPs / prefixes (comma separated)" defaultValue={(edgeFirewallPolicy?.blockedIps ?? []).join(', ')} />
+            <input name="blockedCountries" placeholder="Blocked Country Codes (e.g. KP, RU)" defaultValue={(edgeFirewallPolicy?.blockedCountries ?? []).join(', ')} />
+            <input name="blockedPaths" placeholder="Blocked Custom Paths (e.g. /secret, /private)" defaultValue={(edgeFirewallPolicy?.blockedPaths ?? []).join(', ')} />
+            <input name="blockedUaPatterns" placeholder="Blocked UA Substrings (e.g. BadBot)" defaultValue={(edgeFirewallPolicy?.blockedUaPatterns ?? []).join(', ')} />
+            <input name="allowlistIps" placeholder="Trusted Allowlist IPs (never blocked)" defaultValue={(edgeFirewallPolicy?.allowlistIps ?? []).join(', ')} />
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button type="submit" className="vk-btn-grad" disabled={Boolean(actionBusy)}>Save &amp; Sync Firewall to All Accounts</button>
+            <button
+              type="button"
+              disabled={Boolean(actionBusy)}
+              onClick={() =>
+                void runAdminTask('Clearing temporary auto-bans...', async () => {
+                  await api('/api/v1/admin/infra/firewall/clear-bans', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                  setNotice('Temporary auto-bans cleared across all accounts.');
+                  await onRefresh();
+                })
+              }
+            >
+              Clear Auto-Bans
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(actionBusy)}
+              onClick={() =>
+                void runAdminTask('Applying Cloudflare Zone WAF rules across accounts...', async () => {
+                  const res = await api<{ accounts: Array<{ accountName: string; status: string }> }>('/api/v1/admin/infra/firewall/push-cf-waf', { method: 'POST' });
+                  const summary = (res.accounts ?? []).map((a) => `${a.accountName}: ${a.status}`).join(' | ');
+                  setNotice(`CF WAF Check: ${summary || 'Active on Workers'}`);
+                })
+              }
+            >
+              Push CF Zone WAF (All Accounts)
+            </button>
+          </div>
+        </form>
+
+        {displayedNodeStats.map((ns) => (
+          <div key={ns.serviceName} style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border-color)' }}>
+            <div style={{ fontSize: 12.5 }}>
+              <strong>{ns.serviceName}</strong> ({ns.role}) — Blocked today: <strong>{ns.blockedToday}</strong> • Active auto-bans: <strong>{ns.activeBans.length}</strong>
+            </div>
+            {ns.recentEvents.slice(0, 5).map((ev, i) => (
+              <div key={`${ns.serviceName}-${i}`} style={{ fontSize: 11.5, color: 'var(--text-secondary)', padding: '2px 0' }}>
+                [{ev.status}] <code>{ev.method} {ev.path}</code> • IP: <code>{ev.ip}</code> {ev.country ? `(${ev.country})` : ''} • Reason: <strong>{ev.reason}</strong>
+              </div>
+            ))}
+          </div>
+        ))}
       </div>
     </div>
   );

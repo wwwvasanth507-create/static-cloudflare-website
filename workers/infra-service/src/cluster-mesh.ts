@@ -22,6 +22,7 @@ import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { getFreeTierCountersSnapshot, unwrapD1 } from '../../gateway/src/free-tier-guard.ts';
 import { BUNDLED_MIGRATIONS } from '../../gateway/src/generated-migrations.ts';
 import { resolveSessionSecret } from '../../gateway/src/session-secret.ts';
+import { invalidateFirewallPolicyCache } from './firewall-shield.ts';
 
 export interface ClusterConfig {
   primaryDomain: string;
@@ -728,6 +729,9 @@ export function createClusterMeshRoutes(deps?: { fetchFn?: typeof fetch }) {
     if (!db || !migs) throw new AppError(`Unsupported domain: ${body.domain}`, 400, 'INVALID_DOMAIN');
 
     const res = await verifyAndRestoreSnapshot({ targetDb: db, migrations: migs, snapshot: body.snapshot, skipMigrations: true });
+    if (body.domain === 'control') {
+      invalidateFirewallPolicyCache(unwrapD1(c.env.DB_CONTROL));
+    }
     if (body.domain === 'catalog' || body.domain === 'control') {
       await syncCatalogToR2Snapshot(c.env).catch(() => {});
     }

@@ -17,6 +17,8 @@ import { Hono } from 'hono';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { BUNDLED_MIGRATIONS } from '../../gateway/src/generated-migrations.ts';
 import { createClusterMeshRoutes, getClusterConfig } from './cluster-mesh.ts';
+import { createFirewallRoutes, getLocalFirewallStats, refreshFirewallPolicyFromDb } from './firewall-shield.ts';
+import { unwrapD1 } from '../../gateway/src/free-tier-guard.ts';
 
 function resolveCfApiToken(env: VkshopEnv, credentialRef: string): string | null {
   if (!env.CF_API_TOKENS) return null;
@@ -52,7 +54,7 @@ export function createInfraRoutes(deps?: { fetchFn?: typeof fetch }) {
   // Unified Multi-Account Infrastructure Overview (Accounts + Shared R2 Buckets + D1 Databases + Workers)
   app.get('/admin/infra/overview', async (c) => {
     requireSuperAdmin(c.get('session'));
-    const [accountsRes, bucketsRes, shardsRes, workersRes, clusterConfig, syncLogsRes] = await Promise.all([
+    const [accountsRes, bucketsRes, shardsRes, workersRes, clusterConfig, syncLogsRes, edgeFirewallPolicy] = await Promise.all([
       c.env.DB_CONTROL.prepare('SELECT * FROM cloudflare_accounts ORDER BY priority ASC, created_at ASC').all(),
       c.env.DB_CONTROL.prepare(
         `SELECT b.*, a.account_name, a.cloudflare_account_id
@@ -74,6 +76,7 @@ export function createInfraRoutes(deps?: { fetchFn?: typeof fetch }) {
       c.env.DB_CONTROL.prepare('SELECT * FROM cluster_sync_log ORDER BY synced_at DESC LIMIT 25')
         .all()
         .catch(() => ({ results: [] })),
+      refreshFirewallPolicyFromDb(unwrapD1(c.env.DB_CONTROL)),
     ]);
 
     const accounts = accountsRes.results ?? [];
@@ -119,6 +122,8 @@ export function createInfraRoutes(deps?: { fetchFn?: typeof fetch }) {
           d1Shards,
           workers,
           clusterConfig,
+          edgeFirewallPolicy,
+          localFirewallStats: getLocalFirewallStats(unwrapD1(c.env.DB_CONTROL)),
           recentSyncLogs: syncLogsRes.results ?? [],
           strictRules: {
             maxR2BytesPerBucket: STRICT_R2_BUCKET_CAP_BYTES,
@@ -482,6 +487,7 @@ export function createInfraRoutes(deps?: { fetchFn?: typeof fetch }) {
   });
 
   app.route('/', createClusterMeshRoutes(deps));
+  app.route('/', createFirewallRoutes(deps));
 
   return app;
 }

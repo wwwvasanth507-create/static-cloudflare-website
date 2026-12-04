@@ -16,6 +16,7 @@ import { createSellerRoutes } from '../../seller-service/src/index.ts';
 import { createStorageRoutes } from '../../storage-service/src/index.ts';
 import { createInfraRoutes } from '../../infra-service/src/index.ts';
 import { getActiveClusterRouteInfo, getClusterConfig, maybeSelfAnnounceAndHeartbeat } from '../../infra-service/src/cluster-mesh.ts';
+import { evaluateEdgeFirewall } from '../../infra-service/src/firewall-shield.ts';
 import type { GatewayVariables, VkshopEnv } from './env.ts';
 import {
   assertAndRecordWorkerRequest,
@@ -172,6 +173,17 @@ export function createGatewayApp() {
           Vary: 'Origin',
         },
       });
+    }
+
+    // Multi-Account Edge Firewall: blocks scanners, abusers & disallowed methods with 0 D1/KV/R2 reads
+    const blockedRes = await evaluateEdgeFirewall(c.req.raw, c.env);
+    if (blockedRes) {
+      blockedRes.headers.set('X-Request-Id', requestId);
+      if (origin && isTrustedClusterOrigin) {
+        blockedRes.headers.set('Access-Control-Allow-Origin', origin);
+        blockedRes.headers.set('Vary', 'Origin');
+      }
+      return blockedRes;
     }
 
     await next();
