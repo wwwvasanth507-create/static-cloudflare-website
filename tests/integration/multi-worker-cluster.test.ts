@@ -190,5 +190,50 @@ describe('Multi-Worker Multi-Account Cluster — Auto-Announce, Free-Limit Failo
     const peerMediaRes = await h1.request(`/api/v1/cluster/media/${uploaded.objectId}`, { headers: mediaHeaders });
     expect(peerMediaRes.status).toBe(200);
     expect(peerMediaRes.headers.get('X-VKSHOP-Media-Node')).toBe('peer-r2');
+
+    // 6. Hub real-account announcement deduplicates placeholder 'acc-primary' instead of creating a 3rd account!
+    const hubAnnounceBody = JSON.stringify({
+      accountName: 'Primary Hub Account',
+      cloudflareAccountId: '11112222333344445555666677778888',
+      serviceName: 'static-cloudflare-website',
+      workerEndpoint: 'https://vkshop.test',
+      nodeKey: 'self:11112222333344445555666677778888:static-cloudflare-website',
+      clusterRole: 'hub',
+      isPrimaryHub: true,
+      priority: 1,
+      r2Bucket: { bucketName: 'vkshop-media-primary' },
+      d1Databases: [
+        { domainName: 'control', d1DatabaseId: 'hub-d1-control', bindingName: 'DB_CONTROL', priority: 1 },
+        { domainName: 'catalog', d1DatabaseId: 'hub-d1-catalog', bindingName: 'DB_CATALOG', priority: 1 },
+      ],
+    });
+    const hubSigHeaders = await signInternalHeaders({
+      secret: clusterSecret,
+      method: 'POST',
+      path: '/api/v1/cluster/announce',
+      bodyText: hubAnnounceBody,
+    });
+    const hubAnnRes = await h1.request('/api/v1/cluster/announce', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...hubSigHeaders },
+      body: hubAnnounceBody,
+    });
+    expect(hubAnnRes.status).toBe(201);
+
+    const overviewRes = await h1.request('/api/v1/admin/infra/overview', {
+      headers: { Authorization: `Bearer ${adminAuth.token}` },
+    });
+    expect(overviewRes.status).toBe(200);
+    const overviewJson = (await overviewRes.json()) as {
+      data: {
+        accounts: Array<{ id: string; cloudflare_account_id: string }>;
+        pooledTotals: { totalAccounts: number; totalBuckets: number; totalWorkers: number };
+      };
+    };
+    expect(overviewJson.data.pooledTotals.totalAccounts).toBe(2);
+    expect(overviewJson.data.pooledTotals.totalBuckets).toBe(2);
+    expect(overviewJson.data.pooledTotals.totalWorkers).toBe(2);
+    expect(overviewJson.data.accounts.some((a) => a.cloudflare_account_id === 'primary-worker-account')).toBe(false);
+    expect(overviewJson.data.accounts.some((a) => a.cloudflare_account_id === '11112222333344445555666677778888')).toBe(true);
   });
 });

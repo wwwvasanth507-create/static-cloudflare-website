@@ -169,15 +169,59 @@ export async function upsertClusterNode(
   const nodeKey = (payload.nodeKey || `${payload.cloudflareAccountId}:${payload.serviceName}`).trim();
   const credRef = (payload.credentialRef || `acc_${payload.cloudflareAccountId.slice(0, 12)}`).trim();
 
-  // 1. Upsert Cloudflare Account
+  // 1. Upsert Cloudflare Account (if Primary Hub, always adopt & upgrade 'acc-primary' in place to avoid 3rd phantom account!)
+  let accountUuid: string;
+  const primaryAcc = await env.DB_CONTROL.prepare(
+    "SELECT id, account_name, cloudflare_account_id FROM cloudflare_accounts WHERE id = 'acc-primary'"
+  ).first<{ id: string; account_name: string; cloudflare_account_id: string }>();
+
   let acc = await env.DB_CONTROL.prepare(
     'SELECT id FROM cloudflare_accounts WHERE cloudflare_account_id = ? OR account_name = ?'
   )
     .bind(payload.cloudflareAccountId.trim(), payload.accountName.trim())
     .first<{ id: string }>();
 
-  let accountUuid: string;
-  if (acc) {
+  if (
+    (payload.isPrimaryHub || payload.clusterRole === 'hub') &&
+    primaryAcc &&
+    payload.cloudflareAccountId.trim() !== 'primary-worker-account'
+  ) {
+    // If a duplicate row was previously created for the hub's real CF account ID, merge it back into 'acc-primary' cleanly
+    if (acc && acc.id !== 'acc-primary') {
+      const dupId = acc.id;
+      const dupBkt = await env.DB_CONTROL.prepare('SELECT id FROM storage_buckets WHERE account_uuid = ? LIMIT 1')
+        .bind(dupId)
+        .first<{ id: string }>();
+      if (dupBkt) {
+        await env.DB_CONTROL.prepare("UPDATE storage_objects SET bucket_id = 'bkt-primary' WHERE bucket_id = ?")
+          .bind(dupBkt.id)
+          .run()
+          .catch(() => {});
+        await env.DB_CONTROL.prepare("UPDATE storage_reservations SET bucket_id = 'bkt-primary' WHERE bucket_id = ?")
+          .bind(dupBkt.id)
+          .run()
+          .catch(() => {});
+        await env.DB_CONTROL.prepare('DELETE FROM storage_buckets WHERE id = ?').bind(dupBkt.id).run().catch(() => {});
+      }
+      await env.DB_CONTROL.prepare('DELETE FROM database_shards WHERE account_uuid = ?').bind(dupId).run().catch(() => {});
+      await env.DB_CONTROL.prepare("UPDATE service_registry SET account_uuid = 'acc-primary' WHERE account_uuid = ?")
+        .bind(dupId)
+        .run()
+        .catch(() => {});
+      await env.DB_CONTROL.prepare('DELETE FROM cloudflare_accounts WHERE id = ?').bind(dupId).run().catch(() => {});
+    }
+
+    accountUuid = 'acc-primary';
+    await env.DB_CONTROL.prepare(
+      `UPDATE cloudflare_accounts
+       SET account_name = ?, cloudflare_account_id = ?, credential_ref = 'primary_binding',
+           worker_url = ?, health_status = 'healthy', priority = COALESCE(?, priority),
+           last_checked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE id = 'acc-primary'`
+    )
+      .bind(payload.accountName.trim(), payload.cloudflareAccountId.trim(), cleanEndpoint, payload.priority ?? 1)
+      .run();
+  } else if (acc) {
     accountUuid = acc.id;
     await env.DB_CONTROL.prepare(
       `UPDATE cloudflare_accounts
@@ -274,6 +318,26 @@ export async function upsertClusterNode(
         .run();
       d1Count += 1;
       continue;
+    }
+
+    if (accountUuid === 'acc-primary') {
+      const placeholderShard = await env.DB_CONTROL.prepare(
+        "SELECT id FROM database_shards WHERE id = ? AND account_uuid = 'acc-primary'"
+      )
+        .bind(`shard-${d.domainName}-primary`)
+        .first<{ id: string }>();
+      if (placeholderShard) {
+        await env.DB_CONTROL.prepare(
+          `UPDATE database_shards
+           SET d1_database_id = ?, binding_name = ?, health_status = 'healthy', is_enabled = 1,
+               last_checked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           WHERE id = ?`
+        )
+          .bind(d.d1DatabaseId.trim(), d.bindingName, placeholderShard.id)
+          .run();
+        d1Count += 1;
+        continue;
+      }
     }
 
     const accCountRow = await env.DB_CONTROL.prepare(
@@ -494,6 +558,7 @@ export async function maybeSelfAnnounceAndHeartbeat(env: VkshopEnv, reqOrigin: s
   const hubUrl = typeof env.CLUSTER_HUB_URL === 'string' ? env.CLUSTER_HUB_URL.trim().replace(/\/+$/, '') : '';
   const serviceName = (typeof env.NODE_SERVICE_NAME === 'string' && env.NODE_SERVICE_NAME.trim()) || 'vkshop-primary-edge';
   const cfAccId = (typeof env.CF_ACCOUNT_ID === 'string' && env.CF_ACCOUNT_ID.trim()) || 'primary-worker-account';
+  const isHub = !hubUrl || hubUrl === publicUrl.replace(/\/+$/, '');
 
   // Ensure primary local node exists in local DB_CONTROL
   if (!SELF_ANNOUNCED.has(rawControl)) {
@@ -505,9 +570,9 @@ export async function maybeSelfAnnounceAndHeartbeat(env: VkshopEnv, reqOrigin: s
         serviceName,
         workerEndpoint: publicUrl || 'http://local-primary.internal',
         nodeKey: `self:${cfAccId}:${serviceName}`,
-        clusterRole: !hubUrl || hubUrl === publicUrl ? 'hub' : 'peer',
-        isPrimaryHub: !hubUrl || hubUrl === publicUrl,
-        priority: hubUrl ? 20 : 1,
+        clusterRole: isHub ? 'hub' : 'peer',
+        isPrimaryHub: isHub,
+        priority: isHub ? 1 : 20,
         requestsToday: counters.workersRequestsToday,
         observabilityEventsToday: counters.observabilityEventsToday ?? 0,
         r2Bucket: {

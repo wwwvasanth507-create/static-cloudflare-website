@@ -55,7 +55,6 @@ jobs:
     needs: verify-and-build
     if: github.event_name == 'workflow_dispatch' || (github.ref == 'refs/heads/main' && github.event_name == 'push')
     runs-on: ubuntu-latest
-    environment: ${{ github.event.inputs.environment || 'staging' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -72,8 +71,21 @@ jobs:
       - name: Build frontend assets
         run: npm run build
 
-      - name: Apply D1 migrations (explicitly gated by environment secrets)
-        if: vars.RUN_D1_MIGRATIONS == 'true'
+      - name: Deploy & Sync Multi-Account Cluster (All Cloudflare Accounts)
+        if: secrets.CLUSTER_CONFIG_JSON != ''
+        env:
+          CLUSTER_CONFIG_JSON: ${{ secrets.CLUSTER_CONFIG_JSON }}
+          CLUSTER_JOIN_SECRET: ${{ secrets.CLUSTER_JOIN_SECRET }}
+          INTERNAL_SERVICE_SIGNING_SECRET: ${{ secrets.INTERNAL_SERVICE_SIGNING_SECRET }}
+          CF_API_TOKEN_1: ${{ secrets.CF_API_TOKEN_1 }}
+          CF_API_TOKEN_2: ${{ secrets.CF_API_TOKEN_2 }}
+          CF_API_TOKEN_3: ${{ secrets.CF_API_TOKEN_3 }}
+          CF_API_TOKEN_4: ${{ secrets.CF_API_TOKEN_4 }}
+          CF_API_TOKEN_5: ${{ secrets.CF_API_TOKEN_5 }}
+        run: node scripts/deploy/deploy-cluster.mjs --from-env
+
+      - name: Apply D1 migrations (single-account fallback)
+        if: secrets.CLUSTER_CONFIG_JSON == '' && vars.RUN_D1_MIGRATIONS == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -85,8 +97,8 @@ jobs:
           npx wrangler d1 migrations apply vkshop-inventory --remote --config wrangler.jsonc
           npx wrangler d1 migrations apply vkshop-analytics --remote --config wrangler.jsonc
 
-      - name: Deploy VKSHOP Gateway Worker & Static Assets
-        if: secrets.CLOUDFLARE_API_TOKEN != ''
+      - name: Deploy VKSHOP Gateway Worker & Static Assets (single-account fallback)
+        if: secrets.CLUSTER_CONFIG_JSON == '' && secrets.CLOUDFLARE_API_TOKEN != ''
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

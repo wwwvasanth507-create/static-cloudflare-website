@@ -73,13 +73,20 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
         ]);
       }
 
-      // Register primary account, 9.5 GB R2 bucket, and 6 bound primary D1 shards even if migrations were pre-applied
-      if (env.R2_PRIMARY) {
+      // Register primary account, 9.5 GB R2 bucket, and 6 bound primary D1 shards (skip on peer workers that replicate from Hub)
+      const isSecondaryPeer =
+        typeof env.CLUSTER_HUB_URL === 'string' &&
+        env.CLUSTER_HUB_URL.trim().length > 0 &&
+        typeof env.NODE_SERVICE_NAME === 'string' &&
+        env.NODE_SERVICE_NAME !== 'static-cloudflare-website' &&
+        !String(env.NODE_SERVICE_NAME).includes('hub');
+      if (env.R2_PRIMARY && !isSecondaryPeer) {
+        const initCfAccId = (typeof env.CF_ACCOUNT_ID === 'string' && env.CF_ACCOUNT_ID.trim()) || 'primary-worker-account';
         await env.DB_CONTROL.batch([
           env.DB_CONTROL.prepare(
             `INSERT OR IGNORE INTO cloudflare_accounts (id, account_name, cloudflare_account_id, credential_ref, priority)
-             VALUES ('acc-primary', 'Primary Cloudflare Account', 'primary-worker-account', 'primary_binding', 1)`
-          ),
+             VALUES ('acc-primary', 'Primary Cloudflare Account', ?, 'primary_binding', 1)`
+          ).bind(initCfAccId),
           env.DB_CONTROL.prepare(
             `INSERT OR IGNORE INTO storage_buckets
              (id, account_uuid, bucket_name, endpoint_url, credential_ref, max_capacity_bytes, priority)

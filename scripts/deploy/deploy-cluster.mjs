@@ -30,13 +30,24 @@ function parseArg(flag) {
   return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : null;
 }
 
-const configPath = path.resolve(ROOT, parseArg('--config') || 'deploy-accounts.json');
-if (!fs.existsSync(configPath)) {
-  console.error(`Missing ${configPath}. Copy deploy-accounts.example.json -> deploy-accounts.json and fill your Cloudflare Account IDs + API Token env vars.`);
-  process.exit(1);
+const useEnvConfig = process.argv.includes('--from-env');
+let clusterCfg;
+if (useEnvConfig) {
+  const rawJson = (process.env.CLUSTER_CONFIG_JSON || '').trim().replace(/^\uFEFF/, '');
+  if (!rawJson) {
+    console.error('Missing CLUSTER_CONFIG_JSON environment variable when --from-env is specified.');
+    process.exit(1);
+  }
+  clusterCfg = JSON.parse(rawJson);
+} else {
+  const configPath = path.resolve(ROOT, parseArg('--config') || 'deploy-accounts.json');
+  if (!fs.existsSync(configPath)) {
+    console.error(`Missing ${configPath}. Copy deploy-accounts.example.json -> deploy-accounts.json and fill your Cloudflare Account IDs + API Token env vars.`);
+    process.exit(1);
+  }
+  clusterCfg = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
 }
 
-const clusterCfg = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
 const nodes = clusterCfg.nodes || [];
 if (!Array.isArray(nodes) || nodes.length === 0) {
   console.error('No nodes defined in deploy config.');
@@ -90,7 +101,10 @@ async function cfApi(token, url, opts = {}) {
   return json.result;
 }
 
-const sharedSecret = clusterCfg.clusterJoinSecret || process.env.INTERNAL_SERVICE_SIGNING_SECRET;
+const sharedSecret =
+  clusterCfg.clusterJoinSecret ||
+  process.env.CLUSTER_JOIN_SECRET ||
+  process.env.INTERNAL_SERVICE_SIGNING_SECRET;
 if (!sharedSecret || sharedSecret.includes('REPLACE_WITH')) {
   console.error('Set clusterJoinSecret in deploy config (or INTERNAL_SERVICE_SIGNING_SECRET env) so Workers authenticate mesh sync safely.');
   process.exit(1);
