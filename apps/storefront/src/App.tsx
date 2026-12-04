@@ -25,6 +25,7 @@ type Page =
   | 'checkout'
   | 'upi'
   | 'orders'
+  | 'order_detail'
   | 'wishlist'
   | 'profile'
   | 'stores'
@@ -169,18 +170,33 @@ export function App() {
   const [custDash, setCustDash] = useState<{
     walletBalancePaise: number;
     walletTransactions: Array<Record<string, unknown>>;
+    walletTopups?: Array<Record<string, unknown>>;
     rewardPointsBalance: number;
     rewardTransactions: Array<Record<string, unknown>>;
+    rewardSettings?: {
+      enableRewards?: boolean;
+      pointsPer100Inr?: number;
+      pointValuePaise?: number;
+      maxRedeemPercent?: number;
+      minOrderForRewardsPaise?: number;
+    };
     addresses: Array<Record<string, unknown>>;
     recentlyViewed: Array<{ product_id: string }>;
     tickets: Array<Record<string, unknown>>;
     complaints: Array<Record<string, unknown>>;
   } | null>(null);
+  const [rewardSettings, setRewardSettings] = useState<{
+    enableRewards?: boolean;
+    pointsPer100Inr?: number;
+    pointValuePaise?: number;
+    maxRedeemPercent?: number;
+    minOrderForRewardsPaise?: number;
+  }>({ enableRewards: true, pointsPer100Inr: 10, pointValuePaise: 100, maxRedeemPercent: 100, minOrderForRewardsPaise: 0 });
 
   const [couponCode, setCouponCode] = useState('');
   const [useWallet, setUseWallet] = useState(false);
   const [useRewardPoints, setUseRewardPoints] = useState(false);
-  const [paymentMethod, setPaymentMethod] = useState<'direct_upi' | 'cod' | 'razorpay' | 'cashfree'>('direct_upi');
+  const [paymentMethod, setPaymentMethod] = useState<'direct_upi' | 'cod' | 'razorpay' | 'cashfree' | 'wallet_points'>('direct_upi');
   const [paymentMethods, setPaymentMethods] = useState<
     Array<{ provider: string; enabled: boolean; mode: string; config: Record<string, unknown> }>
   >([]);
@@ -207,6 +223,11 @@ export function App() {
   const [showAddrForm, setShowAddrForm] = useState(false);
   const [editingAddr, setEditingAddr] = useState<Record<string, unknown> | null>(null);
   const [addrBusy, setAddrBusy] = useState(false);
+  const [topupRupees, setTopupRupees] = useState('500');
+  const [topupBusy, setTopupBusy] = useState(false);
+  const [orderCompSubject, setOrderCompSubject] = useState('');
+  const [orderCompDesc, setOrderCompDesc] = useState('');
+  const [orderCompBusy, setOrderCompBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -296,6 +317,7 @@ export function App() {
           stores?: Array<Record<string, unknown>>;
           products: ProductItem[];
           platformFeatures?: Record<string, unknown>;
+          rewardSettings?: typeof rewardSettings;
           paymentMethods?: Array<{ provider: string; enabled: boolean; mode: string; config: Record<string, unknown> }>;
         }>('/api/v1/storefront/bootstrap'),
       ]);
@@ -306,6 +328,7 @@ export function App() {
       setStores(snap.stores ?? []);
       setProducts(snap.products ?? []);
       if (snap.platformFeatures) setPlatformFeatures(snap.platformFeatures);
+      if (snap.rewardSettings) setRewardSettings(snap.rewardSettings);
       if (snap.paymentMethods) {
         setPaymentMethods(snap.paymentMethods);
         const enabled = snap.paymentMethods.filter((m) => m.enabled);
@@ -334,12 +357,14 @@ export function App() {
         apiFetch<{ items: Array<{ product_id: string }> }>('/api/v1/customers/wishlist'),
       ]);
       setCustDash(cd);
+      if (cd.rewardSettings) setRewardSettings(cd.rewardSettings);
       setOrders(cd.orders ?? []);
       setWishlistIds(wl.items.map((x) => x.product_id));
       const addrs = cd.addresses ?? [];
       setSelectedCheckoutAddrId((cur) => {
         if (cur && cur !== 'new' && addrs.some((a) => String(a.id) === cur)) return cur;
-        return addrs.length > 0 ? String(addrs[0].id) : 'new';
+        const primary = addrs.find((a) => Boolean(a.is_default)) || addrs[0];
+        return primary ? String(primary.id) : 'new';
       });
     } catch {
       // ignore if guest
@@ -384,6 +409,16 @@ export function App() {
         setPlatformFeatures(msg.data);
         if (msg.data.enableReturns === false) {
           setNotice('Admin turned OFF customer Return option live.');
+        }
+      } else if (['REWARD_SETTINGS_UPDATED', 'REWARD_POINTS_UPDATED', 'WALLET_UPDATED', 'COMPLAINT_UPDATED'].includes(msg.event)) {
+        if (msg.event === 'REWARD_SETTINGS_UPDATED' && msg.data) {
+          setRewardSettings(msg.data as typeof rewardSettings);
+        }
+        if (user?.role === 'customer') {
+          void loadCustomerDashboard();
+        }
+        if (msg.event === 'COMPLAINT_UPDATED' && msg.data?.sellerReply) {
+          setNotice(`Seller replied on complaint: ${String(msg.data.sellerReply)}`);
         }
       } else if (['ORDER_STATUS_UPDATED', 'PAYMENT_REJECTED', 'ORDER_ACCEPTED', 'ORDER_DECLINED'].includes(msg.event)) {
         if (user?.role === 'customer') {
@@ -533,8 +568,14 @@ export function App() {
     }
   };
 
-  const openOrderDetail = async (orderId: string) => {
+  const openOrderDetail = async (orderId: string, stayInline = false) => {
     setOrderDetailLoading(true);
+    setOrderCompSubject('');
+    setOrderCompDesc('');
+    if (!stayInline) {
+      setPage('order_detail');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
     try {
       const res = await apiFetch<{
         order: Record<string, unknown>;
@@ -548,6 +589,52 @@ export function App() {
       setError(err instanceof Error ? err.message : 'Unable to load order details');
     } finally {
       setOrderDetailLoading(false);
+    }
+  };
+
+  const handleWalletTopupStart = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    const amountPaise = Math.round(Number(topupRupees || 0) * 100);
+    if (amountPaise < 1000) {
+      setError('Minimum wallet top-up amount is ₹10.');
+      return;
+    }
+    setTopupBusy(true);
+    try {
+      const res = await apiFetch<{
+        orderId: string;
+        orderNumber: string;
+        paymentId: string;
+        amountPaise: number;
+        amountFormatted: string;
+        qrSvg: string;
+        upiUri: string;
+        upiId: string;
+        instructions: string;
+        expiresAt: string;
+      }>('/api/v1/customers/wallet/topup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amountPaise }),
+      });
+      setActivePaymentId(res.paymentId);
+      setUpiSession({
+        qrSvg: res.qrSvg,
+        upiUri: res.upiUri,
+        amountFormatted: res.amountFormatted,
+        upiId: res.upiId,
+        orderNumber: res.orderNumber,
+        instructions: res.instructions,
+        expiresAt: res.expiresAt,
+      });
+      await loadCustomerDashboard();
+      setPage('upi');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to start wallet top-up');
+    } finally {
+      setTopupBusy(false);
     }
   };
 
@@ -905,9 +992,14 @@ export function App() {
       });
       setUtrInput('');
       setUtrNote('');
-      flashNotice('UTR submitted! Payment Verifier will confirm your order shortly.');
+      const isWalletTopup = Boolean(upiSession?.orderNumber?.startsWith('WAL-'));
+      flashNotice(
+        isWalletTopup
+          ? 'Wallet UTR submitted! Your wallet balance will credit right after Payment Verifier approval.'
+          : 'UTR submitted! Payment Verifier will confirm your order shortly.'
+      );
       await loadCustomerDashboard();
-      setCustTab('orders');
+      setCustTab(isWalletTopup ? 'wallet' : 'orders');
       setPage('profile');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'UTR submission failed');
@@ -1120,8 +1212,14 @@ export function App() {
                     👤 {user.name.split(' ')[0]}
                   </button>
                 )}
-                <button type="button" className="vk-nav-btn" onClick={handleLogout} title="Logout">
-                  Logout
+                <button
+                  type="button"
+                  className="vk-nav-btn"
+                  onClick={handleLogout}
+                  title="Logout"
+                  style={{ background: '#fee2e2', color: '#991b1b', border: '1px solid #fecaca', fontWeight: 700 }}
+                >
+                  🚪 Logout
                 </button>
               </>
             ) : (
@@ -1598,7 +1696,7 @@ export function App() {
                               </span>
                               <strong>{String(a.recipient_name)}</strong>
                               {Boolean(a.is_default) && (
-                                <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--success)' }}>★ Default</span>
+                                <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--success)' }}>★ Primary Delivery Address</span>
                               )}
                             </div>
                             <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 4 }}>
@@ -1695,20 +1793,38 @@ export function App() {
                     <input type="checkbox" checked={useWallet} onChange={(e) => setUseWallet(e.target.checked)} />
                     <span>Apply Wallet Balance ({formatINR(custDash.walletBalancePaise)})</span>
                   </label>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                    <input type="checkbox" checked={useRewardPoints} onChange={(e) => setUseRewardPoints(e.target.checked)} />
-                    <span>Redeem Reward Points ({custDash.rewardPointsBalance} pts = {formatINR(custDash.rewardPointsBalance * 100)})</span>
-                  </label>
+                  {rewardSettings.enableRewards !== false && (
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                      <input type="checkbox" checked={useRewardPoints} onChange={(e) => setUseRewardPoints(e.target.checked)} />
+                      <span>
+                        Redeem Reward Points ({custDash.rewardPointsBalance} pts = {formatINR(custDash.rewardPointsBalance * Number(rewardSettings.pointValuePaise ?? 100))}, max {Number(rewardSettings.maxRedeemPercent ?? 100)}%)
+                      </span>
+                    </label>
+                  )}
                 </div>
               )}
 
               {(() => {
-                const enabledMethods = paymentMethods.length > 0
+                const baseEnabledMethods = paymentMethods.length > 0
                   ? paymentMethods.filter((m) => m.enabled)
                   : [
                       { provider: 'direct_upi', enabled: true, mode: 'live', config: {} },
                       { provider: 'cod', enabled: true, mode: 'live', config: {} },
                     ];
+                const pointValuePaise = Number(rewardSettings.pointValuePaise ?? 100);
+                const maxRedeemPct = Number(rewardSettings.maxRedeemPercent ?? 100);
+                const maxPtsPaise = rewardSettings.enableRewards === false
+                  ? 0
+                  : Math.min(
+                      Math.round((cartPricing.totalPaise * maxRedeemPct) / 100),
+                      (custDash?.rewardPointsBalance ?? 0) * pointValuePaise
+                    );
+                const walletCover = custDash?.walletBalancePaise ?? 0;
+                const canPayFullWalletOrPoints =
+                  Boolean(custDash) && walletCover + (rewardSettings.enableRewards === false ? 0 : maxPtsPaise) >= cartPricing.totalPaise;
+                const enabledMethods = canPayFullWalletOrPoints
+                  ? [...baseEnabledMethods, { provider: 'wallet_points', enabled: true, mode: 'live', config: {} }]
+                  : baseEnabledMethods;
                 const upiMethod = enabledMethods.find((m) => m.provider === 'direct_upi');
                 const liveUpiId = String(upiMethod?.config?.upiId || '');
                 const labelMap: Record<string, string> = {
@@ -1716,6 +1832,7 @@ export function App() {
                   cod: 'Cash on Delivery (COD)',
                   razorpay: 'Razorpay (Cards, Netbanking, UPI)',
                   cashfree: 'Cashfree Payments',
+                  wallet_points: 'Pay 100% with Wallet Balance & Reward Points',
                 };
                 return (
                   <>
@@ -1799,6 +1916,14 @@ export function App() {
                   {label}
                 </button>
               ))}
+              <button
+                type="button"
+                className="vk-sidebar-btn"
+                style={{ color: '#dc2626', fontWeight: 700, borderColor: 'rgba(220,38,38,0.3)' }}
+                onClick={handleLogout}
+              >
+                🚪 Logout
+              </button>
             </aside>
 
             <div>
@@ -1826,10 +1951,14 @@ export function App() {
                         : '');
                     const returnsEnabled = platformFeatures.enableReturns !== false;
                     return (
-                    <div key={String(o.id)} style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 0' }}>
+                    <div
+                      key={String(o.id)}
+                      onClick={() => void openOrderDetail(String(o.id))}
+                      style={{ borderBottom: '1px solid var(--border-color)', padding: '14px 10px', cursor: 'pointer', borderRadius: 10 }}
+                    >
                       <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
                         <div>
-                          <strong>#{String(o.order_number)}</strong> — {formatINR(Number(o.total_paise))}
+                          <strong style={{ color: 'var(--primary)' }}>#{String(o.order_number)} →</strong> — {formatINR(Number(o.total_paise))}
                           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
                             {formatIST(String(o.created_at))} • Stage: <strong>{String(o.delivery_stage || o.order_status)}</strong> • Tracking: {String(o.tracking_number || 'N/A')}
                           </div>
@@ -1839,11 +1968,11 @@ export function App() {
                             </div>
                           )}
                         </div>
-                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }} onClick={(e) => e.stopPropagation()}>
                           <StatusBadge status={String(o.payment_status)} />
                           <StatusBadge status={String(o.delivery_stage || o.order_status)} />
-                          <button type="button" className="vk-btn-secondary" onClick={() => void openOrderDetail(String(o.id))}>
-                            Live Status &amp; Timeline
+                          <button type="button" className="vk-btn-primary" onClick={() => void openOrderDetail(String(o.id))}>
+                            View Order / Raise Complaint →
                           </button>
                           {o.payment_channel === 'direct_upi' && ['PENDING', 'REJECTED'].includes(String(o.payment_status)) && (
                             <button
@@ -1917,7 +2046,7 @@ export function App() {
                           )}
                         </div>
                       </div>
-                      {rejReason && (
+                      {Boolean(rejReason) && (
                         <div style={{ marginTop: 8, padding: '8px 12px', borderRadius: 8, background: '#fef2f2', color: '#991b1b', border: '1px solid #fecaca', fontSize: 12.5, fontWeight: 600 }}>
                           ⚠️ Rejection / Cancellation Reason: {rejReason}
                         </div>
@@ -1983,27 +2112,117 @@ export function App() {
               )}
 
               {custTab === 'wallet' && custDash && (
-                <div className="vk-panel">
-                  <h3 style={{ marginTop: 0 }}>VKSHOP Wallet — Balance: <span style={{ color: 'var(--success)' }}>{formatINR(custDash.walletBalancePaise)}</span></h3>
-                  {custDash.walletTransactions.map((w) => (
-                    <div key={String(w.id)} style={{ padding: '8px 0', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between' }}>
-                      <span>{String(w.description)}</span>
-                      <strong style={{ color: w.tx_type === 'credit' ? 'var(--success)' : 'var(--danger)' }}>
-                        {w.tx_type === 'credit' ? '+' : '-'}{formatINR(Number(w.amount_paise))}
-                      </strong>
+                <div style={{ display: 'grid', gap: 16 }}>
+                  <div className="vk-panel">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                      <div>
+                        <h3 style={{ margin: 0 }}>VKSHOP Wallet — Balance: <span style={{ color: 'var(--success)' }}>{formatINR(custDash.walletBalancePaise)}</span></h3>
+                        <small style={{ color: 'var(--text-muted)' }}>Add money using the live Admin UPI QR &amp; UTR verification. Balance credits right after Payment Verifier approval.</small>
+                      </div>
                     </div>
-                  ))}
+
+                    <form onSubmit={handleWalletTopupStart} style={{ marginTop: 14, padding: 14, borderRadius: 12, background: 'var(--bg-tertiary)', border: '1px solid var(--border-color)' }}>
+                      <strong style={{ display: 'block', marginBottom: 8 }}>+ Add Money to Wallet (Live Admin UPI QR)</strong>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+                        {['100', '500', '1000', '2000'].map((amt) => (
+                          <button key={amt} type="button" className="vk-btn-secondary" onClick={() => setTopupRupees(amt)}>
+                            +₹{amt}
+                          </button>
+                        ))}
+                      </div>
+                      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                        <input
+                          type="number"
+                          min={10}
+                          max={100000}
+                          step={1}
+                          required
+                          value={topupRupees}
+                          onChange={(e) => setTopupRupees(e.target.value)}
+                          placeholder="Amount in ₹"
+                          style={{ width: 150 }}
+                        />
+                        <button type="submit" className="vk-btn-primary" disabled={topupBusy}>
+                          {topupBusy ? 'Generating Admin UPI QR...' : `Pay ₹${topupRupees || '0'} via Admin UPI QR →`}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+
+                  {(custDash.walletTopups ?? []).length > 0 && (
+                    <div className="vk-panel">
+                      <h4 style={{ marginTop: 0 }}>Wallet Top-Up Requests &amp; Verifier Status ({custDash.walletTopups!.length})</h4>
+                      {custDash.walletTopups!.map((wt) => (
+                        <div key={String(wt.id)} style={{ padding: '10px 0', borderBottom: '1px solid var(--border-color)' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                            <div>
+                              <strong>#{String(wt.order_number)}</strong> — {formatINR(Number(wt.total_paise))}
+                              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                                {formatIST(String(wt.created_at))} {wt.utr_number && !String(wt.utr_number).startsWith('AWAITING') ? `• UTR: ${String(wt.utr_number)}` : ''}
+                              </div>
+                            </div>
+                            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                              <StatusBadge status={String(wt.verification_status || wt.payment_status)} />
+                              {['PENDING', 'REJECTED'].includes(String(wt.payment_status)) && (
+                                <button
+                                  type="button"
+                                  className="vk-btn-primary"
+                                  onClick={() => void openUpiQrForOrder(String(wt.id), Number(wt.total_paise)).catch((err) => setError(err instanceof Error ? err.message : 'Unable to open UPI QR'))}
+                                >
+                                  Pay QR / Submit UTR
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {Boolean(wt.decision_reason) && ['REJECTED', 'DISPUTED'].includes(String(wt.verification_status || wt.payment_status)) && (
+                            <div style={{ marginTop: 6, padding: '6px 10px', borderRadius: 8, background: '#fef2f2', color: '#991b1b', fontSize: 12.5, fontWeight: 600 }}>
+                              ⚠️ Rejected Reason: {String(wt.decision_reason)}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="vk-panel">
+                    <h4 style={{ marginTop: 0 }}>Wallet Ledger History</h4>
+                    {custDash.walletTransactions.length === 0 ? (
+                      <p style={{ color: 'var(--text-muted)' }}>No wallet transactions yet.</p>
+                    ) : (
+                      custDash.walletTransactions.map((w) => (
+                        <div key={String(w.id)} style={{ padding: '8px 0', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                          <span>{String(w.description)} <small style={{ color: 'var(--text-muted)' }}>({formatIST(String(w.created_at))})</small></span>
+                          <strong style={{ color: w.tx_type === 'credit' ? 'var(--success)' : 'var(--danger)' }}>
+                            {w.tx_type === 'credit' ? '+' : '-'}{formatINR(Number(w.amount_paise))}
+                          </strong>
+                        </div>
+                      ))
+                    )}
+                  </div>
                 </div>
               )}
 
               {custTab === 'rewards' && custDash && (
                 <div className="vk-panel">
-                  <h3 style={{ marginTop: 0 }}>Reward Points — Balance: {custDash.rewardPointsBalance} pts ({formatINR(custDash.rewardPointsBalance * 100)})</h3>
-                  <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>Earn 1 Reward Point per ₹100 spent. 1 Point = ₹1 discount at checkout!</p>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                    <h3 style={{ margin: 0 }}>
+                      Reward Points — Balance: {custDash.rewardPointsBalance} pts ({formatINR(custDash.rewardPointsBalance * Number(rewardSettings.pointValuePaise ?? 100))})
+                    </h3>
+                    <button type="button" className="vk-btn-primary" onClick={() => setPage('shop')}>
+                      🛍️ Buy Products with Points →
+                    </button>
+                  </div>
+                  <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                    {rewardSettings.enableRewards === false
+                      ? 'Reward Points redemption/earning is currently paused by Admin.'
+                      : `Earn ${Number(rewardSettings.pointsPer100Inr ?? 10)} pts per ₹100 spent. 1 Point = ${formatINR(Number(rewardSettings.pointValuePaise ?? 100))} (up to ${Number(rewardSettings.maxRedeemPercent ?? 100)}% of order value at checkout)!`}
+                  </p>
                   {custDash.rewardTransactions.map((r) => (
                     <div key={String(r.id)} style={{ padding: '8px 0', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between' }}>
-                      <span>{String(r.description)}</span>
-                      <strong>{r.tx_type === 'credit' ? '+' : '-'}{String(r.points)} pts</strong>
+                      <span>{String(r.description)} <small style={{ color: 'var(--text-muted)' }}>({formatIST(String(r.created_at))})</small></span>
+                      <strong style={{ color: r.tx_type === 'credit' ? 'var(--success)' : 'var(--danger)' }}>
+                        {r.tx_type === 'credit' ? '+' : '-'}{String(r.points)} pts
+                      </strong>
                     </div>
                   ))}
                 </div>
@@ -2215,14 +2434,335 @@ export function App() {
                     <button type="submit" className="vk-btn-primary">Raise Complaint</button>
                   </form>
                   {(custDash?.complaints ?? []).map((c) => (
-                    <div key={String(c.id)} style={{ padding: '8px 0', borderBottom: '1px solid var(--border-color)' }}>
-                      <strong>{String(c.subject)}</strong> <StatusBadge status={String(c.status)} />
-                      <div style={{ fontSize: 13 }}>{String(c.description)}</div>
+                    <div key={String(c.id)} style={{ padding: '10px 0', borderBottom: '1px solid var(--border-color)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                        <strong>{String(c.subject)}</strong>
+                        <StatusBadge status={String(c.status)} />
+                      </div>
+                      {Boolean(c.order_number || c.store_name) && (
+                        <div style={{ fontSize: 12, color: 'var(--primary)', fontWeight: 600 }}>
+                          {c.order_number ? `Order #${String(c.order_number)} ` : ''}{c.store_name ? `• Store: ${String(c.store_name)}` : ''}
+                        </div>
+                      )}
+                      <div style={{ fontSize: 13, marginTop: 4 }}>{String(c.description)}</div>
+                      {Boolean(c.warning_message) && (
+                        <div style={{ marginTop: 6, padding: '6px 10px', borderRadius: 8, background: '#fff7ed', color: '#9a3412', fontSize: 12.5 }}>
+                          <strong>Admin Warning:</strong> {String(c.warning_message)}
+                          {c.admin_details ? <div>Details: {String(c.admin_details)}</div> : null}
+                        </div>
+                      )}
+                      {Boolean(c.seller_reply) && (
+                        <div style={{ marginTop: 6, padding: '6px 10px', borderRadius: 8, background: '#ecfdf5', color: '#065f46', fontSize: 12.5 }}>
+                          <strong>Seller Reply:</strong> {String(c.seller_reply)}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {/* STANDALONE FLIPKART/AMAZON-STYLE ORDER DETAIL PAGE + RAISE COMPLAINT */}
+        {!loading && page === 'order_detail' && (
+          <div style={{ maxWidth: 960, margin: '0 auto', display: 'grid', gap: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+              <button
+                type="button"
+                className="vk-btn-secondary"
+                onClick={() => {
+                  setCustTab('orders');
+                  setPage('profile');
+                }}
+              >
+                ← Back to My Orders
+              </button>
+              {selectedOrderDetail && (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="vk-btn-secondary"
+                    onClick={async () => {
+                      const token = getSessionToken();
+                      const res = await fetch(`/api/v1/orders/${String(selectedOrderDetail.order.id)}/invoice?format=pdf`, {
+                        credentials: 'include',
+                        headers: token ? { Authorization: `Bearer ${token}` } : {},
+                      });
+                      if (!res.ok) return;
+                      const blob = await res.blob();
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `VKSHOP-Invoice-${String(selectedOrderDetail.order.order_number)}.pdf`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                  >
+                    ⬇ Invoice PDF
+                  </button>
+                  <button
+                    type="button"
+                    className="vk-btn-primary"
+                    onClick={async () => {
+                      const token = getSessionToken();
+                      const res = await fetch(`/api/v1/orders/${String(selectedOrderDetail.order.id)}/invoice?format=html`, {
+                        credentials: 'include',
+                        headers: token ? { Authorization: `Bearer ${token}` } : {},
+                      });
+                      if (!res.ok) return;
+                      const html = await res.text();
+                      const blob = new Blob([html], { type: 'text/html' });
+                      window.open(URL.createObjectURL(blob), '_blank', 'noopener,noreferrer');
+                    }}
+                  >
+                    View Live HTML Invoice ↗
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {orderDetailLoading ? (
+              <LoadingPanel label="Loading complete order details..." />
+            ) : !selectedOrderDetail ? (
+              <div className="vk-panel"><p>Order details unavailable.</p></div>
+            ) : (() => {
+              const ord = selectedOrderDetail.order;
+              const ordId = String(ord.id);
+              const ordNum = String(ord.order_number);
+              const stageSteps = ['PLACED', 'PAID', 'CONFIRMED', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED'];
+              const curStage = String(ord.delivery_stage || ord.order_status || 'PLACED');
+              const curIdx = stageSteps.indexOf(curStage);
+              let shippingAddr: Record<string, string> = {};
+              try {
+                shippingAddr = ord.shipping_address_json ? (JSON.parse(String(ord.shipping_address_json)) as Record<string, string>) : {};
+              } catch {
+                shippingAddr = {};
+              }
+              const rejReason =
+                selectedOrderDetail.verification?.decision_reason ||
+                ord.seller_decision_reason ||
+                ord.payment_rejection_reason;
+              const orderComplaints = (custDash?.complaints ?? []).filter((c) => String(c.order_id || '') === ordId);
+              const returnsEnabled = platformFeatures.enableReturns !== false;
+              return (
+                <>
+                  <div className="vk-panel">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
+                      <div>
+                        <h2 style={{ margin: '0 0 4px' }}>Order #{ordNum}</h2>
+                        <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                          Placed on {formatIST(String(ord.created_at))} • Total: <strong>{formatINR(Number(ord.total_paise))}</strong> • Tracking: <code>{String(ord.tracking_number || 'Pending')}</code>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <StatusBadge status={String(ord.payment_status)} />
+                        <StatusBadge status={curStage} />
+                      </div>
+                    </div>
+
+                    {Boolean(rejReason) && (
+                      <div style={{ marginTop: 12, padding: '10px 14px', borderRadius: 10, background: '#fef2f2', color: '#991b1b', border: '1px solid #fecaca', fontWeight: 700, fontSize: 13 }}>
+                        ⚠️ Reason / Rejection Note: {String(rejReason)}
+                      </div>
+                    )}
+
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(95px, 1fr))', gap: 8, marginTop: 16 }}>
+                      {stageSteps.map((step, idx) => {
+                        const done = curIdx >= idx && curStage !== 'CANCELLED';
+                        return (
+                          <div
+                            key={step}
+                            style={{
+                              padding: '8px 6px',
+                              borderRadius: 10,
+                              textAlign: 'center',
+                              fontSize: 11.5,
+                              fontWeight: 700,
+                              background: done ? 'var(--primary-light)' : 'var(--bg-tertiary)',
+                              color: done ? 'var(--primary)' : 'var(--text-muted)',
+                              border: done ? '1.5px solid var(--primary)' : '1px solid var(--border-color)',
+                            }}
+                          >
+                            {done ? '✔ ' : ''}{step.replace(/_/g, ' ')}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="vk-grid-2">
+                    <div className="vk-panel">
+                      <h4 style={{ marginTop: 0 }}>Ordered Items ({selectedOrderDetail.items.length})</h4>
+                      {selectedOrderDetail.items.map((it) => (
+                        <div key={String(it.id)} style={{ padding: '8px 0', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+                          <div>
+                            <strong>{String(it.title_snapshot)}</strong>
+                            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                              SKU: {String(it.sku)} • Qty: {String(it.quantity)} {it.seller_name ? `• Store: ${String(it.seller_name)}` : ''}
+                            </div>
+                          </div>
+                          <strong>{formatINR(Number(it.line_total_paise))}</strong>
+                        </div>
+                      ))}
+                      <div style={{ marginTop: 12, fontSize: 13.5, display: 'grid', gap: 4 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Subtotal:</span><span>{formatINR(Number(ord.subtotal_paise || 0))}</span></div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>GST:</span><span>{formatINR(Number(ord.tax_paise || 0))}</span></div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Shipping:</span><span>{formatINR(Number(ord.shipping_paise || 0))}</span></div>
+                        {Number(ord.wallet_used_paise || 0) > 0 && (
+                          <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--success)' }}><span>Wallet Used:</span><span>-{formatINR(Number(ord.wallet_used_paise))}</span></div>
+                        )}
+                        {Number(ord.reward_points_used || 0) > 0 && (
+                          <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--success)' }}><span>Reward Points Redeemed:</span><span>-{String(ord.reward_points_used)} pts</span></div>
+                        )}
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 800, borderTop: '1px solid var(--border-color)', paddingTop: 6 }}>
+                          <span>Net Total:</span><span>{formatINR(Number(ord.total_paise))}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="vk-panel">
+                      <h4 style={{ marginTop: 0 }}>Delivery Address (CID) &amp; Payment</h4>
+                      <div style={{ fontSize: 13.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                        <div><strong>{shippingAddr.recipientName || String(ord.customer_name || '')}</strong></div>
+                        <div>{[shippingAddr.doorNo, shippingAddr.street, shippingAddr.line1, shippingAddr.line2].filter(Boolean).join(', ')}</div>
+                        <div>{[shippingAddr.villageCity || shippingAddr.city, shippingAddr.postName, shippingAddr.talukName, shippingAddr.district, shippingAddr.state].filter(Boolean).join(', ')}</div>
+                        <div>PIN: <strong>{shippingAddr.postalCode || 'N/A'}</strong> • 📞 {shippingAddr.contactNumber || shippingAddr.phone || 'N/A'}</div>
+                      </div>
+                      <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border-color)', fontSize: 13 }}>
+                        <div>Method: <strong>{String(ord.payment_channel || '').toUpperCase()}</strong></div>
+                        <div>Admin Verification: <strong>{String(ord.admin_verified_status)}</strong></div>
+                        <div>Seller Acceptance: <strong>{String(ord.seller_acceptance_status)}</strong></div>
+                        {Boolean(selectedOrderDetail.verification?.utr_number) && (
+                          <div>UTR / Ref: <code>{String(selectedOrderDetail.verification?.utr_number)}</code></div>
+                        )}
+                      </div>
+                      {['CONFIRMED', 'PACKED', 'SHIPPED', 'DELIVERED'].includes(String(ord.order_status)) && !ord.return_status && (
+                        <button
+                          type="button"
+                          className="vk-btn-secondary"
+                          disabled={!returnsEnabled}
+                          style={{ marginTop: 12, ...(!returnsEnabled ? { opacity: 0.45, cursor: 'not-allowed' } : {}) }}
+                          onClick={async () => {
+                            if (!returnsEnabled) return;
+                            const reason = prompt('Reason for return request:');
+                            if (!reason) return;
+                            try {
+                              await apiFetch(`/api/v1/orders/${ordId}/return`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ reason }),
+                              });
+                              await Promise.all([loadCustomerDashboard(), openOrderDetail(ordId)]);
+                              flashNotice('Return request submitted.');
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : 'Return failed');
+                            }
+                          }}
+                        >
+                          {returnsEnabled ? '↩️ Request Order Return' : '🚫 Returns Off'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="vk-panel">
+                    <h4 style={{ marginTop: 0 }}>Live Chronological Order Timeline</h4>
+                    {selectedOrderDetail.history.map((h) => (
+                      <div key={String(h.id)} style={{ fontSize: 13, padding: '6px 0', borderBottom: '1px dashed var(--border-color)', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                        <span><strong>{String(h.to_status)}</strong> — {String(h.note || 'Updated')}</span>
+                        <small style={{ color: 'var(--text-muted)' }}>{formatIST(String(h.created_at))}</small>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="vk-panel" style={{ borderColor: '#f59e0b' }}>
+                    <h3 style={{ marginTop: 0 }}>⚖️ Raise Complaint About Order #{ordNum}</h3>
+                    <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 0 }}>
+                      Your complaint goes directly to the concern <strong>Seller</strong> and <strong>VKSHOP Super Admin</strong>. Admin can send an official warning with details and the Seller can respond here.
+                    </p>
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!orderCompSubject.trim() || !orderCompDesc.trim()) return;
+                        setOrderCompBusy(true);
+                        setError(null);
+                        try {
+                          await apiFetch('/api/v1/customers/complaints', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                              orderId: ordId,
+                              orderNumber: ordNum,
+                              sellerId: ord.seller_id ? String(ord.seller_id) : undefined,
+                              subject: orderCompSubject.trim(),
+                              description: orderCompDesc.trim(),
+                            }),
+                          });
+                          setOrderCompSubject('');
+                          setOrderCompDesc('');
+                          await loadCustomerDashboard();
+                          flashNotice('Complaint submitted to Seller & Admin with live WhatsApp notice!');
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : 'Failed to raise complaint');
+                        } finally {
+                          setOrderCompBusy(false);
+                        }
+                      }}
+                    >
+                      <div className="vk-input-group">
+                        <label>Issue / Complaint Subject *</label>
+                        <input
+                          required
+                          value={orderCompSubject}
+                          onChange={(e) => setOrderCompSubject(e.target.value)}
+                          placeholder="e.g. Damaged item / Wrong product / Delayed delivery"
+                        />
+                      </div>
+                      <div className="vk-input-group">
+                        <label>Detailed Description *</label>
+                        <textarea
+                          rows={3}
+                          required
+                          value={orderCompDesc}
+                          onChange={(e) => setOrderCompDesc(e.target.value)}
+                          placeholder="Describe your order issue clearly for the Seller & Admin..."
+                        />
+                      </div>
+                      <button type="submit" className="vk-btn-primary" disabled={orderCompBusy}>
+                        {orderCompBusy ? 'Submitting...' : 'Submit Order Complaint to Seller & Admin'}
+                      </button>
+                    </form>
+
+                    {orderComplaints.length > 0 && (
+                      <div style={{ marginTop: 16, borderTop: '1px solid var(--border-color)', paddingTop: 12 }}>
+                        <h4 style={{ marginTop: 0 }}>Order Complaints &amp; Responses ({orderComplaints.length})</h4>
+                        {orderComplaints.map((c) => (
+                          <div key={String(c.id)} style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border-color)', marginBottom: 8 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                              <strong>{String(c.subject)}</strong>
+                              <StatusBadge status={String(c.status)} />
+                            </div>
+                            <p style={{ margin: '6px 0', fontSize: 13 }}>{String(c.description)}</p>
+                            {Boolean(c.warning_message) && (
+                              <div style={{ padding: '6px 10px', borderRadius: 8, background: '#fff7ed', color: '#9a3412', fontSize: 12.5, marginBottom: 6 }}>
+                                <strong>⚠️ Admin Warning to Seller:</strong> {String(c.warning_message)}
+                                {c.admin_details ? <div>Details: {String(c.admin_details)}</div> : null}
+                              </div>
+                            )}
+                            {Boolean(c.seller_reply) && (
+                              <div style={{ padding: '6px 10px', borderRadius: 8, background: '#ecfdf5', color: '#065f46', fontSize: 12.5 }}>
+                                <strong>💬 Seller Reply:</strong> {String(c.seller_reply)} {c.seller_replied_at ? `(${formatIST(String(c.seller_replied_at))})` : ''}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
           </div>
         )}
 
@@ -2365,7 +2905,7 @@ export function App() {
 
         {/* SELLER PORTAL */}
         {!loading && page === 'seller' && user?.role === 'seller' && (
-          <SellerPortal categories={categories} onCatalogChanged={loadBootstrap} />
+          <SellerPortal categories={categories} onCatalogChanged={loadBootstrap} onLogout={handleLogout} />
         )}
 
         {/* POLICY PAGES */}

@@ -1,4 +1,4 @@
-# VKSHOP Distributed D1 Database Architecture
+cous# VKSHOP Distributed D1 Database Architecture
 
 VKSHOP uses domain-based sharding with explicit ownership across 6 independent Cloudflare D1 SQLite databases:
 

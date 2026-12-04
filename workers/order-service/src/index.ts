@@ -548,12 +548,25 @@ export function createOrderRoutes() {
       coupon: couponRule,
     });
 
-    // Wallet & Reward Points Deductions (VKShop exact checkout deduction rules)
+    // Dynamic Admin Reward Settings + Wallet & Reward Points Deductions
+    const rewSetRow = await c.env.DB_CONTROL.prepare(
+      "SELECT setting_value_json FROM system_settings WHERE setting_key = 'reward_settings'"
+    ).first<{ setting_value_json: string }>();
+    const rewardSettings = rewSetRow?.setting_value_json
+      ? (JSON.parse(rewSetRow.setting_value_json) as {
+          enableRewards?: boolean;
+          pointsPer100Inr?: number;
+          pointValuePaise?: number;
+          maxRedeemPercent?: number;
+          minOrderForRewardsPaise?: number;
+        })
+      : { enableRewards: true, pointsPer100Inr: 1, pointValuePaise: 100, maxRedeemPercent: 100, minOrderForRewardsPaise: 0 };
+
     let remainingPayablePaise = pricing.totalPaise;
     let walletDeductionPaise = 0;
     let rewardPointsUsed = 0;
 
-    if (body.useWallet && remainingPayablePaise > 0) {
+    if ((body.useWallet || body.paymentMethod === 'wallet_points') && remainingPayablePaise > 0) {
       const wRows = await c.env.DB_CUSTOMERS.prepare(
         'SELECT amount_paise, tx_type FROM wallet_transactions WHERE customer_id = ?'
       )
@@ -567,19 +580,37 @@ export function createOrderRoutes() {
       remainingPayablePaise -= walletDeductionPaise;
     }
 
-    if (body.useRewardPoints && remainingPayablePaise > 0) {
-      const rRows = await c.env.DB_CUSTOMERS.prepare(
-        'SELECT points, tx_type FROM reward_points WHERE customer_id = ?'
-      )
-        .bind(session.sub)
-        .all<{ points: number; tx_type: 'credit' | 'debit' }>();
-      const pts = Math.max(
-        0,
-        (rRows.results ?? []).reduce((s, r) => (r.tx_type === 'credit' ? s + r.points : s - r.points), 0)
+    if ((body.useRewardPoints || body.paymentMethod === 'wallet_points') && remainingPayablePaise > 0 && rewardSettings.enableRewards !== false) {
+      const minOrd = Number(rewardSettings.minOrderForRewardsPaise ?? 0);
+      if (pricing.totalPaise < minOrd) {
+        if (body.useRewardPoints && body.paymentMethod !== 'wallet_points') {
+          // Minimum order not met for points redemption; skip points
+        }
+      } else {
+        const pointValuePaise = Math.max(10, Number(rewardSettings.pointValuePaise ?? 100));
+        const maxPct = Math.min(100, Math.max(1, Number(rewardSettings.maxRedeemPercent ?? 100)));
+        const maxRedeemPaise = Math.floor((remainingPayablePaise * maxPct) / 100);
+        const rRows = await c.env.DB_CUSTOMERS.prepare(
+          'SELECT points, tx_type FROM reward_points WHERE customer_id = ?'
+        )
+          .bind(session.sub)
+          .all<{ points: number; tx_type: 'credit' | 'debit' }>();
+        const pts = Math.max(
+          0,
+          (rRows.results ?? []).reduce((s, r) => (r.tx_type === 'credit' ? s + r.points : s - r.points), 0)
+        );
+        const ptsUsed = Math.min(pts, Math.floor(maxRedeemPaise / pointValuePaise));
+        rewardPointsUsed = ptsUsed;
+        remainingPayablePaise -= ptsUsed * pointValuePaise;
+      }
+    }
+
+    if (body.paymentMethod === 'wallet_points' && remainingPayablePaise > 0) {
+      throw new AppError(
+        `Insufficient Wallet / Reward Points balance. Remaining ${formatINR(remainingPayablePaise)} must be paid via Direct UPI or COD.`,
+        400,
+        'INSUFFICIENT_WALLET_OR_POINTS'
       );
-      const ptsUsed = Math.min(pts, Math.floor(remainingPayablePaise / 100));
-      rewardPointsUsed = ptsUsed;
-      remainingPayablePaise -= ptsUsed * 100;
     }
 
     const dbProvider: 'razorpay' | 'cashfree' | 'direct_upi' =
@@ -712,9 +743,10 @@ export function createOrderRoutes() {
         ).bind(`rpt_${crypto.randomUUID()}`, session.sub, rewardPointsUsed, orderId).run();
       }
       if (isPaidImmediately) {
-        // Credit seller & award purchase reward points atomically
+        // Credit seller & award purchase reward points according to Admin reward_settings
         await creditSellerForOrder(c.env, orderId);
-        const earned = Math.floor(pricing.subtotalPaise / 10000);
+        const ptsRate = Math.max(0, Number(rewardSettings.pointsPer100Inr ?? 1));
+        const earned = rewardSettings.enableRewards !== false ? Math.floor((pricing.subtotalPaise / 10000) * ptsRate) : 0;
         if (earned > 0) {
           await c.env.DB_CUSTOMERS.prepare(
             `INSERT INTO reward_points (id, customer_id, points, tx_type, description, order_id)
@@ -823,7 +855,7 @@ export function createOrderRoutes() {
               (SELECT osh.note FROM order_status_history osh WHERE osh.order_id = o.id ORDER BY osh.created_at DESC LIMIT 1) AS latest_status_note
        FROM orders o
        LEFT JOIN payment_verifications pv ON pv.order_id = o.id
-       WHERE o.customer_id = ?
+       WHERE o.customer_id = ? AND o.payment_channel != 'wallet_topup'
        ORDER BY o.created_at DESC LIMIT 50`
     )
       .bind(session.sub)

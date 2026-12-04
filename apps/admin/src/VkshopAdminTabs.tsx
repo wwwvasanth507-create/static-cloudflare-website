@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { formatINR, formatIST } from '@vkshop/shared';
-import { StatusBadge } from '@vkshop/ui';
+import { StatusBadge, getSessionToken } from '@vkshop/ui';
 
 export interface VkshopAdminSummary {
   stores: Array<Record<string, unknown>>;
@@ -14,6 +14,13 @@ export interface VkshopAdminSummary {
   returns: Array<Record<string, unknown>>;
   staffUsers: Array<Record<string, unknown>>;
   platformFeatures: Record<string, unknown>;
+  rewardSettings?: {
+    enableRewards?: boolean;
+    pointsPer100Inr?: number;
+    pointValuePaise?: number;
+    maxRedeemPercent?: number;
+    minOrderForRewardsPaise?: number;
+  };
   unreadNotifications: number;
   pendingWhatsappCount: number;
 }
@@ -56,11 +63,77 @@ export function VkshopAdminTabs({
   const [perStoreRate, setPerStoreRate] = useState<Record<string, string>>({});
   const [reportReply, setReportReply] = useState<Record<string, string>>({});
   const [warnText, setWarnText] = useState<Record<string, string>>({});
+  const [warnDetailsText, setWarnDetailsText] = useState<Record<string, string>>({});
+  const [warnStatusChoice, setWarnStatusChoice] = useState<Record<string, 'Investigating' | 'Resolved'>>({});
   const [waEventFilter, setWaEventFilter] = useState('ALL');
   const [waTogglesOpen, setWaTogglesOpen] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [agreementModal, setAgreementModal] = useState<{ storeId: string; storeName: string; html: string; viewedAt: string } | null>(null);
+  const [customerRewardsList, setCustomerRewardsList] = useState<Array<Record<string, unknown>> | null>(null);
+  const [grantCustId, setGrantCustId] = useState('');
+  const [grantPoints, setGrantPoints] = useState('100');
+  const [grantTxType, setGrantTxType] = useState<'credit' | 'debit'>('credit');
+  const [grantDesc, setGrantDesc] = useState('Admin Loyalty Bonus');
 
   if (!summary) return null;
+
+  const openSellerAgreement = async (storeId: string, storeName: string) => {
+    setBusyAction(true);
+    try {
+      const res = await api<{ html: string; agreementViewedAt: string }>(`/api/v1/admin/sellers/${storeId}/view-agreement`, {
+        method: 'POST',
+      });
+      setAgreementModal({ storeId, storeName, html: res.html, viewedAt: res.agreementViewedAt });
+      await onRefresh();
+      setNotice(`Viewed Legal KYC Agreement for ${storeName}. Approve/Reject unlocked.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load agreement');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const downloadSellerAgreementPdf = async (storeId: string, storeName: string) => {
+    setBusyAction(true);
+    try {
+      const token = getSessionToken();
+      const resp = await fetch(`/api/v1/admin/sellers/${encodeURIComponent(storeId)}/agreement-pdf`, {
+        credentials: 'include',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!resp.ok) throw new Error('Failed to generate Seller Agreement PDF');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `VKSHOP-Seller-Agreement-${storeName.replace(/[^a-zA-Z0-9]+/g, '-').toLowerCase()}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      await onRefresh();
+      setNotice(`Downloaded Seller Agreement PDF for ${storeName}.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'PDF download failed');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const loadCustomersForRewards = async () => {
+    setBusyAction(true);
+    try {
+      const res = await api<{ customers: Array<Record<string, unknown>> }>('/api/v1/admin/customers-rewards');
+      setCustomerRewardsList(res.customers || []);
+      if (res.customers?.length && !grantCustId) {
+        setGrantCustId(String(res.customers[0].id));
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load customer reward balances');
+    } finally {
+      setBusyAction(false);
+    }
+  };
 
   const runAction = async (fn: () => Promise<void>, okMsg: string) => {
     setBusyAction(true);
@@ -79,78 +152,177 @@ export function VkshopAdminTabs({
     const pending = summary.stores.filter((s) => s.status === 'Pending');
     return (
       <div>
+        {agreementModal && (
+          <div style={{ position: 'fixed', inset: 0, background: 'rgba(2,6,23,0.72)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+            <div style={{ background: '#fff', color: '#0f172a', borderRadius: 16, maxWidth: 920, width: '100%', maxHeight: '90vh', display: 'flex', flexDirection: 'column', overflow: 'hidden', boxShadow: '0 24px 60px rgba(0,0,0,0.45)' }}>
+              <div style={{ padding: '14px 18px', background: '#0f172a', color: '#fff', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <div>
+                  <strong>Seller Legal KYC Agreement — {agreementModal.storeName}</strong>
+                  <div style={{ fontSize: 12, color: '#94a3b8' }}>Viewed &amp; Logged: {formatIST(agreementModal.viewedAt)}</div>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="vk-btn-grad"
+                    onClick={() => void downloadSellerAgreementPdf(agreementModal.storeId, agreementModal.storeName)}
+                  >
+                    ⬇ Download PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAgreementModal(null)}
+                    style={{ background: '#334155', color: '#fff', border: 'none', borderRadius: 8, padding: '8px 12px', cursor: 'pointer', fontWeight: 700 }}
+                  >
+                    ✕ Close
+                  </button>
+                </div>
+              </div>
+              <iframe
+                title={`Agreement ${agreementModal.storeName}`}
+                srcDoc={agreementModal.html}
+                style={{ width: '100%', height: '72vh', border: 'none', background: '#fff' }}
+              />
+            </div>
+          </div>
+        )}
         {busyAction && (
           <div style={{ ...panelStyle, background: 'var(--primary-light)', color: 'var(--primary)', display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
             <span className="vk-spinner vk-spinner-sm" /> Loading &amp; updating...
           </div>
         )}
         <div style={panelStyle}>
-          <h3 style={{ marginTop: 0 }}>Pending Seller KYC Approvals ({pending.length})</h3>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
+            <h3 style={{ margin: 0 }}>Pending Seller KYC Approvals ({pending.length})</h3>
+            <small style={{ color: 'var(--text-secondary)' }}>Rule: Admin must view Seller Legal KYC Agreement first before accepting or rejecting.</small>
+          </div>
           {pending.length === 0 ? (
             <p style={{ color: 'var(--text-muted)' }}>No pending seller applications.</p>
           ) : (
-            pending.map((s) => (
-              <div key={String(s.id)} style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 0' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-                  <div>
-                    <strong>{String(s.store_name)}</strong> ({String(s.owner_email)})
-                    <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                      Aadhaar: <code>{String(s.aadhaar_number)}</code> • Phone: {String(s.store_contact)} • UPI: {String(s.upi_id)}
+            pending.map((s) => {
+              const viewed = Boolean(s.agreement_viewed_at);
+              return (
+                <div key={String(s.id)} style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 0' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                    <div>
+                      <strong>{String(s.store_name)}</strong> ({String(s.owner_email)}) {viewed ? <StatusBadge status="AGREEMENT VIEWED" /> : <StatusBadge status="VIEW AGREEMENT FIRST" />}
+                      <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                        Aadhaar: <code>{String(s.aadhaar_number)}</code> • Phone: {String(s.store_contact)} • UPI: {String(s.upi_id)}
+                      </div>
+                      <div style={{ display: 'flex', gap: 10, marginTop: 6, fontSize: 12, flexWrap: 'wrap' }}>
+                        {['aadhaar_front_key', 'aadhaar_back_key', 'photo_key', 'signature_key'].map((k) => {
+                          const val = String(s[k] || '');
+                          return val.startsWith('obj_') || val.startsWith('bkt') ? (
+                            <a key={k} href={`/api/v1/storage/objects/${val}`} target="_blank" rel="noreferrer" style={{ color: 'var(--primary)' }}>
+                              View {k.replace('_key', '')} ↗
+                            </a>
+                          ) : null;
+                        })}
+                      </div>
                     </div>
-                    <div style={{ display: 'flex', gap: 10, marginTop: 6, fontSize: 12 }}>
-                      {['aadhaar_front_key', 'aadhaar_back_key', 'photo_key', 'signature_key'].map((k) => {
-                        const val = String(s[k] || '');
-                        return val.startsWith('obj_') || val.startsWith('bkt') ? (
-                          <a key={k} href={`/api/v1/storage/objects/${val}`} target="_blank" rel="noreferrer" style={{ color: 'var(--primary)' }}>
-                            View {k.replace('_key', '')} ↗
-                          </a>
-                        ) : null;
-                      })}
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => void openSellerAgreement(String(s.id), String(s.store_name))}
+                        style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid var(--primary)', background: 'var(--primary-light)', color: 'var(--primary)', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        📄 {viewed ? 'Review Agreement' : 'View Agreement (Required)'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void downloadSellerAgreementPdf(String(s.id), String(s.store_name))}
+                        style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid var(--border-color)', background: 'var(--bg-tertiary)', color: 'var(--text-primary)', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        ⬇ PDF
+                      </button>
+                      <button
+                        type="button"
+                        className="vk-btn-grad"
+                        disabled={!viewed}
+                        title={viewed ? 'Approve Seller' : 'View Legal KYC Agreement first'}
+                        onClick={() => runAction(() => api(`/api/v1/admin/sellers/${String(s.id)}/approve`, { method: 'POST' }), `Approved ${String(s.store_name)} & sent WhatsApp notice!`)}
+                      >
+                        {viewed ? 'Approve Seller' : '🔒 Approve'}
+                      </button>
+                      <button
+                        type="button"
+                        className="vk-btn-solar"
+                        disabled={!viewed}
+                        title={viewed ? 'Reject Seller' : 'View Legal KYC Agreement first'}
+                        onClick={() => {
+                          const reason = window.prompt('Rejection reason for seller & WhatsApp notification:', 'KYC verification failed') ?? '';
+                          if (!reason.trim()) return;
+                          void runAction(
+                            () =>
+                              api(`/api/v1/admin/sellers/${String(s.id)}/reject`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ status: 'Rejected', reason: reason.trim() }),
+                              }),
+                            'Seller rejected & notified on WhatsApp.'
+                          );
+                        }}
+                      >
+                        {viewed ? 'Reject' : '🔒 Reject'}
+                      </button>
                     </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <button
-                      type="button"
-                      className="vk-btn-grad"
-                      onClick={() => runAction(() => api(`/api/v1/admin/sellers/${String(s.id)}/approve`, { method: 'POST' }), `Approved ${String(s.store_name)}!`)}
-                    >
-                      Approve Seller
-                    </button>
-                    <button
-                      type="button"
-                      className="vk-btn-solar"
-                      onClick={() =>
-                        runAction(
-                          () =>
-                            api(`/api/v1/admin/sellers/${String(s.id)}/reject`, {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ status: 'Rejected', reason: 'KYC verification failed' }),
-                            }),
-                          'Seller rejected.'
-                        )
-                      }
-                    >
-                      Reject
-                    </button>
                   </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 
         <div style={panelStyle}>
-          <h3 style={{ marginTop: 0 }}>All Seller Stores ({summary.stores.length})</h3>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+            <h3 style={{ margin: 0 }}>All Seller Stores ({summary.stores.length})</h3>
+            <button
+              type="button"
+              className="vk-btn-grad"
+              onClick={() =>
+                runAction(
+                  () => api('/api/v1/admin/sellers/weekly-sales-whatsapp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }),
+                  'Weekly Sales summaries queued/sent on WhatsApp to all approved sellers!'
+                )
+              }
+            >
+              📊 Send Weekly Sales to All Sellers (WhatsApp)
+            </button>
+          </div>
           {summary.stores.map((s) => (
             <div key={String(s.id)} style={{ borderBottom: '1px solid var(--border-color)', padding: '10px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
               <div>
                 <strong>{String(s.store_name)}</strong> — <StatusBadge status={String(s.status)} />
                 <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
                   Sales: {formatINR(Number(s.total_sales_paise ?? 0))} • Rate: {String(s.commission_percentage)}% • Commission Due: {formatINR(Number(s.commissionDuePaise ?? 0))}
+                  {s.agreement_viewed_at ? ` • Agreement Logged` : ''}
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={() => void openSellerAgreement(String(s.id), String(s.store_name))}
+                >
+                  📄 View Agreement
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void downloadSellerAgreementPdf(String(s.id), String(s.store_name))}
+                >
+                  ⬇ Agreement PDF
+                </button>
+                {s.status === 'Approved' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      runAction(
+                        () => api('/api/v1/admin/sellers/weekly-sales-whatsapp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ storeId: String(s.id) }) }),
+                        `Weekly Sales sent to ${String(s.store_name)} on WhatsApp!`
+                      )
+                    }
+                  >
+                    📱 Weekly Sales WA
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() =>
@@ -161,7 +333,7 @@ export function VkshopAdminTabs({
                           headers: { 'Content-Type': 'application/json' },
                           body: JSON.stringify({ status: s.status === 'Suspended' ? 'Approved' : 'Suspended', reason: 'Admin action' }),
                         }),
-                      'Seller status updated.'
+                      'Seller status updated & sent on WhatsApp.'
                     )
                   }
                 >
@@ -418,10 +590,22 @@ export function VkshopAdminTabs({
                               RETURN_APPROVED: true,
                               RETURN_REJECTED: true,
                               REFUNDED: true,
+                              SELLER_APPROVED: true,
+                              SELLER_REJECTED: true,
+                              SELLER_SUSPENDED: true,
+                              COMPLAINT_RAISED: true,
+                              COMPLAINT_WARNING_ADMIN: true,
+                              COMPLAINT_SELLER_REPLY: true,
+                              NEW_PRODUCT_ADDED: true,
+                              WEEKLY_SELLER_SALES: true,
+                              WALLET_TOPUP_SUBMITTED: true,
+                              WALLET_TOPUP_APPROVED: true,
+                              WALLET_TOPUP_REJECTED: true,
+                              REWARD_POINTS_ADJUSTED: true,
                             },
                           }),
                         }),
-                      'All 19 WhatsApp live activity triggers enabled!'
+                      'All 31 WhatsApp live activity triggers enabled!'
                     )
                   }
                 >
@@ -641,37 +825,83 @@ export function VkshopAdminTabs({
         </div>
 
         <div style={panelStyle}>
-          <h3 style={{ marginTop: 0 }}>Customer Complaints ({summary.complaints.length})</h3>
-          {summary.complaints.map((c) => (
-            <div key={String(c.id)} style={{ borderBottom: '1px solid var(--border-color)', padding: '10px 0' }}>
-              <strong>{String(c.subject)}</strong> by {String(c.customer_name)} <StatusBadge status={String(c.status)} />
-              <div style={{ fontSize: 13 }}>{String(c.description)}</div>
-              <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
-                <input
-                  placeholder="Warning / Resolution message..."
-                  value={warnText[String(c.id)] ?? ''}
-                  onChange={(e) => setWarnText((prev) => ({ ...prev, [String(c.id)]: e.target.value }))}
-                  style={{ flex: 1, padding: 6 }}
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    runAction(
-                      () =>
-                        api(`/api/v1/admin/complaints/${String(c.id)}/warn`, {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ warningMessage: warnText[String(c.id)] || 'Compliance warning issued' }),
-                        }),
-                      'Complaint resolved & seller notified!'
-                    )
-                  }
-                >
-                  Warn Seller &amp; Resolve
-                </button>
+          <h3 style={{ marginTop: 0 }}>Customer Order Complaints &amp; Seller Warnings ({summary.complaints.length})</h3>
+          {summary.complaints.map((c) => {
+            const cid = String(c.id);
+            return (
+              <div key={cid} style={{ borderBottom: '1px solid var(--border-color)', padding: '12px 0' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                  <strong>{String(c.subject)}</strong>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    {c.order_number ? <span style={{ fontSize: 12, color: 'var(--primary)', fontWeight: 700 }}>Order: {String(c.order_number)}</span> : null}
+                    <StatusBadge status={String(c.status)} />
+                  </div>
+                </div>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                  Customer: {String(c.customer_name)} {c.seller_id ? `• Seller ID: ${String(c.seller_id)}` : ''}
+                </div>
+                <div style={{ fontSize: 13.5, marginTop: 6 }}>{String(c.description)}</div>
+                {Boolean(c.warning_message) && (
+                  <div style={{ marginTop: 6, padding: '8px 10px', borderRadius: 8, background: 'rgba(245, 158, 11, 0.12)', fontSize: 12.5 }}>
+                    <strong>Admin Warning Sent:</strong> {String(c.warning_message)}
+                    {c.admin_details ? <div style={{ marginTop: 3 }}>Details: {String(c.admin_details)}</div> : null}
+                  </div>
+                )}
+                {Boolean(c.seller_reply) && (
+                  <div style={{ marginTop: 6, padding: '8px 10px', borderRadius: 8, background: 'rgba(16, 185, 129, 0.12)', fontSize: 12.5 }}>
+                    <strong>Seller Reply:</strong> {String(c.seller_reply)} {c.seller_replied_at ? `(${formatIST(String(c.seller_replied_at))})` : ''}
+                  </div>
+                )}
+                <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <input
+                      placeholder="Warning / Action message to Seller..."
+                      value={warnText[cid] ?? ''}
+                      onChange={(e) => setWarnText((prev) => ({ ...prev, [cid]: e.target.value }))}
+                      style={{ flex: '1 1 240px', padding: 7 }}
+                    />
+                    <select
+                      value={warnStatusChoice[cid] || 'Investigating'}
+                      onChange={(e) => setWarnStatusChoice((prev) => ({ ...prev, [cid]: e.target.value as 'Investigating' | 'Resolved' }))}
+                      style={{ padding: 7 }}
+                    >
+                      <option value="Investigating">Await Seller Reply (Investigating)</option>
+                      <option value="Resolved">Mark Resolved</option>
+                    </select>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <input
+                      placeholder="Detailed Admin Notes / Policy Reference / Deadline for Seller..."
+                      value={warnDetailsText[cid] ?? ''}
+                      onChange={(e) => setWarnDetailsText((prev) => ({ ...prev, [cid]: e.target.value }))}
+                      style={{ flex: '1 1 280px', padding: 7 }}
+                    />
+                    <button
+                      type="button"
+                      className="vk-btn-solar"
+                      onClick={() =>
+                        runAction(
+                          () =>
+                            api(`/api/v1/admin/complaints/${cid}/warn`, {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                warningMessage: warnText[cid] || 'Compliance warning issued — please investigate and reply.',
+                                adminDetails: warnDetailsText[cid] || undefined,
+                                status: warnStatusChoice[cid] || 'Investigating',
+                              }),
+                            }),
+                          'Admin warning & details sent to Seller & Customer!'
+                        )
+                      }
+                    >
+                      Send Warning &amp; Details to Seller
+                    </button>
+                  </div>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     );
@@ -732,6 +962,82 @@ export function VkshopAdminTabs({
               </button>
             </div>
           ))}
+        </div>
+
+        <div style={panelStyle}>
+          <h3 style={{ marginTop: 0 }}>🎁 Customer Rewards &amp; Loyalty Points Control</h3>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const fd = new FormData(e.currentTarget);
+              void runAction(
+                () =>
+                  api('/api/v1/admin/rewards/settings', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      enableRewards: fd.get('enableRewards') === 'on',
+                      pointsPer100Inr: Number(fd.get('pointsPer100Inr') ?? 10),
+                      pointValuePaise: Number(fd.get('pointValuePaise') ?? 100),
+                      maxRedeemPercent: Number(fd.get('maxRedeemPercent') ?? 100),
+                      minOrderForRewardsPaise: Number(fd.get('minOrderForRewardsInr') ?? 0) * 100,
+                    }),
+                  }),
+                'Reward & Points rules saved live!'
+              );
+            }}
+            style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center', marginBottom: 16 }}
+          >
+            <label><input type="checkbox" name="enableRewards" defaultChecked={summary.rewardSettings?.enableRewards !== false} /> Enable Reward Points</label>
+            <label>Earn Pts / ₹100: <input type="number" min={0} max={1000} name="pointsPer100Inr" defaultValue={Number(summary.rewardSettings?.pointsPer100Inr ?? 10)} style={{ width: 70 }} /></label>
+            <label>1 Pt Value (paise): <input type="number" min={1} max={10000} name="pointValuePaise" defaultValue={Number(summary.rewardSettings?.pointValuePaise ?? 100)} style={{ width: 80 }} /></label>
+            <label>Max Redeem %: <input type="number" min={0} max={100} name="maxRedeemPercent" defaultValue={Number(summary.rewardSettings?.maxRedeemPercent ?? 100)} style={{ width: 70 }} /></label>
+            <label>Min Order ₹: <input type="number" min={0} name="minOrderForRewardsInr" defaultValue={Math.round(Number(summary.rewardSettings?.minOrderForRewardsPaise ?? 0) / 100)} style={{ width: 80 }} /></label>
+            <button type="submit" className="vk-btn-grad">Save Reward Rules</button>
+          </form>
+
+          <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+              <strong>Grant / Adjust Points to a Customer</strong>
+              <button type="button" onClick={() => void loadCustomersForRewards()}>
+                🔄 {customerRewardsList ? 'Refresh Customer Balances' : 'Load Customer Balances'}
+              </button>
+            </div>
+            {customerRewardsList && (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <select value={grantCustId} onChange={(e) => setGrantCustId(e.target.value)} style={{ padding: 7, minWidth: 240 }}>
+                  {customerRewardsList.map((cu) => (
+                    <option key={String(cu.id)} value={String(cu.id)}>
+                      {String(cu.full_name)} ({String(cu.email)}) — {String(cu.rewardPoints)} pts | Wallet {formatINR(Number(cu.walletBalancePaise || 0))}
+                    </option>
+                  ))}
+                </select>
+                <select value={grantTxType} onChange={(e) => setGrantTxType(e.target.value as 'credit' | 'debit')} style={{ padding: 7 }}>
+                  <option value="credit">+ Award Points</option>
+                  <option value="debit">- Deduct Points</option>
+                </select>
+                <input type="number" min={1} value={grantPoints} onChange={(e) => setGrantPoints(e.target.value)} placeholder="Points" style={{ width: 90, padding: 7 }} />
+                <input value={grantDesc} onChange={(e) => setGrantDesc(e.target.value)} placeholder="Reason / Campaign" style={{ flex: '1 1 200px', padding: 7 }} />
+                <button
+                  type="button"
+                  className="vk-btn-grad"
+                  disabled={!grantCustId}
+                  onClick={() =>
+                    runAction(async () => {
+                      await api(`/api/v1/admin/customers/${encodeURIComponent(grantCustId)}/rewards`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ points: Number(grantPoints), txType: grantTxType, description: grantDesc }),
+                      });
+                      await loadCustomersForRewards();
+                    }, 'Customer reward points updated & sent on WhatsApp!')
+                  }
+                >
+                  Apply Points
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         <div style={panelStyle}>

@@ -302,6 +302,7 @@ export function createSellerRoutes() {
       verifiersRes,
       commRes,
       reportsRes,
+      complaintsRes,
     ] = await Promise.all([
       c.env.DB_CATALOG.prepare('SELECT * FROM products WHERE seller_id = ? AND is_active = 1 ORDER BY created_at DESC').bind(storeId).all(),
       c.env.DB_CATALOG.prepare(
@@ -352,6 +353,9 @@ export function createSellerRoutes() {
       ).bind(storeId).all(),
       c.env.DB_CONTROL.prepare(
         'SELECT * FROM commission_reports WHERE store_id = ? ORDER BY created_at DESC LIMIT 30'
+      ).bind(storeId).all(),
+      c.env.DB_CONTROL.prepare(
+        'SELECT * FROM complaints WHERE seller_id = ? ORDER BY created_at DESC LIMIT 50'
       ).bind(storeId).all(),
     ]);
 
@@ -417,6 +421,23 @@ export function createSellerRoutes() {
     ).first<{ public_config_json: string }>();
     const adminUpiConfig = adminUpiRow ? (JSON.parse(adminUpiRow.public_config_json) as { upiId?: string }) : { upiId: 'vkshop@upi' };
 
+    const rawComplaints = (complaintsRes.results ?? []) as Array<Record<string, unknown>>;
+    const compOrderIds = Array.from(new Set(rawComplaints.map((cmp) => cmp.order_id).filter(Boolean).map(String)));
+    const orderNumById = new Map<string, string>(orders.map((o) => [String(o.id), String(o.order_number || '')]));
+    const missingOrderIds = compOrderIds.filter((oid) => !orderNumById.has(oid));
+    if (missingOrderIds.length > 0) {
+      const ordNumRows = await c.env.DB_ORDERS.prepare(
+        `SELECT id, order_number FROM orders WHERE id IN (${missingOrderIds.map(() => '?').join(',')})`
+      )
+        .bind(...missingOrderIds)
+        .all<{ id: string; order_number: string }>();
+      for (const r of ordNumRows.results ?? []) orderNumById.set(r.id, r.order_number);
+    }
+    const enrichedComplaints = rawComplaints.map((cmp) => ({
+      ...cmp,
+      order_number: cmp.order_id ? (orderNumById.get(String(cmp.order_id)) ?? null) : null,
+    }));
+
     return c.json(
       okEnvelope(
         {
@@ -447,6 +468,7 @@ export function createSellerRoutes() {
           verifiers: verifiersRes.results ?? [],
           commissionPayments: commRes.results ?? [],
           commissionReports: reportsRes.results ?? [],
+          complaints: enrichedComplaints,
         },
         c.get('requestId')
       )
@@ -584,7 +606,25 @@ export function createSellerRoutes() {
         .run();
     }
 
-    await syncCatalogToR2Snapshot(c.env);
+    await Promise.all([
+      syncCatalogToR2Snapshot(c.env),
+      publishRealtimeEvent(c.env, 'public', 'CATALOG_UPDATED', { productId: id, sellerId: store.id }),
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'NEW_PRODUCT_ADDED',
+        orderId: id,
+        orderNumber: sku,
+        customerName: String(store.store_name || 'Seller'),
+        customerPhone: store.store_contact ? String(store.store_contact) : '',
+        sellerId: String(store.id),
+        messageText: `VKSHOP New Product Listed!\nStore: ${store.store_name}\nProduct: ${body.titleEn.trim()}\nSKU: ${sku}\nPrice: ${formatINR(pricePaise)}\nStock: ${Math.max(0, body.initialStock ?? 10)} units`,
+        metadata: { productId: id, sku, sellerId: store.id, pricePaise },
+        notifyAdminBell: {
+          title: `New Product: ${body.titleEn.trim()}`,
+          message: `Added by ${store.store_name} at ${formatINR(pricePaise)}`,
+          notifType: 'new_product',
+        },
+      }),
+    ]);
     return c.json(okEnvelope({ id, slug, sku }, c.get('requestId')), 201);
   });
 
@@ -1410,6 +1450,114 @@ export function createSellerRoutes() {
       .run();
     if ((res.meta.changes ?? 0) === 0) throw new AppError('Verifier not found.', 404, 'NOT_FOUND');
     return c.json(okEnvelope({ deleted: true }, c.get('requestId')));
+  });
+
+  // Seller Reply to Order Complaint / Admin Warning
+  app.post('/seller/complaints/:id/reply', async (c) => {
+    const { store } = await requireApprovedSeller(c);
+    const body = (await c.req.json()) as { reply: string; status?: 'Investigating' | 'Resolved' };
+    const replyText = body.reply?.trim();
+    if (!replyText) throw new AppError('Reply message cannot be empty.', 400, 'INVALID_REPLY');
+
+    const comp = await c.env.DB_CONTROL.prepare('SELECT * FROM complaints WHERE id = ? AND seller_id = ?')
+      .bind(c.req.param('id'), store.id)
+      .first<Record<string, unknown>>();
+    if (!comp) throw new AppError('Complaint not found for your store.', 404, 'NOT_FOUND');
+
+    const nextStatus = body.status === 'Resolved' ? 'Resolved' : 'Investigating';
+    const repliedAt = new Date().toISOString();
+    await c.env.DB_CONTROL.prepare(
+      'UPDATE complaints SET seller_reply = ?, seller_replied_at = ?, status = ? WHERE id = ?'
+    )
+      .bind(replyText, repliedAt, nextStatus, String(comp.id))
+      .run();
+
+    const customerId = comp.customer_id ? String(comp.customer_id) : null;
+    const tasks: Promise<unknown>[] = [
+      publishRealtimeEvent(c.env, 'admin:all', 'COMPLAINT_UPDATED', {
+        complaintId: comp.id,
+        sellerId: store.id,
+        sellerReply: replyText,
+        status: nextStatus,
+      }),
+      publishRealtimeEvent(c.env, `seller:${store.id}`, 'COMPLAINT_UPDATED', {
+        complaintId: comp.id,
+        sellerReply: replyText,
+        status: nextStatus,
+      }),
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'COMPLAINT_SELLER_REPLY',
+        orderId: String(comp.order_id || comp.id),
+        orderNumber: String(comp.order_number || comp.id),
+        customerId,
+        customerName: String(comp.customer_name || store.store_name || 'Customer'),
+        customerPhone: comp.customer_phone ? String(comp.customer_phone) : store.store_contact ? String(store.store_contact) : '',
+        sellerId: String(store.id),
+        messageText: `VKSHOP Seller Reply on Complaint (${comp.order_number || comp.id})\nStore: ${store.store_name}\nReply: ${replyText}\nStatus: ${nextStatus}`,
+        metadata: { complaintId: comp.id, sellerId: store.id, status: nextStatus },
+        notifyAdminBell: {
+          title: `Seller Reply: ${store.store_name}`,
+          message: `Replied on ${comp.order_number || comp.id}: ${replyText.slice(0, 120)}`,
+          notifType: 'complaint_reply',
+        },
+      }),
+    ];
+    if (customerId) {
+      tasks.push(
+        publishRealtimeEvent(c.env, `customer:${customerId}`, 'COMPLAINT_UPDATED', {
+          complaintId: comp.id,
+          sellerReply: replyText,
+          sellerRepliedAt: repliedAt,
+          status: nextStatus,
+        })
+      );
+    }
+    await Promise.all(tasks);
+    return c.json(okEnvelope({ id: comp.id, sellerReply: replyText, sellerRepliedAt: repliedAt, status: nextStatus }, c.get('requestId')));
+  });
+
+  // Seller Self-Trigger Weekly Sales Summary on WhatsApp
+  app.post('/seller/weekly-sales-whatsapp', async (c) => {
+    const { store } = await requireApprovedSeller(c);
+    const sinceIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const agg = await c.env.DB_ORDERS.prepare(
+      `SELECT COUNT(DISTINCT o.id) AS order_count,
+              COALESCE(SUM(oi.line_total_paise), 0) AS gross_paise
+       FROM order_items oi
+       JOIN orders o ON o.id = oi.order_id
+       WHERE COALESCE(oi.seller_id, o.seller_id) = ?
+         AND o.created_at >= ?
+         AND o.order_status NOT IN ('CANCELLED')
+         AND o.payment_channel != 'wallet_topup'`
+    )
+      .bind(store.id, sinceIso)
+      .first<{ order_count: number; gross_paise: number }>();
+
+    const orderCount = Number(agg?.order_count ?? 0);
+    const grossPaise = Number(agg?.gross_paise ?? 0);
+    const commissionDuePaise = calculateCommissionDuePaise({
+      total_sales_paise: Number(store.total_sales_paise ?? 0),
+      sales_at_last_commission_paise: Number(store.sales_at_last_commission_paise ?? 0),
+      commission_percentage: Number(store.commission_percentage ?? 10),
+      commission_carryover_paise: Number(store.commission_carryover_paise ?? 0),
+    });
+
+    await enqueueLiveWhatsAppActivity(c.env, {
+      eventType: 'WEEKLY_SELLER_SALES',
+      orderId: `weekly-${store.id}-${sinceIso.slice(0, 10)}`,
+      orderNumber: `WEEKLY-${sinceIso.slice(0, 10)}`,
+      customerName: String(store.store_name || 'Seller'),
+      customerPhone: store.store_contact ? String(store.store_contact) : '',
+      sellerId: String(store.id),
+      messageText: `VKSHOP Weekly Sales Report (${store.store_name})\nPeriod: Last 7 Days\nOrders: ${orderCount}\n7-Day Gross Sales: ${formatINR(grossPaise)}\nLifetime Sales: ${formatINR(Number(store.total_sales_paise ?? 0))}\nCommission Due: ${formatINR(commissionDuePaise)}`,
+      metadata: { storeId: store.id, orderCount, grossPaise, commissionDuePaise },
+      notifyAdminBell: {
+        title: `Weekly Sales WA: ${store.store_name}`,
+        message: `${orderCount} orders | ${formatINR(grossPaise)} in last 7 days`,
+        notifType: 'weekly_sales',
+      },
+    });
+    return c.json(okEnvelope({ dispatched: true, orderCount, grossPaise, commissionDuePaise }, c.get('requestId')));
   });
 
   // Seller Feedback to Admin

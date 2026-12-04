@@ -76,6 +76,10 @@ describe('VKShop Complete Order, Live Admin UPI, Checkout Toggles, Two-Stage Ver
       }),
     });
     const { data: sellerReg } = (await sReg.json()) as { data: { storeId: string; token: string } };
+    await request(`/api/v1/admin/sellers/${sellerReg.storeId}/view-agreement`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminAuth.token}` },
+    });
     await request(`/api/v1/admin/sellers/${sellerReg.storeId}/approve`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${adminAuth.token}` },

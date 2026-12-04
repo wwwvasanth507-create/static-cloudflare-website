@@ -11,6 +11,74 @@ import {
   invalidateWhatsAppConfigCache,
 } from '../../notification-service/src/whatsapp.ts';
 import { createStorageRouter } from '../../storage-service/src/index.ts';
+import { buildSellerAgreementHtml, buildSellerAgreementPdf } from './seller-agreement.ts';
+
+const DEFAULT_REWARD_SETTINGS = {
+  enableRewards: true,
+  pointsPer100Inr: 10,
+  pointValuePaise: 100,
+  maxRedeemPercent: 100,
+  minOrderForRewardsPaise: 0,
+};
+
+export async function dispatchWeeklySellerSalesWhatsApp(
+  env: VkshopEnv,
+  targetStoreId?: string | null
+): Promise<{ sentCount: number; summaries: Array<{ storeId: string; storeName: string; orderCount: number; grossPaise: number }> }> {
+  const sinceIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const storesRes = targetStoreId
+    ? await env.DB_CONTROL.prepare("SELECT * FROM store_profiles WHERE id = ? AND status = 'Approved'").bind(targetStoreId).all<Record<string, unknown>>()
+    : await env.DB_CONTROL.prepare("SELECT * FROM store_profiles WHERE status = 'Approved' AND is_active = 1").all<Record<string, unknown>>();
+  const stores = storesRes.results ?? [];
+  const salesRes = await env.DB_ORDERS.prepare(
+    `SELECT COALESCE(oi.seller_id, o.seller_id) AS sid,
+            COUNT(DISTINCT o.id) AS order_count,
+            COALESCE(SUM(oi.line_total_paise), 0) AS gross_paise
+     FROM order_items oi
+     JOIN orders o ON o.id = oi.order_id
+     WHERE o.created_at >= ?
+       AND o.order_status NOT IN ('CANCELLED')
+       AND o.payment_channel != 'wallet_topup'
+     GROUP BY COALESCE(oi.seller_id, o.seller_id)`
+  )
+    .bind(sinceIso)
+    .all<{ sid: string | null; order_count: number; gross_paise: number }>();
+
+  const salesMap = new Map<string, { orderCount: number; grossPaise: number }>();
+  for (const r of salesRes.results ?? []) {
+    if (r.sid) salesMap.set(r.sid, { orderCount: Number(r.order_count || 0), grossPaise: Number(r.gross_paise || 0) });
+  }
+
+  const summaries: Array<{ storeId: string; storeName: string; orderCount: number; grossPaise: number }> = [];
+  for (const store of stores) {
+    const storeId = String(store.id);
+    const storeName = String(store.store_name || storeId);
+    const agg = salesMap.get(storeId) ?? { orderCount: 0, grossPaise: 0 };
+    const commissionDuePaise = calculateCommissionDuePaise({
+      total_sales_paise: Number(store.total_sales_paise ?? 0),
+      sales_at_last_commission_paise: Number(store.sales_at_last_commission_paise ?? 0),
+      commission_percentage: Number(store.commission_percentage ?? 10),
+      commission_carryover_paise: Number(store.commission_carryover_paise ?? 0),
+    });
+    summaries.push({ storeId, storeName, orderCount: agg.orderCount, grossPaise: agg.grossPaise });
+    await enqueueLiveWhatsAppActivity(env, {
+      eventType: 'WEEKLY_SELLER_SALES',
+      orderId: `weekly-${storeId}-${sinceIso.slice(0, 10)}`,
+      orderNumber: `WEEKLY-${sinceIso.slice(0, 10)}`,
+      customerName: storeName,
+      customerPhone: store.store_contact ? String(store.store_contact) : '',
+      sellerId: storeId,
+      messageText: `VKSHOP Weekly Sales Report (${storeName})\nPeriod: Last 7 Days\nOrders: ${agg.orderCount}\n7-Day Gross Sales: ${formatINR(agg.grossPaise)}\nLifetime Sales: ${formatINR(Number(store.total_sales_paise ?? 0))}\nCommission Due: ${formatINR(commissionDuePaise)}`,
+      metadata: { storeId, storeName, ...agg, commissionDuePaise },
+      notifyAdminBell: {
+        title: `Weekly Sales WA: ${storeName}`,
+        message: `${agg.orderCount} orders | ${formatINR(agg.grossPaise)} in last 7 days`,
+        notifType: 'weekly_sales',
+      },
+    });
+  }
+  return { sentCount: summaries.length, summaries };
+}
 
 function slugify(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
@@ -52,6 +120,7 @@ export function createAdminRoutes() {
       returnsRes,
       subAdminsRes,
       featuresRow,
+      rewardSettingsRow,
       notifCountRow,
       waPendingRow,
       recentOrdersRes,
@@ -79,6 +148,7 @@ export function createAdminRoutes() {
          FROM admin_users WHERE staff_type = 'sub_admin' OR role_code IN ('admin', 'payment_verifier') ORDER BY created_at DESC`
       ).all(),
       c.env.DB_CONTROL.prepare("SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'").first<{ setting_value_json: string }>(),
+      c.env.DB_CONTROL.prepare("SELECT setting_value_json FROM system_settings WHERE setting_key = 'reward_settings'").first<{ setting_value_json: string }>(),
       c.env.DB_CONTROL.prepare('SELECT COUNT(*) AS cnt FROM admin_notifications WHERE is_read = 0').first<{ cnt: number }>(),
       c.env.DB_CONTROL.prepare("SELECT COUNT(*) AS cnt FROM whatsapp_messages WHERE status = 'PENDING'").first<{ cnt: number }>(),
       c.env.DB_ORDERS.prepare("SELECT total_paise, created_at, order_status FROM orders WHERE order_status != 'CANCELLED' ORDER BY created_at DESC LIMIT 200").all(),
@@ -94,6 +164,22 @@ export function createAdminRoutes() {
       }),
     }));
 
+    const rawComplaints = (complaintsRes.results ?? []) as Array<Record<string, unknown>>;
+    const compOrderIds = Array.from(new Set(rawComplaints.map((cmp) => cmp.order_id).filter(Boolean).map(String)));
+    const compOrderNumMap = new Map<string, string>();
+    if (compOrderIds.length > 0) {
+      const ordRows = await c.env.DB_ORDERS.prepare(
+        `SELECT id, order_number FROM orders WHERE id IN (${compOrderIds.map(() => '?').join(',')})`
+      )
+        .bind(...compOrderIds)
+        .all<{ id: string; order_number: string }>();
+      for (const r of ordRows.results ?? []) compOrderNumMap.set(r.id, r.order_number);
+    }
+    const enrichedComplaints = rawComplaints.map((cmp) => ({
+      ...cmp,
+      order_number: cmp.order_id ? (compOrderNumMap.get(String(cmp.order_id)) ?? null) : null,
+    }));
+
     return c.json(
       okEnvelope(
         {
@@ -104,10 +190,13 @@ export function createAdminRoutes() {
           feedbacks: feedbackRes.results ?? [],
           commissionPayments: commPayRes.results ?? [],
           commissionReports: commRptRes.results ?? [],
-          complaints: complaintsRes.results ?? [],
+          complaints: enrichedComplaints,
           returns: returnsRes.results ?? [],
           staffUsers: subAdminsRes.results ?? [],
           platformFeatures: featuresRow ? JSON.parse(featuresRow.setting_value_json) : {},
+          rewardSettings: rewardSettingsRow
+            ? { ...DEFAULT_REWARD_SETTINGS, ...(JSON.parse(rewardSettingsRow.setting_value_json) as Record<string, unknown>) }
+            : DEFAULT_REWARD_SETTINGS,
           unreadNotifications: notifCountRow?.cnt ?? 0,
           pendingWhatsappCount: waPendingRow?.cnt ?? 0,
           recentOrdersSample: recentOrdersRes.results ?? [],
@@ -117,10 +206,100 @@ export function createAdminRoutes() {
     );
   });
 
-  // Seller KYC Approval / Rejection / Suspension
+  // Seller Legal KYC Agreement (View First Gate + Anytime Downloadable PDF)
+  app.get('/admin/sellers/:id/agreement-pdf', async (c) => {
+    const actor = requireAdminPerm(c.get('session'), 'sellers:*');
+    const storeId = c.req.param('id');
+    const store = await c.env.DB_CONTROL.prepare('SELECT * FROM store_profiles WHERE id = ?')
+      .bind(storeId)
+      .first<Record<string, unknown>>();
+    if (!store) throw new AppError('Seller store not found.', 404, 'STORE_NOT_FOUND');
+
+    const viewedAt = new Date().toISOString();
+    await c.env.DB_CONTROL.batch([
+      c.env.DB_CONTROL.prepare(
+        `UPDATE store_profiles
+         SET agreement_viewed_at = COALESCE(agreement_viewed_at, ?),
+             agreement_viewed_by = COALESCE(agreement_viewed_by, ?),
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?`
+      ).bind(viewedAt, actor.name || actor.email || actor.sub, storeId),
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
+         VALUES (?, ?, ?, 'SELLER_AGREEMENT_VIEWED', 'store_profile', ?, ?)`
+      ).bind(`aud_${crypto.randomUUID()}`, actor.sub, actor.role, storeId, JSON.stringify({ format: c.req.query('format') || 'pdf' })),
+    ]);
+
+    const format = (c.req.query('format') || 'pdf').toLowerCase();
+    const viewerLabel = actor.name || actor.email || actor.sub;
+    if (format === 'html') {
+      const html = buildSellerAgreementHtml(store, viewerLabel);
+      return new Response(html, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      });
+    }
+    if (format === 'json') {
+      const html = buildSellerAgreementHtml(store, viewerLabel);
+      return c.json(okEnvelope({ storeId, agreementViewedAt: String(store.agreement_viewed_at || viewedAt), html }, c.get('requestId')));
+    }
+
+    const pdfBytes = buildSellerAgreementPdf(store, viewerLabel);
+    const safeSlug = slugify(String(store.store_slug || store.store_name || storeId)) || 'seller';
+    const pdfBuf = pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength) as ArrayBuffer;
+    return new Response(pdfBuf, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="VKSHOP-Seller-Agreement-${safeSlug}.pdf"`,
+        'Cache-Control': 'no-store',
+      },
+    });
+  });
+
+  app.post('/admin/sellers/:id/view-agreement', async (c) => {
+    const actor = requireAdminPerm(c.get('session'), 'sellers:*');
+    const storeId = c.req.param('id');
+    const store = await c.env.DB_CONTROL.prepare('SELECT * FROM store_profiles WHERE id = ?')
+      .bind(storeId)
+      .first<Record<string, unknown>>();
+    if (!store) throw new AppError('Seller store not found.', 404, 'STORE_NOT_FOUND');
+
+    const viewedAt = String(store.agreement_viewed_at || new Date().toISOString());
+    const viewerLabel = String(store.agreement_viewed_by || actor.name || actor.email || actor.sub);
+    await c.env.DB_CONTROL.batch([
+      c.env.DB_CONTROL.prepare(
+        `UPDATE store_profiles
+         SET agreement_viewed_at = COALESCE(agreement_viewed_at, ?),
+             agreement_viewed_by = COALESCE(agreement_viewed_by, ?),
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?`
+      ).bind(viewedAt, viewerLabel, storeId),
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
+         VALUES (?, ?, ?, 'SELLER_AGREEMENT_VIEWED', 'store_profile', ?, '{}')`
+      ).bind(`aud_${crypto.randomUUID()}`, actor.sub, actor.role, storeId),
+    ]);
+    const html = buildSellerAgreementHtml(store, viewerLabel);
+    return c.json(okEnvelope({ storeId, agreementViewedAt: viewedAt, agreementViewedBy: viewerLabel, html }, c.get('requestId')));
+  });
+
+  // Seller KYC Approval / Rejection / Suspension (Requires Legal Agreement First-View Gate)
   app.post('/admin/sellers/:id/approve', async (c) => {
     const actor = requireAdminPerm(c.get('session'), 'sellers:*');
     const storeId = c.req.param('id');
+    const store = await c.env.DB_CONTROL.prepare('SELECT * FROM store_profiles WHERE id = ?')
+      .bind(storeId)
+      .first<Record<string, unknown>>();
+    if (!store) throw new AppError('Seller store not found.', 404, 'STORE_NOT_FOUND');
+    if (!store.agreement_viewed_at) {
+      throw new AppError(
+        'Please view the Seller Legal KYC Agreement PDF first before accepting or rejecting this seller.',
+        409,
+        'AGREEMENT_VIEW_REQUIRED'
+      );
+    }
+
     await c.env.DB_CONTROL.batch([
       c.env.DB_CONTROL.prepare(
         `UPDATE store_profiles SET status = 'Approved', commission_payment_status = 'Paid', rejection_reason = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
@@ -134,6 +313,21 @@ export function createAdminRoutes() {
       syncCatalogToR2Snapshot(c.env),
       publishRealtimeEvent(c.env, `seller:${storeId}`, 'SELLER_APPROVED', { storeId }),
       publishRealtimeEvent(c.env, 'public', 'STORES_UPDATED', { storeId, status: 'Approved' }),
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'SELLER_APPROVED',
+        orderId: storeId,
+        orderNumber: String(store.store_name || storeId),
+        customerName: String(store.owner_name || store.store_name || 'Seller'),
+        customerPhone: store.store_contact ? String(store.store_contact) : '',
+        sellerId: storeId,
+        messageText: `VKSHOP Seller Approved!\nStore: ${store.store_name}\nOwner: ${store.owner_name}\nStatus: Approved & Active\nYour KYC Legal Agreement is archived by Admin. You can now add products and receive orders.`,
+        metadata: { storeId, status: 'Approved', approvedBy: actor.name },
+        notifyAdminBell: {
+          title: `Seller Approved: ${store.store_name}`,
+          message: `Approved by ${actor.name} after Legal Agreement review.`,
+          notifType: 'seller_approved',
+        },
+      }),
     ]);
     return c.json(okEnvelope({ storeId, status: 'Approved' }, c.get('requestId')));
   });
@@ -143,20 +337,52 @@ export function createAdminRoutes() {
     const storeId = c.req.param('id');
     const body = (await c.req.json().catch(() => ({}))) as { reason?: string; status?: 'Rejected' | 'Suspended' | 'Approved' };
     const status = body.status === 'Suspended' ? 'Suspended' : body.status === 'Approved' ? 'Approved' : 'Rejected';
+    const store = await c.env.DB_CONTROL.prepare('SELECT * FROM store_profiles WHERE id = ?')
+      .bind(storeId)
+      .first<Record<string, unknown>>();
+    if (!store) throw new AppError('Seller store not found.', 404, 'STORE_NOT_FOUND');
+
+    if ((status === 'Approved' || (store.status === 'Pending' && status === 'Rejected')) && !store.agreement_viewed_at) {
+      throw new AppError(
+        'Please view the Seller Legal KYC Agreement PDF first before accepting or rejecting this pending seller.',
+        409,
+        'AGREEMENT_VIEW_REQUIRED'
+      );
+    }
+
+    const reasonText = status === 'Approved' ? null : (body.reason?.trim() || `${status} by Admin`);
     await c.env.DB_CONTROL.batch([
       c.env.DB_CONTROL.prepare(
         `UPDATE store_profiles SET status = ?, rejection_reason = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
-      ).bind(status, status === 'Approved' ? null : (body.reason ?? 'Rejected by Admin'), storeId),
+      ).bind(status, reasonText, storeId),
       c.env.DB_CONTROL.prepare(
         `INSERT INTO audit_logs (id, actor_id, actor_role, action, target_type, target_id, details_json)
          VALUES (?, ?, ?, 'SELLER_REJECTED', 'store_profile', ?, ?)`
-      ).bind(`aud_${crypto.randomUUID()}`, actor.sub, actor.role, storeId, JSON.stringify({ status, reason: body.reason })),
+      ).bind(`aud_${crypto.randomUUID()}`, actor.sub, actor.role, storeId, JSON.stringify({ status, reason: reasonText })),
     ]);
+
+    const waEvent = status === 'Approved' ? 'SELLER_APPROVED' : status === 'Suspended' ? 'SELLER_SUSPENDED' : 'SELLER_REJECTED';
     await Promise.all([
       syncCatalogToR2Snapshot(c.env),
+      publishRealtimeEvent(c.env, `seller:${storeId}`, waEvent, { storeId, status, reason: reasonText }),
       publishRealtimeEvent(c.env, 'public', 'STORES_UPDATED', { storeId, status }),
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: waEvent,
+        orderId: storeId,
+        orderNumber: String(store.store_name || storeId),
+        customerName: String(store.owner_name || store.store_name || 'Seller'),
+        customerPhone: store.store_contact ? String(store.store_contact) : '',
+        sellerId: storeId,
+        messageText: `VKSHOP Seller Status Update\nStore: ${store.store_name}\nStatus: ${status}${reasonText ? `\nReason: ${reasonText}` : ''}`,
+        metadata: { storeId, status, reason: reasonText },
+        notifyAdminBell: {
+          title: `Seller ${status}: ${store.store_name}`,
+          message: reasonText || `Updated by ${actor.name}`,
+          notifType: 'seller_status',
+        },
+      }),
     ]);
-    return c.json(okEnvelope({ storeId, status }, c.get('requestId')));
+    return c.json(okEnvelope({ storeId, status, reason: reasonText }, c.get('requestId')));
   });
 
   // Super Admin: Permanently Delete a Store and ALL Store Products, Media (R2), Orders, Inventory & Records Across All DBs
@@ -604,23 +830,97 @@ export function createAdminRoutes() {
 
   app.post('/admin/complaints/:id/warn', async (c) => {
     const actor = requireAdminPerm(c.get('session'), 'complaints:*');
-    const { warningMessage } = (await c.req.json()) as { warningMessage: string };
-    const comp = await c.env.DB_CONTROL.prepare('SELECT id, seller_id FROM complaints WHERE id = ?')
+    const { warningMessage, adminDetails, status } = (await c.req.json()) as {
+      warningMessage: string;
+      adminDetails?: string;
+      status?: 'Investigating' | 'Resolved';
+    };
+    if (!warningMessage?.trim()) {
+      throw new AppError('Warning message is required.', 400, 'INVALID_WARNING');
+    }
+    const comp = await c.env.DB_CONTROL.prepare('SELECT * FROM complaints WHERE id = ?')
       .bind(c.req.param('id'))
-      .first<{ id: string; seller_id: string | null }>();
+      .first<Record<string, unknown>>();
     if (!comp) throw new AppError('Complaint not found.', 404, 'NOT_FOUND');
-    await c.env.DB_CONTROL.prepare("UPDATE complaints SET warning_message = ?, status = 'Resolved' WHERE id = ?")
-      .bind(warningMessage.trim(), comp.id)
+
+    const nextStatus = status === 'Investigating' ? 'Investigating' : 'Resolved';
+    const warnText = warningMessage.trim();
+    const detailText = adminDetails?.trim() || null;
+
+    await c.env.DB_CONTROL.prepare(
+      'UPDATE complaints SET warning_message = ?, admin_details = ?, status = ? WHERE id = ?'
+    )
+      .bind(warnText, detailText, nextStatus, String(comp.id))
       .run();
-    if (comp.seller_id) {
+
+    const sellerId = comp.seller_id ? String(comp.seller_id) : null;
+    const customerId = comp.customer_id ? String(comp.customer_id) : null;
+    const fullNotice = detailText ? `${warnText}\n\nAdmin Details: ${detailText}` : warnText;
+
+    const tasks: Promise<unknown>[] = [
+      publishRealtimeEvent(c.env, 'admin:all', 'COMPLAINT_UPDATED', { complaintId: comp.id, status: nextStatus }),
+    ];
+
+    if (sellerId) {
       await c.env.DB_CONTROL.prepare(
         `INSERT INTO seller_notices (id, seller_id, title, message, created_by)
          VALUES (?, ?, 'Compliance Warning', ?, ?)`
       )
-        .bind(`ntc_${crypto.randomUUID()}`, comp.seller_id, warningMessage.trim(), actor.name)
+        .bind(`ntc_${crypto.randomUUID()}`, sellerId, fullNotice, actor.name)
         .run();
+
+      const store = await c.env.DB_CONTROL.prepare('SELECT store_name, store_contact FROM store_profiles WHERE id = ?')
+        .bind(sellerId)
+        .first<{ store_name: string; store_contact: string | null }>();
+
+      tasks.push(
+        publishRealtimeEvent(c.env, `seller:${sellerId}`, 'COMPLAINT_WARNING', {
+          complaintId: comp.id,
+          warningMessage: warnText,
+          adminDetails: detailText,
+          status: nextStatus,
+        }),
+        enqueueLiveWhatsAppActivity(c.env, {
+          eventType: 'COMPLAINT_WARNING_ADMIN',
+          orderId: String(comp.order_id || comp.id),
+          orderNumber: String(comp.order_number || comp.id),
+          customerName: store?.store_name || sellerId,
+          customerPhone: store?.store_contact || '',
+          sellerId,
+          messageText: `VKSHOP Admin Warning (${store?.store_name || sellerId})\nComplaint #${comp.id}\nOrder: ${comp.order_number || 'General'}\nWarning: ${warnText}${detailText ? `\nDetails: ${detailText}` : ''}\nPlease reply via Seller Portal -> Complaints.`,
+          metadata: { complaintId: comp.id, sellerId, status: nextStatus },
+        })
+      );
     }
-    return c.json(okEnvelope({ warned: true }, c.get('requestId')));
+
+    if (customerId) {
+      tasks.push(
+        publishRealtimeEvent(c.env, `customer:${customerId}`, 'COMPLAINT_UPDATED', {
+          complaintId: comp.id,
+          warningMessage: warnText,
+          adminDetails: detailText,
+          status: nextStatus,
+        })
+      );
+      if (comp.customer_phone) {
+        tasks.push(
+          enqueueLiveWhatsAppActivity(c.env, {
+            eventType: 'COMPLAINT_WARNING_ADMIN',
+            orderId: String(comp.order_id || comp.id),
+            orderNumber: String(comp.order_number || comp.id),
+            customerId,
+            customerName: String(comp.customer_name || 'Customer'),
+            customerPhone: String(comp.customer_phone),
+            sellerId,
+            messageText: `VKSHOP Complaint Update (${comp.order_number || comp.id})\nAdmin Action: ${warnText}${detailText ? `\nDetails: ${detailText}` : ''}\nStatus: ${nextStatus}`,
+            metadata: { complaintId: comp.id, target: 'customer' },
+          })
+        );
+      }
+    }
+
+    await Promise.all(tasks);
+    return c.json(okEnvelope({ warned: true, status: nextStatus }, c.get('requestId')));
   });
 
   // Live Multi-Admin WhatsApp Activity Queue & Configuration (All Activities & States!)
@@ -836,6 +1136,130 @@ export function createAdminRoutes() {
       publishRealtimeEvent(c.env, 'admin:all', 'PLATFORM_FEATURES_UPDATED', merged),
     ]);
     return c.json(okEnvelope({ saved: true, platformFeatures: merged }, c.get('requestId')));
+  });
+
+  // Admin Rewards & Points Configuration + Customer Point Adjustment
+  app.get('/admin/rewards/settings', async (c) => {
+    requireAdminPerm(c.get('session'), 'analytics:read');
+    const row = await c.env.DB_CONTROL.prepare(
+      "SELECT setting_value_json FROM system_settings WHERE setting_key = 'reward_settings'"
+    ).first<{ setting_value_json: string }>();
+    const rewardSettings = row
+      ? { ...DEFAULT_REWARD_SETTINGS, ...(JSON.parse(row.setting_value_json) as Record<string, unknown>) }
+      : DEFAULT_REWARD_SETTINGS;
+    return c.json(okEnvelope({ rewardSettings }, c.get('requestId')));
+  });
+
+  app.put('/admin/rewards/settings', async (c) => {
+    const actor = requireAdminPerm(c.get('session'), '*', true);
+    const body = (await c.req.json()) as Partial<typeof DEFAULT_REWARD_SETTINGS>;
+    const row = await c.env.DB_CONTROL.prepare(
+      "SELECT setting_value_json FROM system_settings WHERE setting_key = 'reward_settings'"
+    ).first<{ setting_value_json: string }>();
+    const current = row
+      ? { ...DEFAULT_REWARD_SETTINGS, ...(JSON.parse(row.setting_value_json) as Record<string, unknown>) }
+      : DEFAULT_REWARD_SETTINGS;
+    const merged = {
+      enableRewards: typeof body.enableRewards === 'boolean' ? body.enableRewards : current.enableRewards,
+      pointsPer100Inr: Math.max(0, Math.min(1000, Number(body.pointsPer100Inr ?? current.pointsPer100Inr))),
+      pointValuePaise: Math.max(1, Math.min(10000, Number(body.pointValuePaise ?? current.pointValuePaise))),
+      maxRedeemPercent: Math.max(0, Math.min(100, Number(body.maxRedeemPercent ?? current.maxRedeemPercent))),
+      minOrderForRewardsPaise: Math.max(0, Number(body.minOrderForRewardsPaise ?? current.minOrderForRewardsPaise)),
+    };
+    await c.env.DB_CONTROL.prepare(
+      `INSERT INTO system_settings (setting_key, setting_value_json, updated_by)
+       VALUES ('reward_settings', ?, ?)
+       ON CONFLICT(setting_key) DO UPDATE SET setting_value_json = excluded.setting_value_json, updated_by = excluded.updated_by, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+    )
+      .bind(JSON.stringify(merged), actor.sub)
+      .run();
+    await Promise.all([
+      scheduleCatalogSync(c.env),
+      publishRealtimeEvent(c.env, 'public', 'REWARD_SETTINGS_UPDATED', merged),
+      publishRealtimeEvent(c.env, 'admin:all', 'REWARD_SETTINGS_UPDATED', merged),
+    ]);
+    return c.json(okEnvelope({ saved: true, rewardSettings: merged }, c.get('requestId')));
+  });
+
+  app.get('/admin/customers-rewards', async (c) => {
+    requireAdminPerm(c.get('session'), 'analytics:read');
+    const [customersRes, walletRes, rewardsRes] = await Promise.all([
+      c.env.DB_CUSTOMERS.prepare(
+        'SELECT id, full_name, username, email, phone, is_active, created_at FROM customers ORDER BY created_at DESC LIMIT 120'
+      ).all<{ id: string; full_name: string; username: string | null; email: string; phone: string | null; is_active: number; created_at: string }>(),
+      c.env.DB_CUSTOMERS.prepare(
+        `SELECT customer_id, COALESCE(SUM(CASE WHEN tx_type = 'credit' THEN amount_paise ELSE -amount_paise END), 0) AS bal
+         FROM wallet_transactions GROUP BY customer_id`
+      ).all<{ customer_id: string; bal: number }>(),
+      c.env.DB_CUSTOMERS.prepare(
+        `SELECT customer_id, COALESCE(SUM(CASE WHEN tx_type = 'credit' THEN points ELSE -points END), 0) AS pts
+         FROM reward_points GROUP BY customer_id`
+      ).all<{ customer_id: string; pts: number }>(),
+    ]);
+    const walletMap = new Map<string, number>();
+    for (const r of walletRes.results ?? []) walletMap.set(r.customer_id, Number(r.bal || 0));
+    const pointsMap = new Map<string, number>();
+    for (const r of rewardsRes.results ?? []) pointsMap.set(r.customer_id, Number(r.pts || 0));
+
+    const customers = (customersRes.results ?? []).map((cust) => ({
+      ...cust,
+      walletBalancePaise: walletMap.get(cust.id) ?? 0,
+      rewardPoints: pointsMap.get(cust.id) ?? 0,
+    }));
+    return c.json(okEnvelope({ customers }, c.get('requestId')));
+  });
+
+  app.post('/admin/customers/:id/rewards', async (c) => {
+    const actor = requireAdminPerm(c.get('session'), '*', true);
+    const customerId = c.req.param('id');
+    const body = (await c.req.json()) as { points: number; txType?: 'credit' | 'debit'; description?: string };
+    const pts = Math.round(Number(body.points || 0));
+    const txType = body.txType === 'debit' ? 'debit' : 'credit';
+    if (!pts || pts <= 0) throw new AppError('Points must be a positive integer.', 400, 'INVALID_POINTS');
+
+    const cust = await c.env.DB_CUSTOMERS.prepare('SELECT id, full_name, phone FROM customers WHERE id = ?')
+      .bind(customerId)
+      .first<{ id: string; full_name: string; phone: string | null }>();
+    if (!cust) throw new AppError('Customer not found.', 404, 'CUSTOMER_NOT_FOUND');
+
+    const desc = body.description?.trim() || (txType === 'credit' ? `Admin Reward Bonus (${actor.name})` : `Admin Point Adjustment (${actor.name})`);
+    await c.env.DB_CUSTOMERS.prepare(
+      `INSERT INTO reward_points (id, customer_id, points, tx_type, description)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+      .bind(`rwd_${crypto.randomUUID()}`, customerId, pts, txType, desc)
+      .run();
+
+    const balRow = await c.env.DB_CUSTOMERS.prepare(
+      `SELECT COALESCE(SUM(CASE WHEN tx_type = 'credit' THEN points ELSE -points END), 0) AS bal
+       FROM reward_points WHERE customer_id = ?`
+    )
+      .bind(customerId)
+      .first<{ bal: number }>();
+    const newBalance = Number(balRow?.bal || 0);
+
+    await Promise.all([
+      publishRealtimeEvent(c.env, `customer:${customerId}`, 'REWARD_POINTS_UPDATED', { customerId, balance: newBalance, delta: pts, txType }),
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'REWARD_POINTS_ADJUSTED',
+        orderId: `rwd-${customerId}`,
+        orderNumber: `RWD-${pts}`,
+        customerId,
+        customerName: cust.full_name,
+        customerPhone: cust.phone || '',
+        messageText: `VKSHOP Rewards Update!\nHi ${cust.full_name}, ${txType === 'credit' ? `+${pts} bonus points credited` : `-${pts} points adjusted`}.\nReason: ${desc}\nTotal Reward Balance: ${newBalance} pts`,
+        metadata: { customerId, pts, txType, newBalance },
+      }),
+    ]);
+    return c.json(okEnvelope({ customerId, points: pts, txType, newBalance }, c.get('requestId')));
+  });
+
+  // Trigger Weekly Seller Sales Summary to All Active Sellers (or specific sellerId) via WhatsApp
+  app.post('/admin/sellers/weekly-sales-whatsapp', async (c) => {
+    requireAdminPerm(c.get('session'), 'whatsapp:*');
+    const body = (await c.req.json().catch(() => ({}))) as { storeId?: string };
+    const res = await dispatchWeeklySellerSalesWhatsApp(c.env, body.storeId || null);
+    return c.json(okEnvelope(res, c.get('requestId')));
   });
 
   return app;

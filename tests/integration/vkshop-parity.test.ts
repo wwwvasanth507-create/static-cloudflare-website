@@ -115,7 +115,13 @@ describe('VKShop Parity — Sellers, Commissions, Regions, Verifiers, Wallet & W
     });
     expect(deniedAdd.status).toBe(403);
 
-    // 3. Super Admin Approves Seller
+    // 3. Super Admin views Legal KYC Agreement first, then Approves Seller
+    const viewRes = await request(`/api/v1/admin/sellers/${sellerReg.storeId}/view-agreement`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminAuth.token}` },
+    });
+    expect(viewRes.status).toBe(200);
+
     const approveRes = await request(`/api/v1/admin/sellers/${sellerReg.storeId}/approve`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${adminAuth.token}` },

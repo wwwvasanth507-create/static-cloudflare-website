@@ -58,12 +58,20 @@ async function markPaymentPaidAtomically(params: {
     ).bind(`osh_${crypto.randomUUID()}`, params.orderId, params.actorId, params.note),
   ]);
 
-  // Credit seller store balance & lifetime sales atomically (at most once) + award customer reward points (1 pt per Rs.100)
+  // Credit seller store balance & lifetime sales atomically (at most once) + award customer reward points using Admin reward_settings
   await creditSellerForOrder(params.env, params.orderId);
-  const ordRow = await params.env.DB_ORDERS.prepare('SELECT subtotal_paise FROM orders WHERE id = ?')
-    .bind(params.orderId)
-    .first<{ subtotal_paise: number }>();
-  const earnedPts = Math.floor((ordRow?.subtotal_paise ?? 0) / 10000);
+  const [ordRow, rewSetRow] = await Promise.all([
+    params.env.DB_ORDERS.prepare('SELECT subtotal_paise FROM orders WHERE id = ?')
+      .bind(params.orderId)
+      .first<{ subtotal_paise: number }>(),
+    params.env.DB_CONTROL.prepare("SELECT setting_value_json FROM system_settings WHERE setting_key = 'reward_settings'")
+      .first<{ setting_value_json: string }>(),
+  ]);
+  const rSet = rewSetRow?.setting_value_json
+    ? (JSON.parse(rewSetRow.setting_value_json) as { enableRewards?: boolean; pointsPer100Inr?: number })
+    : { enableRewards: true, pointsPer100Inr: 1 };
+  const ptsRate = Math.max(0, Number(rSet.pointsPer100Inr ?? 1));
+  const earnedPts = rSet.enableRewards !== false ? Math.floor(((ordRow?.subtotal_paise ?? 0) / 10000) * ptsRate) : 0;
   if (earnedPts > 0) {
     await params.env.DB_CUSTOMERS.prepare(
       `INSERT INTO reward_points (id, customer_id, points, tx_type, description, order_id)
@@ -529,11 +537,11 @@ export function createPaymentRoutes() {
     const body = upiSubmitSchema.parse(await c.req.json());
 
     const payment = await c.env.DB_ORDERS.prepare(
-      `SELECT p.*, o.order_number FROM payments p JOIN orders o ON o.id = p.order_id
+      `SELECT p.*, o.order_number, o.payment_channel FROM payments p JOIN orders o ON o.id = p.order_id
        WHERE p.id = ? AND p.customer_id = ? AND p.provider = 'direct_upi'`
     )
       .bind(body.paymentId, session.sub)
-      .first<{ id: string; order_id: string; order_number: string; amount_paise: number; status: string }>();
+      .first<{ id: string; order_id: string; order_number: string; payment_channel: string; amount_paise: number; status: string }>();
     if (!payment) throw new AppError('Payment record not found.', 404, 'PAYMENT_NOT_FOUND');
     if (payment.status === 'PAID') throw new AppError('Payment is already verified.', 409, 'ALREADY_PAID');
 
@@ -578,15 +586,18 @@ export function createPaymentRoutes() {
       ).bind(payment.order_id),
     ]);
 
+    const isWalletTopup = payment.payment_channel === 'wallet_topup';
     await Promise.all([
       enqueueLiveWhatsAppActivity(c.env, {
-        eventType: 'PAYMENT_SUBMITTED',
+        eventType: isWalletTopup ? 'WALLET_TOPUP_SUBMITTED' : 'PAYMENT_SUBMITTED',
         orderId: payment.order_id,
         orderNumber: payment.order_number,
         customerId: session.sub,
         customerName: session.name,
-        messageText: `VKSHOP Payment Submitted: Reference/UTR ${normalizedUtr} (${formatINR(payment.amount_paise)}) for order ${payment.order_number} is now awaiting verification.`,
-        metadata: { utrNumber: normalizedUtr, amountPaise: payment.amount_paise },
+        messageText: isWalletTopup
+          ? `VKSHOP Wallet Top-Up Submitted: UTR ${normalizedUtr} (${formatINR(payment.amount_paise)}) for ${payment.order_number} is awaiting Verifier approval.`
+          : `VKSHOP Payment Submitted: Reference/UTR ${normalizedUtr} (${formatINR(payment.amount_paise)}) for order ${payment.order_number} is now awaiting verification.`,
+        metadata: { utrNumber: normalizedUtr, amountPaise: payment.amount_paise, isWalletTopup },
       }),
       publishRealtimeEvent(c.env, 'verifier', 'NEW_PENDING_VERIFICATION', {
         verificationId: verifId,
@@ -723,7 +734,10 @@ export function createPaymentRoutes() {
     const storeNameMap = new Map((storeRes.results ?? []).map((s) => [s.id, s.store_name]));
 
     for (const row of itemsList) {
-      row.seller_name = storeNameMap.get(String(row.seller_id || 'store-vkshop-official')) || 'VKSHOP Official Store';
+      row.seller_name =
+        row.payment_channel === 'wallet_topup'
+          ? '💰 WALLET TOP-UP (Admin QR)'
+          : storeNameMap.get(String(row.seller_id || 'store-vkshop-official')) || 'VKSHOP Official Store';
       const oi = await c.env.DB_ORDERS.prepare(
         'SELECT id, product_id, sku, title_snapshot, unit_price_paise, quantity, line_total_paise, seller_id FROM order_items WHERE order_id = ?'
       )
@@ -825,7 +839,52 @@ export function createPaymentRoutes() {
       .first<{ id: string; order_number: string; customer_name: string; payment_channel: string; seller_id: string | null; total_paise: number }>();
 
     if (nextStatus === 'APPROVED') {
-      if (ordInfo?.payment_channel === 'cod') {
+      if (ordInfo?.payment_channel === 'wallet_topup') {
+        await c.env.DB_ORDERS.batch([
+          c.env.DB_ORDERS.prepare(
+            `UPDATE payments SET status = 'PAID', provider_payment_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`
+          ).bind(verif.utr_number, verif.payment_id),
+          c.env.DB_ORDERS.prepare(
+            `UPDATE orders
+             SET payment_status = 'PAID', order_status = 'DELIVERED', delivery_stage = 'Credited to Wallet',
+                 admin_verified_status = 'APPROVED', admin_verified_by = ?,
+                 admin_verified_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?`
+          ).bind(session.sub, verif.order_id),
+          c.env.DB_ORDERS.prepare(
+            `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
+             VALUES (?, ?, 'PAYMENT_PENDING', 'DELIVERED', ?, ?)`
+          ).bind(`osh_${crypto.randomUUID()}`, verif.order_id, session.sub, `Wallet Top-Up approved by ${session.name} (UTR: ${verif.utr_number})`),
+        ]);
+        await c.env.DB_CUSTOMERS.prepare(
+          `INSERT INTO wallet_transactions (id, customer_id, amount_paise, tx_type, description, order_id)
+           VALUES (?, ?, ?, 'credit', ?, ?)`
+        )
+          .bind(
+            `wtx_${crypto.randomUUID()}`,
+            verif.customer_id,
+            ordInfo.total_paise,
+            `Wallet Top-Up Credited (Ref: ${verif.utr_number})`,
+            verif.order_id
+          )
+          .run();
+        await Promise.all([
+          enqueueLiveWhatsAppActivity(c.env, {
+            eventType: 'WALLET_TOPUP_APPROVED',
+            orderId: verif.order_id,
+            orderNumber: ordInfo.order_number,
+            customerId: verif.customer_id,
+            customerName: ordInfo.customer_name || 'Customer',
+            messageText: `VKSHOP Wallet Credited! Your top-up ${ordInfo.order_number} of ${formatINR(ordInfo.total_paise)} (UTR: ${verif.utr_number}) is verified and added to your VKSHOP Wallet.`,
+            metadata: { utrNumber: verif.utr_number, amountPaise: ordInfo.total_paise },
+          }),
+          publishRealtimeEvent(c.env, `customer:${verif.customer_id}`, 'WALLET_UPDATED', {
+            orderId: verif.order_id,
+            amountPaise: ordInfo.total_paise,
+          }),
+        ]);
+      } else if (ordInfo?.payment_channel === 'cod') {
         // COD order verified by Admin Verifier -> moved live to Seller / Seller Verifier for Accept/Decline
         await c.env.DB_ORDERS.batch([
           c.env.DB_ORDERS.prepare(
@@ -930,23 +989,26 @@ export function createPaymentRoutes() {
           `Payment ${nextStatus.toLowerCase()} by ${session.name}: ${rejectReason}`
         ),
       ]);
-      if (nextStatus === 'REJECTED') {
+      if (nextStatus === 'REJECTED' && ordInfo?.payment_channel !== 'wallet_topup') {
         await releaseInventoryReservation({ db: c.env.DB_INVENTORY, orderId: verif.order_id });
         await reverseSellerCreditForOrder(c.env, verif.order_id);
       }
+      const isWalletTopup = ordInfo?.payment_channel === 'wallet_topup';
       await Promise.all([
         enqueueLiveWhatsAppActivity(c.env, {
-          eventType: 'PAYMENT_REJECTED',
+          eventType: isWalletTopup ? 'WALLET_TOPUP_REJECTED' : 'PAYMENT_REJECTED',
           orderId: verif.order_id,
           orderNumber: ordInfo?.order_number || verif.order_id,
           customerId: verif.customer_id,
           customerName: ordInfo?.customer_name || 'Customer',
-          sellerId: ordInfo?.seller_id ?? null,
-          messageText: `VKSHOP Payment ${nextStatus}: Order ${ordInfo?.order_number || verif.order_id} was ${nextStatus.toLowerCase()}. Reason: ${rejectReason}`,
-          metadata: { reason: rejectReason, status: nextStatus },
+          sellerId: isWalletTopup ? null : (ordInfo?.seller_id ?? null),
+          messageText: isWalletTopup
+            ? `VKSHOP Wallet Top-Up ${nextStatus}: Request ${ordInfo?.order_number || verif.order_id} was rejected. Reason: ${rejectReason}`
+            : `VKSHOP Payment ${nextStatus}: Order ${ordInfo?.order_number || verif.order_id} was ${nextStatus.toLowerCase()}. Reason: ${rejectReason}`,
+          metadata: { reason: rejectReason, status: nextStatus, isWalletTopup },
           notifyAdminBell: {
-            title: `Payment ${nextStatus}`,
-            message: `Order ${ordInfo?.order_number || verif.order_id} ${nextStatus}: ${rejectReason}`,
+            title: isWalletTopup ? `Wallet Top-Up ${nextStatus}` : `Payment ${nextStatus}`,
+            message: `${ordInfo?.order_number || verif.order_id} ${nextStatus}: ${rejectReason}`,
             notifType: 'payment_rejected',
           },
         }),
@@ -954,6 +1016,7 @@ export function createPaymentRoutes() {
           orderId: verif.order_id,
           status: nextStatus,
           reason: rejectReason,
+          isWalletTopup,
         }),
       ]);
     }

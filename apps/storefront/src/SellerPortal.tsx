@@ -7,6 +7,7 @@ type SellerTab =
   | 'products'
   | 'orders'
   | 'returns'
+  | 'complaints'
   | 'reviews'
   | 'qa'
   | 'commission'
@@ -36,9 +37,11 @@ function formatAddressLines(addr: Record<string, string>) {
 export function SellerPortal({
   categories,
   onCatalogChanged,
+  onLogout,
 }: {
   categories: Array<{ id: string; name_en: string }>;
   onCatalogChanged: () => Promise<void>;
+  onLogout?: () => void;
 }) {
   const [tab, setTab] = useState<SellerTab>('overview');
   const [weekOffset, setWeekOffset] = useState(0);
@@ -50,6 +53,7 @@ export function SellerPortal({
     products: Array<Record<string, unknown>>;
     orders: Array<Record<string, unknown>>;
     returns: Array<Record<string, unknown>>;
+    complaints?: Array<Record<string, unknown>>;
     reviews: Array<Record<string, unknown>>;
     questions: Array<Record<string, unknown>>;
     notices: Array<Record<string, unknown>>;
@@ -57,6 +61,8 @@ export function SellerPortal({
     commissionPayments: Array<Record<string, unknown>>;
     commissionReports: Array<Record<string, unknown>>;
   } | null>(null);
+  const [complaintReplyInputs, setComplaintReplyInputs] = useState<Record<string, string>>({});
+  const [complaintStatusInputs, setComplaintStatusInputs] = useState<Record<string, 'Investigating' | 'Resolved'>>({});
   const [loading, setLoading] = useState(true);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [orderDetailLoading, setOrderDetailLoading] = useState(false);
@@ -493,6 +499,7 @@ export function SellerPortal({
             ['products', '📦 Products Catalog'],
             ['orders', `🛍️ Orders (${data.stats.pendingAcceptanceCount || 0} New)`],
             ['returns', '↩️ Return Requests'],
+            ['complaints', `⚖️ Complaints (${(data.complaints ?? []).filter((c) => c.status !== 'Resolved').length})`],
             ['reviews', '⭐ Reviews & Ratings'],
             ['qa', '💬 Questions Hub'],
             ['commission', '💰 Commission Status'],
@@ -511,6 +518,16 @@ export function SellerPortal({
             {label}
           </button>
         ))}
+        {onLogout && (
+          <button
+            type="button"
+            className="vk-sidebar-btn"
+            style={{ color: '#dc2626', fontWeight: 700, borderColor: 'rgba(220,38,38,0.3)' }}
+            onClick={onLogout}
+          >
+            🚪 Logout
+          </button>
+        )}
       </aside>
 
       <div>
@@ -571,7 +588,19 @@ export function SellerPortal({
             <div className="vk-panel" style={{ overflowX: 'auto' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
                 <h3 style={{ margin: 0 }}>Weekly Sales Analytics (Week of {data.weeklyChart.weekStart})</h3>
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="vk-btn-primary"
+                    onClick={() =>
+                      void runSellerAction('Sending weekly sales WhatsApp report...', async () => {
+                        await api('/api/v1/seller/weekly-sales-whatsapp', { method: 'POST' });
+                        flash('Weekly sales report queued/sent to your registered WhatsApp number!');
+                      })
+                    }
+                  >
+                    📱 Send Weekly Sales (WhatsApp)
+                  </button>
                   <button type="button" className="vk-btn-secondary" onClick={() => setWeekOffset((w) => w + 1)}>← Prev Week</button>
                   <button type="button" className="vk-btn-secondary" onClick={() => setWeekOffset((w) => Math.max(0, w - 1))} disabled={weekOffset === 0}>Next Week →</button>
                 </div>
@@ -1430,6 +1459,82 @@ export function SellerPortal({
               <div className="vk-input-group"><label>Store Description</label><textarea name="description" rows={3} defaultValue={String(store.description || '')} /></div>
               <button type="submit" className="vk-btn-primary">Save Settings</button>
             </form>
+          </div>
+        )}
+
+        {tab === 'complaints' && (
+          <div className="vk-panel">
+            <h3 style={{ marginTop: 0 }}>⚖️ Order Complaints &amp; Admin Warnings ({(data.complaints ?? []).length})</h3>
+            {(data.complaints ?? []).length === 0 ? (
+              <p style={{ color: 'var(--text-muted)' }}>No complaints raised against your store orders.</p>
+            ) : (
+              (data.complaints ?? []).map((comp) => {
+                const cid = String(comp.id);
+                return (
+                  <div key={cid} style={{ border: '1px solid var(--border-color)', borderRadius: 12, padding: 14, marginBottom: 12 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                      <strong>{String(comp.subject)}</strong>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        {comp.order_number ? <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--primary)' }}>Order #{String(comp.order_number)}</span> : null}
+                        <StatusBadge status={String(comp.status || 'Open')} />
+                      </div>
+                    </div>
+                    <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+                      Customer: <strong>{String(comp.customer_name || 'Customer')}</strong> • Filed {formatIST(String(comp.created_at))}
+                    </div>
+                    <p style={{ margin: '8px 0', fontSize: 13.5 }}>{String(comp.description)}</p>
+                    {Boolean(comp.warning_message) && (
+                      <div style={{ padding: '8px 10px', borderRadius: 8, background: '#fff7ed', border: '1px solid #fdba74', color: '#9a3412', fontSize: 13, marginBottom: 8 }}>
+                        <strong>⚠️ Admin Warning:</strong> {String(comp.warning_message)}
+                        {comp.admin_details ? <div style={{ marginTop: 4 }}>Details: {String(comp.admin_details)}</div> : null}
+                      </div>
+                    )}
+                    {Boolean(comp.seller_reply) && (
+                      <div style={{ padding: '8px 10px', borderRadius: 8, background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', fontSize: 13, marginBottom: 8 }}>
+                        <strong>Your Reply:</strong> {String(comp.seller_reply)} {comp.seller_replied_at ? `(${formatIST(String(comp.seller_replied_at))})` : ''}
+                      </div>
+                    )}
+                    <div style={{ display: 'grid', gap: 8, marginTop: 8 }}>
+                      <textarea
+                        rows={2}
+                        placeholder="Write your official explanation / resolution reply to Customer & Admin..."
+                        value={complaintReplyInputs[cid] ?? ''}
+                        onChange={(e) => setComplaintReplyInputs((prev) => ({ ...prev, [cid]: e.target.value }))}
+                      />
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <select
+                          value={complaintStatusInputs[cid] || 'Investigating'}
+                          onChange={(e) => setComplaintStatusInputs((prev) => ({ ...prev, [cid]: e.target.value as 'Investigating' | 'Resolved' }))}
+                        >
+                          <option value="Investigating">Update as Investigating</option>
+                          <option value="Resolved">Mark Resolved</option>
+                        </select>
+                        <button
+                          type="button"
+                          className="vk-btn-primary"
+                          onClick={() =>
+                            void runSellerAction('Sending complaint reply...', async () => {
+                              const reply = (complaintReplyInputs[cid] || '').trim();
+                              if (!reply) throw new Error('Please type a reply first.');
+                              await api(`/api/v1/seller/complaints/${cid}/reply`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ reply, status: complaintStatusInputs[cid] || 'Investigating' }),
+                              });
+                              setComplaintReplyInputs((prev) => ({ ...prev, [cid]: '' }));
+                              await loadDashboard(true);
+                              flash('Reply sent to Customer & Admin (with live WhatsApp update)!');
+                            })
+                          }
+                        >
+                          Send Reply to Customer &amp; Admin
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
           </div>
         )}
       </div>

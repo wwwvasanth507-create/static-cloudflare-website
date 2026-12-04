@@ -6,7 +6,8 @@ import {
   verifyPassword,
   verifyTotpCode,
 } from '@vkshop/auth';
-import { AppError, okEnvelope } from '@vkshop/shared';
+import { buildUpiPaymentUri, generateDynamicUpiQrSvg, type DirectUpiConfig } from '@vkshop/payments';
+import { AppError, formatINR, okEnvelope } from '@vkshop/shared';
 import {
   addressSchema,
   customerRegisterSchema,
@@ -17,6 +18,8 @@ import {
 import { Hono } from 'hono';
 import type { GatewayVariables, VkshopEnv } from '../../gateway/src/env.ts';
 import { resolveSessionSecret } from '../../gateway/src/session-secret.ts';
+import { publishRealtimeEvent } from '../../notification-service/src/index.ts';
+import { enqueueLiveWhatsAppActivity } from '../../notification-service/src/whatsapp.ts';
 
 function cookieHeader(name: string, value: string, maxAgeSeconds: number): string {
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=${maxAgeSeconds}`;
@@ -260,7 +263,7 @@ export function createAuthAndCustomerRoutes() {
           `INSERT INTO customer_addresses (
             id, customer_id, label, recipient_name, phone, line1, line2, city, state, postal_code, country, is_default,
             door_no, street, village_city, post_name, taluk_name, district, landmark, contact_number
-          ) VALUES (?, ?, 'Home', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, 'Primary', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).bind(
           `addr_${crypto.randomUUID()}`,
           customerId,
@@ -944,12 +947,124 @@ export function createAuthAndCustomerRoutes() {
     return c.json(okEnvelope({ deleted: true, id: addrId }, c.get('requestId')));
   });
 
+  app.post('/customers/wallet/topup', async (c) => {
+    const session = c.get('session');
+    if (!session || session.role !== 'customer') {
+      throw new AppError('Customer authentication required.', 401, 'UNAUTHORIZED');
+    }
+    const body = (await c.req.json()) as { amountRupees?: number; amountPaise?: number };
+    const amountPaise = body.amountPaise
+      ? Math.round(Number(body.amountPaise))
+      : Math.round(Number(body.amountRupees || 0) * 100);
+    if (!Number.isFinite(amountPaise) || amountPaise < 1000 || amountPaise > 10_000_000) {
+      throw new AppError('Wallet top-up amount must be between ₹10 and ₹1,00,000.', 400, 'INVALID_AMOUNT');
+    }
+
+    const [cust, upiRow] = await Promise.all([
+      c.env.DB_CUSTOMERS.prepare('SELECT id, full_name, email, phone FROM customers WHERE id = ?')
+        .bind(session.sub)
+        .first<{ id: string; full_name: string; email: string; phone: string | null }>(),
+      c.env.DB_CONTROL.prepare(
+        "SELECT is_enabled, public_config_json FROM payment_provider_configs WHERE provider = 'direct_upi'"
+      ).first<{ is_enabled: number; public_config_json: string }>(),
+    ]);
+    if (!cust) throw new AppError('Customer not found.', 404, 'CUSTOMER_NOT_FOUND');
+
+    const cfg: DirectUpiConfig = upiRow?.public_config_json
+      ? (JSON.parse(upiRow.public_config_json) as DirectUpiConfig)
+      : {
+          upiId: 'vkshop@upi',
+          merchantName: 'VKSHOP INDIA',
+          storeName: 'VKSHOP Official',
+          manualVerificationEnabled: true,
+          minAmountPaise: 1000,
+          maxAmountPaise: 10_000_000,
+          expiryMinutes: 20,
+          instructions: 'Scan QR or tap GPay/PhonePe and submit your 12-digit UTR for verification.',
+        };
+
+    const orderId = `ord_topup_${crypto.randomUUID()}`;
+    const orderNumber = `WAL-${Date.now().toString(36).toUpperCase()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`;
+    const paymentId = `pay_${crypto.randomUUID()}`;
+    const verifId = `ver_${crypto.randomUUID()}`;
+    const upiUri = buildUpiPaymentUri({
+      upiId: cfg.upiId,
+      merchantName: cfg.merchantName,
+      amountPaise,
+      orderReference: orderNumber,
+    });
+    const qrSvg = await generateDynamicUpiQrSvg(upiUri);
+    const expiresAt = new Date(Date.now() + (cfg.expiryMinutes || 20) * 60_000).toISOString();
+
+    await c.env.DB_ORDERS.batch([
+      c.env.DB_ORDERS.prepare(
+        `INSERT INTO orders
+         (id, order_number, customer_id, customer_name, customer_email, shipping_address_json,
+          subtotal_paise, discount_paise, tax_paise, shipping_paise, total_paise, currency,
+          payment_method, payment_channel, payment_status, order_status, delivery_stage,
+          seller_id, tracking_number, courier_partner, admin_verified_status, seller_acceptance_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 'INR', 'direct_upi', 'wallet_topup', 'PENDING', 'PAYMENT_PENDING', 'Wallet Top-Up Initiated', 'platform-wallet', ?, 'VKSHOP Wallet', 'PENDING', 'ACCEPTED')`
+      ).bind(
+        orderId,
+        orderNumber,
+        cust.id,
+        cust.full_name,
+        cust.email,
+        JSON.stringify({ recipientName: cust.full_name, phone: cust.phone || '', label: 'Wallet Top-Up' }),
+        amountPaise,
+        amountPaise,
+        orderNumber
+      ),
+      c.env.DB_ORDERS.prepare(
+        `INSERT INTO order_status_history (id, order_id, from_status, to_status, changed_by, note)
+         VALUES (?, ?, NULL, 'PAYMENT_PENDING', ?, ?)`
+      ).bind(`osh_${crypto.randomUUID()}`, orderId, cust.id, `Wallet Top-Up requested for ${formatINR(amountPaise)}`),
+      c.env.DB_ORDERS.prepare(
+        `INSERT INTO payments (id, order_id, customer_id, provider, amount_paise, currency, status, upi_uri, expires_at)
+         VALUES (?, ?, ?, 'direct_upi', ?, 'INR', 'CREATED', ?, ?)`
+      ).bind(paymentId, orderId, cust.id, amountPaise, upiUri, expiresAt),
+      c.env.DB_ORDERS.prepare(
+        `INSERT INTO payment_verifications (id, payment_id, order_id, customer_id, utr_number, customer_note, verification_status)
+         VALUES (?, ?, ?, ?, ?, 'Wallet Top-Up — awaiting UTR submission', 'PENDING')`
+      ).bind(verifId, paymentId, orderId, cust.id, `AWAITING-UTR-${orderNumber}`),
+    ]);
+
+    await publishRealtimeEvent(c.env, 'verifier', 'NEW_PENDING_VERIFICATION', {
+      verificationId: verifId,
+      orderId,
+      orderNumber,
+      amountPaise,
+      paymentChannel: 'wallet_topup',
+      customerName: cust.full_name,
+    });
+
+    return c.json(
+      okEnvelope(
+        {
+          orderId,
+          orderNumber,
+          paymentId,
+          amountPaise,
+          amountFormatted: formatINR(amountPaise),
+          upiId: cfg.upiId,
+          merchantName: cfg.merchantName,
+          instructions: cfg.instructions,
+          upiUri,
+          qrSvg,
+          expiresAt,
+        },
+        c.get('requestId')
+      ),
+      201
+    );
+  });
+
   app.get('/customers/dashboard', async (c) => {
     const session = c.get('session');
     if (!session || session.role !== 'customer') {
       throw new AppError('Customer authentication required.', 401, 'UNAUTHORIZED');
     }
-    const [walletRes, rewardsRes, addressesRes, wishlistRes, ticketsRes, recentRes, ordersRes, complaintsRes] =
+    const [walletRes, rewardsRes, addressesRes, wishlistRes, ticketsRes, recentRes, ordersRes, topupsRes, complaintsRes, rewardSetRow] =
       await Promise.all([
         c.env.DB_CUSTOMERS.prepare('SELECT * FROM wallet_transactions WHERE customer_id = ? ORDER BY created_at DESC LIMIT 50')
           .bind(session.sub)
@@ -980,15 +1095,33 @@ export function createAuthAndCustomerRoutes() {
                   (SELECT osh.note FROM order_status_history osh WHERE osh.order_id = o.id ORDER BY osh.created_at DESC LIMIT 1) AS latest_status_note
            FROM orders o
            LEFT JOIN payment_verifications pv ON pv.order_id = o.id
-           WHERE o.customer_id = ?
+           WHERE o.customer_id = ? AND o.payment_channel != 'wallet_topup'
            ORDER BY o.created_at DESC
            LIMIT 50`
         )
           .bind(session.sub)
           .all<Record<string, unknown>>(),
-        c.env.DB_CONTROL.prepare('SELECT * FROM complaints WHERE customer_id = ? ORDER BY created_at DESC LIMIT 30')
+        c.env.DB_ORDERS.prepare(
+          `SELECT o.id, o.order_number, o.total_paise, o.payment_status, o.order_status, o.delivery_stage, o.created_at,
+                  p.id AS payment_id, pv.utr_number, pv.verification_status, pv.decision_reason
+           FROM orders o
+           LEFT JOIN payments p ON p.order_id = o.id
+           LEFT JOIN payment_verifications pv ON pv.order_id = o.id
+           WHERE o.customer_id = ? AND o.payment_channel = 'wallet_topup'
+           ORDER BY o.created_at DESC LIMIT 30`
+        )
           .bind(session.sub)
           .all(),
+        c.env.DB_CONTROL.prepare(
+          `SELECT cmp.*, sp.store_name
+           FROM complaints cmp
+           LEFT JOIN store_profiles sp ON sp.id = cmp.seller_id
+           WHERE cmp.customer_id = ? ORDER BY cmp.created_at DESC LIMIT 50`
+        )
+          .bind(session.sub)
+          .all(),
+        c.env.DB_CONTROL.prepare("SELECT setting_value_json FROM system_settings WHERE setting_key = 'reward_settings'")
+          .first<{ setting_value_json: string }>(),
       ]);
 
     const walletBalancePaise = (walletRes.results ?? []).reduce(
@@ -999,20 +1132,33 @@ export function createAuthAndCustomerRoutes() {
       (sum, t) => (t.tx_type === 'credit' ? sum + t.points : sum - t.points),
       0
     );
+    const rewardSettings = rewardSetRow?.setting_value_json
+      ? (JSON.parse(rewardSetRow.setting_value_json) as Record<string, unknown>)
+      : { enableRewards: true, pointsPer100Inr: 1, pointValuePaise: 100, maxRedeemPercent: 100, minOrderForRewardsPaise: 0 };
+
+    const orderNumberById = new Map<string, string>(
+      ((ordersRes.results ?? []) as Array<Record<string, unknown>>).map((o) => [String(o.id), String(o.order_number || '')])
+    );
+    const enrichedComplaints = ((complaintsRes.results ?? []) as Array<Record<string, unknown>>).map((cmp) => ({
+      ...cmp,
+      order_number: cmp.order_id ? (orderNumberById.get(String(cmp.order_id)) ?? null) : null,
+    }));
 
     return c.json(
       okEnvelope(
         {
           walletBalancePaise: Math.max(0, walletBalancePaise),
           walletTransactions: walletRes.results ?? [],
+          walletTopups: topupsRes.results ?? [],
           rewardPointsBalance: Math.max(0, rewardPointsBalance),
           rewardTransactions: rewardsRes.results ?? [],
+          rewardSettings,
           addresses: addressesRes.results ?? [],
           wishlist: wishlistRes.results ?? [],
           tickets: ticketsRes.results ?? [],
           recentlyViewed: recentRes.results ?? [],
           orders: ordersRes.results ?? [],
-          complaints: complaintsRes.results ?? [],
+          complaints: enrichedComplaints,
         },
         c.get('requestId')
       )
@@ -1026,14 +1172,79 @@ export function createAuthAndCustomerRoutes() {
     if (!body.subject?.trim() || !body.description?.trim()) {
       throw new AppError('Subject and description required.', 400, 'INVALID_COMPLAINT');
     }
+    let resolvedSellerId = body.sellerId || null;
+    let orderNumber = body.orderId || 'GENERAL';
+    if (body.orderId) {
+      const ord = await c.env.DB_ORDERS.prepare('SELECT id, order_number, seller_id FROM orders WHERE id = ? OR order_number = ?')
+        .bind(body.orderId, body.orderId)
+        .first<{ id: string; order_number: string; seller_id: string | null }>();
+      if (ord) {
+        orderNumber = ord.order_number;
+        if (!resolvedSellerId) resolvedSellerId = ord.seller_id;
+      }
+    }
+    const cust = await c.env.DB_CUSTOMERS.prepare('SELECT email, phone FROM customers WHERE id = ?')
+      .bind(session.sub)
+      .first<{ email: string | null; phone: string | null }>();
+    const store = resolvedSellerId
+      ? await c.env.DB_CONTROL.prepare('SELECT id, store_name, store_contact FROM store_profiles WHERE id = ?')
+          .bind(resolvedSellerId)
+          .first<{ id: string; store_name: string; store_contact: string }>()
+      : null;
+
     const id = `cmp_${crypto.randomUUID()}`;
-    await c.env.DB_CONTROL.prepare(
-      `INSERT INTO complaints (id, customer_id, customer_name, seller_id, order_id, subject, description)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    )
-      .bind(id, session.sub, session.name, body.sellerId ?? null, body.orderId ?? null, body.subject.trim(), body.description.trim())
-      .run();
-    return c.json(okEnvelope({ id, status: 'Open' }, c.get('requestId')), 201);
+    await c.env.DB_CONTROL.batch([
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO complaints (id, customer_id, customer_name, customer_email, customer_phone, seller_id, order_id, subject, description)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        id,
+        session.sub,
+        session.name,
+        cust?.email ?? session.email,
+        cust?.phone ?? null,
+        resolvedSellerId,
+        body.orderId ?? null,
+        body.subject.trim(),
+        body.description.trim()
+      ),
+      c.env.DB_CONTROL.prepare(
+        `INSERT INTO admin_notifications (id, title, message, notif_type, related_id)
+         VALUES (?, 'Order Complaint Raised', ?, 'complaint_raised', ?)`
+      ).bind(`notif_${crypto.randomUUID()}`, `${session.name} raised complaint on #${orderNumber}: ${body.subject.trim()}`, id),
+    ]);
+
+    const waPromises: Array<Promise<unknown>> = [
+      enqueueLiveWhatsAppActivity(c.env, {
+        eventType: 'COMPLAINT_RAISED',
+        orderId: body.orderId || id,
+        orderNumber,
+        customerId: session.sub,
+        customerName: session.name,
+        customerPhone: cust?.phone ?? null,
+        sellerId: resolvedSellerId,
+        messageText: `VKSHOP Complaint Registered (#${orderNumber}): "${body.subject.trim()}" — Our Super Admin and Seller (${store?.store_name || 'Concern Store'}) have been notified.`,
+        metadata: { complaintId: id, target: 'customer_and_admin' },
+      }),
+      publishRealtimeEvent(c.env, 'admin:all', 'COMPLAINT_RAISED', { id, orderId: body.orderId, orderNumber, sellerId: resolvedSellerId }),
+    ];
+    if (store) {
+      waPromises.push(
+        enqueueLiveWhatsAppActivity(c.env, {
+          eventType: 'COMPLAINT_RAISED',
+          orderId: body.orderId || id,
+          orderNumber,
+          customerName: store.store_name,
+          customerPhone: store.store_contact,
+          sellerId: store.id,
+          messageText: `VKSHOP Seller Alert: Customer ${session.name} raised a complaint on order #${orderNumber}: "${body.subject.trim()}" - ${body.description.trim()}. Please review & reply from your Seller Portal.`,
+          metadata: { complaintId: id, target: 'seller' },
+        }),
+        publishRealtimeEvent(c.env, `seller:${store.id}`, 'COMPLAINT_RAISED', { id, orderId: body.orderId, orderNumber, subject: body.subject.trim() })
+      );
+    }
+    await Promise.all(waPromises);
+    return c.json(okEnvelope({ id, status: 'Open', sellerId: resolvedSellerId }, c.get('requestId')), 201);
   });
 
   app.get('/customers/wishlist', async (c) => {

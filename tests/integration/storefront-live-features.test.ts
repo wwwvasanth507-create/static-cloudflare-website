@@ -37,6 +37,12 @@ describe('VKSHOP Storefront Live Features — Stores, Multi-Device DB Cart, Admi
     const { data: sellerData } = (await sellerReg.json()) as { data: { storeId: string; token: string } };
     const sellerHdr = { 'Content-Type': 'application/json', Authorization: `Bearer ${sellerData.token}` };
 
+    const viewAgr = await request(`/api/v1/admin/sellers/${sellerData.storeId}/agreement-pdf`, {
+      method: 'GET',
+      headers: adminHdr,
+    });
+    expect(viewAgr.status).toBe(200);
+
     const approveSeller = await request(`/api/v1/admin/sellers/${sellerData.storeId}/approve`, {
       method: 'POST',
       headers: adminHdr,

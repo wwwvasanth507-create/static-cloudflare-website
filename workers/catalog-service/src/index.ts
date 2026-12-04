@@ -26,6 +26,7 @@ export function createCatalogRoutes() {
           stores: snapshot.stores ?? [],
           products: snapshot.products ?? [],
           platformFeatures: snapshot.platformFeatures ?? { enableReturns: true },
+          rewardSettings: snapshot.rewardSettings ?? { enableRewards: true, pointsPer100Inr: 1, pointValuePaise: 100, maxRedeemPercent: 100 },
           paymentMethods: snapshot.paymentMethods ?? [],
           servedFrom,
           snapshotGeneratedAt: snapshot.generatedAt,
@@ -36,14 +37,18 @@ export function createCatalogRoutes() {
   });
 
   app.get('/site-features', async (c) => {
-    const row = await c.env.DB_CONTROL.prepare(
-      "SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'"
-    ).first<{ setting_value_json: string }>();
-    const platformFeatures = row?.setting_value_json
-      ? (JSON.parse(row.setting_value_json) as Record<string, unknown>)
+    const [featRow, rewRow] = await Promise.all([
+      c.env.DB_CONTROL.prepare("SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'").first<{ setting_value_json: string }>(),
+      c.env.DB_CONTROL.prepare("SELECT setting_value_json FROM system_settings WHERE setting_key = 'reward_settings'").first<{ setting_value_json: string }>(),
+    ]);
+    const platformFeatures = featRow?.setting_value_json
+      ? (JSON.parse(featRow.setting_value_json) as Record<string, unknown>)
       : { enableReturns: true };
+    const rewardSettings = rewRow?.setting_value_json
+      ? (JSON.parse(rewRow.setting_value_json) as Record<string, unknown>)
+      : { enableRewards: true, pointsPer100Inr: 1, pointValuePaise: 100, maxRedeemPercent: 100 };
     c.header('Cache-Control', 'no-store');
-    return c.json(okEnvelope({ platformFeatures }, c.get('requestId')));
+    return c.json(okEnvelope({ platformFeatures, rewardSettings }, c.get('requestId')));
   });
 
   // Categories, Brands & Banners served from Edge Cache / R2 JSON Snapshot (0 D1 reads on steady state)

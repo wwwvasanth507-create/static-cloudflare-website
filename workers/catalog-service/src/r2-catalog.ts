@@ -75,6 +75,7 @@ export interface R2CatalogSnapshot {
   banners: Array<Record<string, unknown>>;
   stores: R2CatalogStore[];
   platformFeatures: Record<string, unknown>;
+  rewardSettings: Record<string, unknown>;
   paymentMethods: Array<{ provider: string; enabled: boolean; mode: string; config: Record<string, unknown> }>;
   products: R2CatalogProduct[];
 }
@@ -116,7 +117,7 @@ export async function scheduleCatalogSync(
 }
 
 export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2CatalogSnapshot> {
-  const [catRes, brandRes, bannerRes, storeRes, featRow, provRows, prodRes, mediaRes, varRes, attrRes, stockRes] = await Promise.all([
+  const [catRes, brandRes, bannerRes, storeRes, featRow, rewRow, provRows, prodRes, mediaRes, varRes, attrRes, stockRes] = await Promise.all([
     env.DB_CATALOG.prepare('SELECT * FROM categories WHERE is_active = 1 ORDER BY sort_order ASC, name_en ASC').all(),
     env.DB_CATALOG.prepare('SELECT * FROM brands ORDER BY name ASC').all(),
     env.DB_CONTROL.prepare('SELECT * FROM banners WHERE is_active = 1 ORDER BY sort_order ASC, created_at DESC').all(),
@@ -126,6 +127,9 @@ export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2Catalog
     ).all<Omit<R2CatalogStore, 'productCount' | 'avgRatingBps'>>(),
     env.DB_CONTROL.prepare(
       "SELECT setting_value_json FROM system_settings WHERE setting_key = 'platform_features'"
+    ).first<{ setting_value_json: string }>(),
+    env.DB_CONTROL.prepare(
+      "SELECT setting_value_json FROM system_settings WHERE setting_key = 'reward_settings'"
     ).first<{ setting_value_json: string }>(),
     env.DB_CONTROL.prepare(
       'SELECT provider, is_enabled, mode, public_config_json FROM payment_provider_configs'
@@ -217,6 +221,10 @@ export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2Catalog
     ? (JSON.parse(featRow.setting_value_json) as Record<string, unknown>)
     : { enableReturns: true, enableUpi: true, enableCod: true, enableOutForDelivery: true, enableDelivered: true };
 
+  const rewardSettings = rewRow?.setting_value_json
+    ? (JSON.parse(rewRow.setting_value_json) as Record<string, unknown>)
+    : { enableRewards: true, pointsPer100Inr: 1, pointValuePaise: 100, maxRedeemPercent: 100, minOrderForRewardsPaise: 0 };
+
   const paymentMethods = (provRows.results ?? []).map((r) => ({
     provider: r.provider,
     enabled: Boolean(r.is_enabled),
@@ -231,7 +239,7 @@ export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2Catalog
   }));
 
   const snapshot: R2CatalogSnapshot = {
-    version: 4,
+    version: 5,
     generatedAt: new Date().toISOString(),
     source: 'r2_json_snapshot',
     categories: catRes.results ?? [],
@@ -239,6 +247,7 @@ export async function syncCatalogToR2Snapshot(env: VkshopEnv): Promise<R2Catalog
     banners: bannerRes.results ?? [],
     stores,
     platformFeatures,
+    rewardSettings,
     paymentMethods,
     products,
   };
@@ -291,7 +300,7 @@ export async function loadCatalogSnapshot(env: VkshopEnv): Promise<{
     const hit = await cacheStorage.match(new Request(EDGE_CACHE_URL));
     if (hit) {
       const snapshot = (await hit.json()) as R2CatalogSnapshot;
-      if ((snapshot.version ?? 1) >= 4) {
+      if ((snapshot.version ?? 1) >= 5) {
         ISOLATE_SNAPSHOT_CACHE.set(rawCatalogDb, { snapshot, cachedAt: Date.now() });
         recordMetric(env, 'r2CatalogHit', 1);
         return { snapshot, servedFrom: 'edge_cache' };
@@ -304,7 +313,7 @@ export async function loadCatalogSnapshot(env: VkshopEnv): Promise<{
     recordMetric(env, 'r2ClassB', 1);
     if (r2Obj) {
       const snapshot = JSON.parse(await r2Obj.text()) as R2CatalogSnapshot;
-      if ((snapshot.version ?? 1) >= 4) {
+      if ((snapshot.version ?? 1) >= 5) {
         ISOLATE_SNAPSHOT_CACHE.set(rawCatalogDb, { snapshot, cachedAt: Date.now() });
         recordMetric(env, 'r2CatalogHit', 1);
         return { snapshot, servedFrom: 'r2_json' };

@@ -983,7 +983,7 @@ export function UnifiedAuthPage({
               {regRole === 'customer' ? (
                 <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 10, marginTop: 6 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <span style={{ fontWeight: 700, fontSize: 13 }}>📍 Delivery Address (CID)</span>
+                    <span style={{ fontWeight: 700, fontSize: 13 }}>📍 Primary Delivery Address (CID) — Default at Checkout</span>
                     <button
                       type="button"
                       onClick={() => setShowRegAddress((v) => !v)}

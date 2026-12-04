@@ -4,7 +4,7 @@ import { AppError, OFFICIAL_CLOUDFLARE_FREE_LIMITS, errEnvelope, okEnvelope } fr
 import { adminCreateSchema } from '@vkshop/validation';
 import { Hono } from 'hono';
 import { ZodError } from 'zod';
-import { createAdminRoutes } from '../../admin-service/src/index.ts';
+import { createAdminRoutes, dispatchWeeklySellerSalesWhatsApp } from '../../admin-service/src/index.ts';
 import { createCatalogRoutes } from '../../catalog-service/src/index.ts';
 import { loadCatalogSnapshot, syncCatalogToR2Snapshot } from '../../catalog-service/src/r2-catalog.ts';
 import { createAuthAndCustomerRoutes } from '../../customer-service/src/index.ts';
@@ -54,7 +54,7 @@ async function ensureShardsInitialized(env: VkshopEnv): Promise<void> {
   const task = (async () => {
     try {
       const [ctrlOk, custOk, catOk, ordOk] = await Promise.all([
-        isShardUpToDate(env.DB_CONTROL, '0006_live_whatsapp_cart_sync'),
+        isShardUpToDate(env.DB_CONTROL, '0007_complaints_wallet_rewards_agreement'),
         isShardUpToDate(env.DB_CUSTOMERS, '0002_vkshop_features'),
         isShardUpToDate(env.DB_CATALOG, '0003_vkshop_features'),
         isShardUpToDate(env.DB_ORDERS, '0004_order_workflow'),
@@ -529,4 +529,12 @@ export { exportShardSnapshot, verifyAndRestoreSnapshot };
 
 export default {
   fetch: gatewayApp.fetch,
+  async scheduled(_controller: ScheduledController, env: VkshopEnv, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(
+      (async () => {
+        await ensureShardsInitialized(env);
+        await dispatchWeeklySellerSalesWhatsApp(env);
+      })()
+    );
+  },
 };

@@ -242,6 +242,17 @@ export function App() {
           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
             <button
               type="button"
+              onClick={async () => {
+                await api('/api/v1/auth/logout', { method: 'POST' });
+                clearSessionToken();
+                setUser(null);
+              }}
+              style={{ border: '1px solid rgba(248,113,113,0.45)', background: 'rgba(239,68,68,0.2)', color: '#fecaca', borderRadius: 8, padding: '6px 10px', fontWeight: 700, cursor: 'pointer', fontSize: 12 }}
+            >
+              Sign Out
+            </button>
+            <button
+              type="button"
               onClick={() => setMobileMenuOpen((v) => !v)}
               style={{ border: '1px solid rgba(255,255,255,0.2)', background: 'rgba(255,255,255,0.08)', color: '#fff', borderRadius: 8, padding: '6px 10px', fontWeight: 700, cursor: 'pointer', fontSize: 12.5 }}
             >
